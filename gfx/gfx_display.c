@@ -280,6 +280,23 @@ static float gfx_display_get_dpi_scale_internal(unsigned dims)
    return scale;
 }
 
+#ifdef HAVE_POCKET_MENU
+/* SIDEBAR_WIDTH in menu/drivers/ozone.c */
+#define POCKET_OZONE_SIDEBAR_WIDTH 408
+
+/* Ozone's limit: its sidebar takes a third of the screen at most */
+static float gfx_display_pocket_widget_limit(unsigned dims, float scale)
+{
+   float max_width = (float)VIDEO_SCALE_W(dims) / 3.0f;
+   return (POCKET_OZONE_SIDEBAR_WIDTH * scale > max_width)
+         ? max_width / POCKET_OZONE_SIDEBAR_WIDTH : scale;
+}
+
+static const gfx_display_scale_policy_t gfx_display_pocket_widget_policy = {
+   gfx_display_pocket_widget_limit, NULL, false
+};
+#endif
+
 float gfx_display_get_dpi_scale(
       gfx_display_t *p_disp,
       void *settings_data,
@@ -311,6 +328,10 @@ float gfx_display_get_dpi_scale(
 #ifdef HAVE_GFX_WIDGETS
    if (is_widget)
    {
+#ifdef HAVE_POCKET_MENU
+      /* Notifications the same size over every menu */
+      policy = &gfx_display_pocket_widget_policy;
+#endif
       if (!settings->bools.menu_widget_scale_auto)
       {
 #if !defined(RARCH_CONSOLE) && !defined(RARCH_MOBILE)

@@ -51,6 +51,9 @@
 #include "../runloop.h"
 #include "../verbosity.h"
 #include "../autosave.h"
+#ifdef HAVE_POCKET_MENU
+#include "../menu/pocket_menu.h"
+#endif
 #include "tasks_internal.h"
 #ifdef HAVE_RUNAHEAD
 #include "../runahead.h"
@@ -2091,7 +2094,11 @@ static bool task_push_save_state(const char *path, void *data, size_t len,
    if (autosave)
       state->flags              |= (  SAVE_TASK_FLAG_AUTOSAVE
                                     | SAVE_TASK_FLAG_MUTE);
-   if (settings->bools.savestate_thumbnail_enable)
+   if (     settings->bools.savestate_thumbnail_enable
+#ifdef HAVE_POCKET_MENU
+         || (!autosave && pocket_menu_take_capture(slot))
+#endif
+      )
    {
       /* Delay OSD messages and widgets for a few frames
        * to prevent GPU screenshots from having notifications */

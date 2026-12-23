@@ -52,6 +52,11 @@
 #include "ozone_color_themes.h"
 
 #include "../../msg_hash_lbl_str.h"
+#ifdef HAVE_POCKET_MENU
+#include "../pocket_menu.h"
+#else
+#define POCKET_SAVESTATE_THUMBNAILS(enabled) (enabled)
+#endif
 #include "../../gfx/gfx_animation.h"
 #include "../../gfx/gfx_display.h"
 #include "../../gfx/gfx_thumbnail.h"
@@ -149,6 +154,12 @@ typedef retro_atomic_ptr_t ozone_ptr_t;
 #define ENTRY_ICON_PADDING            15
 
 #define SIDEBAR_WIDTH                 408
+#ifdef HAVE_POCKET_MENU
+/* How far text may outgrow the layout: a label still fits its row */
+#define OZONE_TEXT_SCALE_MAX          1.4f
+/* Sublabels and the footer, on top of that */
+#define OZONE_SMALL_TEXT_SCALE        1.2f
+#endif
 #define SIDEBAR_X_PADDING             40
 #define SIDEBAR_Y_PADDING             20
 #define SIDEBAR_ENTRY_HEIGHT          50
@@ -1021,6 +1032,11 @@ struct ozone_handle
 };
 
 typedef struct ozone_handle ozone_handle_t;
+
+#ifdef HAVE_POCKET_MENU
+/* The scale before ozone_limit_scale() makes room for the sidebar */
+static float ozone_text_scale;
+#endif
 
 static const float ozone_sidebar_gradient_top_light[16]                     = {
    0.94f,  0.94f,  0.94f,  1.00f,
@@ -2518,6 +2534,24 @@ static uintptr_t ozone_entries_icon_get_texture(
       case MENU_ENUM_LABEL_STATE_SLOT:
       case MENU_ENUM_LABEL_REPLAY_SLOT:
          return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_SETTING];
+#ifdef HAVE_POCKET_MENU
+      case MENU_ENUM_LABEL_POCKET_STATE_SLOT:
+         return pocket_menu_slot_list_is_save()
+               ? icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_SAVESTATE] : icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_LOADSTATE];
+      case MENU_ENUM_LABEL_POCKET_SAVE_STATE:
+      case MENU_ENUM_LABEL_POCKET_SAVE_PERF_CORE:
+      case MENU_ENUM_LABEL_POCKET_SAVE_PERF_ROM:
+         return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_SAVESTATE];
+      case MENU_ENUM_LABEL_POCKET_LOAD_STATE:
+         return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_LOADSTATE];
+      case MENU_ENUM_LABEL_POCKET_PERF_PROFILE:
+         return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_POWER];
+      case MENU_ENUM_LABEL_POCKET_JOYPAD_SENSE:
+         return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_INPUT_SETTINGS];
+      case MENU_ENUM_LABEL_POCKET_SETTINGS:
+      case MENU_ENUM_LABEL_POCKET_RETURN:
+         return icons_tex[OZONE_ENTRIES_ICONS_TEXTURE_QUICKMENU];
+#endif
       case MENU_ENUM_LABEL_SAVESTATE_LIST:
       case MENU_ENUM_LABEL_SAVE_STATE:
       case MENU_ENUM_LABEL_CORE_CREATE_BACKUP:
@@ -3651,6 +3685,9 @@ static void ozone_free_context_textures(ozone_handle_t *ozone)
       gfx_surface_free(ozone->tab_textures[i]);
       ozone->tab_textures[i] = NULL;
    }
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_reset();
+#endif
 }
 
 static void ozone_unload_theme_textures(ozone_handle_t *ozone)
@@ -4914,7 +4951,7 @@ static void ozone_update_savestate_thumbnail_path(void *data, unsigned i)
    }
 
    label = menu_entries_selection_label(i);
-   if (     !settings->bools.savestate_thumbnail_enable
+   if (     !POCKET_SAVESTATE_THUMBNAILS(settings->bools.savestate_thumbnail_enable)
          || !label || !*label)
    {
       ozone->savestate_thumbnail_file_path[0] = '\0';
@@ -5258,7 +5295,7 @@ static void ozone_sidebar_update_collapse(ozone_handle_t *ozone,
    }
 
 end:
-   ozone_entries_update_thumbnail_bar(ozone, config_get_ptr()->bools.savestate_thumbnail_enable,
+   ozone_entries_update_thumbnail_bar(ozone, POCKET_SAVESTATE_THUMBNAILS(config_get_ptr()->bools.savestate_thumbnail_enable),
          is_playlist, allow_animation);
 }
 
@@ -12463,6 +12500,9 @@ static float ozone_limit_scale(unsigned dims, float scale)
 {
    /* Reserve at least two thirds of the width for content. */
    float max_width = (float)VIDEO_SCALE_W(dims) / 3.0f;
+#ifdef HAVE_POCKET_MENU
+   ozone_text_scale = scale;
+#endif
    return SIDEBAR_WIDTH * scale > max_width
          ? max_width / SIDEBAR_WIDTH : scale;
 }
@@ -13115,6 +13155,8 @@ static void ozone_set_layout(
    char default_font_path[PATH_MAX_LENGTH];
    bool font_inited                                 = false;
    float scale_factor                               = ozone->last_scale_factor;
+   float text_factor                                = scale_factor;
+   float small_factor                               = scale_factor;
    float padding_factor                             = settings->floats.ozone_padding_factor;
    unsigned font_scale                              = settings->uints.menu_ozone_font_scale;
    float font_scale_factor_global                   = (font_scale == 1) ? (settings->floats.ozone_font_scale_factor_global) : 1.0f;
@@ -13124,6 +13166,14 @@ static void ozone_set_layout(
    float font_scale_factor_sublabel                 = (font_scale == 2) ? (settings->floats.ozone_font_scale_factor_sublabel) : 1.0f;
    float font_scale_factor_time                     = (font_scale == 2) ? (settings->floats.ozone_font_scale_factor_time) : 1.0f;
    float font_scale_factor_footer                   = (font_scale == 2) ? (settings->floats.ozone_font_scale_factor_footer) : 1.0f;
+
+#ifdef HAVE_POCKET_MENU
+   if (ozone_text_scale > scale_factor)
+   {
+      text_factor  = MIN(ozone_text_scale, scale_factor * OZONE_TEXT_SCALE_MAX);
+      small_factor = text_factor * OZONE_SMALL_TEXT_SCALE;
+   }
+#endif
 
    /* Calculate dimensions. Every one of these is a constant times a
     * scale that is almost never whole, so every one of them has to
@@ -13232,31 +13282,31 @@ static void ozone_set_layout(
 
    /* Sidebar */
    font_inited = ozone_init_font(&ozone->fonts.sidebar,
-         is_threaded, font_path, FONT_SIZE_SIDEBAR * scale_factor * font_scale_factor_global * font_scale_factor_sidebar);
+         is_threaded, font_path, FONT_SIZE_SIDEBAR * text_factor * font_scale_factor_global * font_scale_factor_sidebar);
    if (!(((ozone->flags & OZONE_FLAG_HAS_ALL_ASSETS) > 0) && font_inited))
       ozone->flags &= ~OZONE_FLAG_HAS_ALL_ASSETS;
 
    /* Entries */
    font_inited = ozone_init_font(&ozone->fonts.entries_label,
-         is_threaded, font_path, FONT_SIZE_ENTRIES_LABEL * scale_factor * font_scale_factor_global * font_scale_factor_label);
+         is_threaded, font_path, FONT_SIZE_ENTRIES_LABEL * text_factor * font_scale_factor_global * font_scale_factor_label);
    if (!(((ozone->flags & OZONE_FLAG_HAS_ALL_ASSETS) > 0) && font_inited))
       ozone->flags &= ~OZONE_FLAG_HAS_ALL_ASSETS;
 
    /* Sublabels */
    font_inited = ozone_init_font(&ozone->fonts.entries_sublabel,
-         is_threaded, font_path, FONT_SIZE_ENTRIES_SUBLABEL * scale_factor * font_scale_factor_global * font_scale_factor_sublabel);
+         is_threaded, font_path, FONT_SIZE_ENTRIES_SUBLABEL * small_factor * font_scale_factor_global * font_scale_factor_sublabel);
    if (!(((ozone->flags & OZONE_FLAG_HAS_ALL_ASSETS) > 0) && font_inited))
       ozone->flags &= ~OZONE_FLAG_HAS_ALL_ASSETS;
 
    /* Time */
    font_inited = ozone_init_font(&ozone->fonts.time,
-         is_threaded, font_path, FONT_SIZE_TIME * scale_factor * font_scale_factor_global * font_scale_factor_time);
+         is_threaded, font_path, FONT_SIZE_TIME * text_factor * font_scale_factor_global * font_scale_factor_time);
    if (!(((ozone->flags & OZONE_FLAG_HAS_ALL_ASSETS) > 0) && font_inited))
       ozone->flags &= ~OZONE_FLAG_HAS_ALL_ASSETS;
 
    /* Footer */
    font_inited = ozone_init_font(&ozone->fonts.footer,
-         is_threaded, font_path, FONT_SIZE_FOOTER * scale_factor * font_scale_factor_global * font_scale_factor_footer);
+         is_threaded, font_path, FONT_SIZE_FOOTER * small_factor * font_scale_factor_global * font_scale_factor_footer);
    if (!(((ozone->flags & OZONE_FLAG_HAS_ALL_ASSETS) > 0) && font_inited))
       ozone->flags &= ~OZONE_FLAG_HAS_ALL_ASSETS;
 
@@ -13992,6 +14042,9 @@ static void ozone_render(void *data,
    if (!ozone)
       return;
 
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_update();
+#endif
    if (menu_tiles_update(&ozone->media, dims,
             (ozone->flags2 & OZONE_FLAG2_SHOW_FULLSCREEN_THUMBNAILS),
             (ozone->flags & OZONE_FLAG_SHOW_SCREENSAVER)
@@ -14206,7 +14259,7 @@ static void ozone_render(void *data,
    if (ozone->flags & OZONE_FLAG_NEED_COMPUTE)
    {
       ozone_compute_entries_position(ozone,
-            settings->bools.savestate_thumbnail_enable,
+            POCKET_SAVESTATE_THUMBNAILS(settings->bools.savestate_thumbnail_enable),
             settings->bools.menu_show_sublabels,
             settings->bools.menu_show_sublabels_current_selection_only,
             settings->bools.content_runtime_log,
@@ -16882,6 +16935,12 @@ flush_first_layer:
             video_height), &ozone->fonts.sidebar);
    }
 
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_draw(userdata,
+         VIDEO_SCALE_PACK(video_width, video_height), (float)video_width,
+         (float)video_height - ozone->dimensions.footer_height);
+#endif
+
    /* Draw fullscreen thumbnails, if required */
    ozone_draw_fullscreen_thumbnails(ozone,
          userdata,
@@ -17516,7 +17575,11 @@ static void ozone_populate_entries(
       ozone->flags &= ~OZONE_FLAG_IS_CONTENTLESS_CORES;
 
    if (     string_to_unsigned(path) == MENU_ENUM_LABEL_STATE_SLOT
-         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR))
+         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR)
+#ifdef HAVE_POCKET_MENU
+         || pocket_menu_is_slot_list(label)
+#endif
+         )
       ozone->flags |=  OZONE_FLAG_IS_STATE_SLOT;
    else
       ozone->flags &= ~OZONE_FLAG_IS_STATE_SLOT;

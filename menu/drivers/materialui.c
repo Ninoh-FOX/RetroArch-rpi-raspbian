@@ -54,6 +54,11 @@
 #include "../../gfx/gfx_animation.h"
 #include "../../gfx/gfx_thumbnail.h"
 #include "../../msg_hash_lbl_str.h"
+#ifdef HAVE_POCKET_MENU
+#include "../pocket_menu.h"
+#else
+#define POCKET_SAVESTATE_THUMBNAILS(enabled) (enabled)
+#endif
 
 #include "../../core_info.h"
 #include "../../configuration.h"
@@ -3132,7 +3137,7 @@ static void materialui_update_savestate_thumbnail_path(void *data, unsigned i)
 
    i &= ~MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD;
 
-   if (     !settings->bools.savestate_thumbnail_enable
+   if (     !POCKET_SAVESTATE_THUMBNAILS(settings->bools.savestate_thumbnail_enable)
          || (state_slot = menu_savestate_row_slot(i,
                settings->ints.state_slot, &slot_dropdown))
                == MENU_SAVESTATE_ROW_NONE)
@@ -8018,6 +8023,10 @@ static void materialui_render(void *data,
 
    if (!mui || !list)
       return;
+
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_update();
+#endif
 
    if (mui->popup.rows)
    {
@@ -13781,6 +13790,12 @@ flush_list:
    font_flush(VIDEO_SCALE_PACK(video_width,
          video_height), &mui->font_data.hint);
 
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_draw(userdata, video_info->dims,
+         (float)(video_width  - VIDEO_SCALE_W(mui->nav_bar_layout_dims)),
+         (float)(video_height - VIDEO_SCALE_H(mui->nav_bar_layout_dims)));
+#endif
+
 draw_viewer:
    /* Draw fullscreen thumbnails, if currently active
     * > Must be done *after* we flush the first layer
@@ -15139,6 +15154,9 @@ static void materialui_free_textures(materialui_handle_t *mui)
       gfx_surface_free(mui->textures.list[i]);
       mui->textures.list[i] = NULL;
    }
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_reset();
+#endif
 }
 
 static void materialui_free(void *data)
@@ -15704,6 +15722,9 @@ static bool materialui_is_explore_list(const char *label, const struct menu_row 
    return !first || (first->type <= MENU_SETTINGS_LAST
          && !string_is_equal(first->label, MENU_ENUM_LABEL_RUN_STR)
          && !string_is_equal(first->label, MENU_ENUM_LABEL_RESUME_CONTENT_STR)
+#ifdef HAVE_POCKET_MENU
+         && !string_is_equal(first->label, MENU_ENUM_LABEL_POCKET_RETURN_STR)
+#endif
          && !string_is_equal(first->label, MENU_ENUM_LABEL_STATE_SLOT_STR)
          && !string_is_equal(first->label, MENU_ENUM_LABEL_EXPLORE_INITIALISING_LIST_STR));
 }
@@ -15937,9 +15958,12 @@ static void materialui_populate_entries(void *data, const char *path,
          menu_st->selection_ptr = mui->settings_selection_ptr;
    }
 
-   if (     settings->bools.savestate_thumbnail_enable
+   if (     POCKET_SAVESTATE_THUMBNAILS(settings->bools.savestate_thumbnail_enable)
          && (  string_is_equal(label, MENU_ENUM_LABEL_SAVESTATE_LIST_STR)
             || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR)
+#ifdef HAVE_POCKET_MENU
+            || pocket_menu_is_slot_list(label)
+#endif
             || string_to_unsigned(path) == MENU_ENUM_LABEL_STATE_SLOT))
    {
       mui->flags |= MUI_FLAG_IS_SAVESTATE_LIST;
@@ -18211,6 +18235,35 @@ static void materialui_list_insert(void *userdata,
             node->icon_texture_index = MUI_TEXTURE_CORE_OPTIONS;
             node->icon_type          = MUI_ICON_TYPE_INTERNAL;
             break;
+#ifdef HAVE_POCKET_MENU
+         case FILE_TYPE_POCKET_SAVE_STATE:
+         case FILE_TYPE_POCKET_SAVE_PERF_CORE:
+         case FILE_TYPE_POCKET_SAVE_PERF_ROM:
+            node->icon_texture_index = MUI_TEXTURE_SAVE_STATE;
+            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            break;
+         case FILE_TYPE_POCKET_LOAD_STATE:
+            node->icon_texture_index = MUI_TEXTURE_LOAD_STATE;
+            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            break;
+         case FILE_TYPE_POCKET_STATE_SLOT:
+            node->icon_texture_index = MUI_TEXTURE_STATE_SLOT;
+            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            break;
+         case FILE_TYPE_POCKET_PERF_PROFILE:
+            node->icon_texture_index = MUI_TEXTURE_CORE_OPTIONS;
+            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            break;
+         case FILE_TYPE_POCKET_JOYPAD_SENSE:
+            node->icon_texture_index = MUI_TEXTURE_CONTROLS;
+            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            break;
+         case FILE_TYPE_POCKET_SETTINGS:
+         case FILE_TYPE_POCKET_RETURN:
+            node->icon_texture_index = MUI_TEXTURE_QUICKMENU;
+            node->icon_type          = MUI_ICON_TYPE_INTERNAL;
+            break;
+#endif
          case MENU_SETTING_ACTION_CORE_OPTION_OVERRIDE_LIST:
          case MENU_SETTING_ACTION_REMAP_FILE_MANAGER_LIST:
             node->icon_texture_index = MUI_TEXTURE_SETTINGS;

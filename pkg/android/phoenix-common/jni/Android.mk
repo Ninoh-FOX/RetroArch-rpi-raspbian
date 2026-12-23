@@ -31,6 +31,8 @@ HAVE_RETRONFS := 1
 # EDID reader behind Information > Display Information > EDID.
 HAVE_MODELINE := 1
 HAVE_OPENXR ?= 0
+# Pocket Menu: compact in-game menu for handhelds
+HAVE_POCKET_MENU ?= 1
 
 INCFLAGS    :=
 DEFINES     :=
@@ -111,6 +113,10 @@ ifeq ($(HAVE_CRYPTO),1)
          DEFINES += -DHAVE_CORE_SIGNING_TEST_KEY
       endif
    endif
+endif
+
+ifeq ($(HAVE_POCKET_MENU),1)
+   DEFINES += -DHAVE_POCKET_MENU
 endif
 
 ifeq ($(HAVE_MODELINE),1)

@@ -179,6 +179,9 @@ bool android_get_vfs_authorized_locations(
 #ifdef HAVE_MENU
 #include "menu/menu_cbs.h"
 #include "menu/menu_driver.h"
+#ifdef HAVE_POCKET_MENU
+#include "menu/pocket_menu.h"
+#endif
 #include "menu/menu_input.h"
 #include "menu/menu_setting.h"
 #include "menu/menu_timedate.h"
@@ -6537,6 +6540,10 @@ void runloop_event_deinit_core(void)
    runloop_state_t *runloop_st = &runloop_state;
    settings_t        *settings = config_get_ptr();
 
+#ifdef HAVE_POCKET_MENU
+   pocket_menu_content_unloaded();
+#endif
+
 #ifdef HAVE_COMMAND
    if (runloop_st->frame_work & RUNLOOP_WORK_RUN_FRAMES)
       command_run_frames_cancel("the content was closed");
@@ -7953,6 +7960,11 @@ bool runloop_event_init_core(
 
    if (runloop_st->entry_state_slot > -1)
       configuration_set_int(settings, settings->ints.state_slot, runloop_st->entry_state_slot);
+
+#ifdef HAVE_POCKET_MENU
+   /* the core's name and the content path are known from here */
+   pocket_menu_content_loaded();
+#endif
 
    return true;
 }
@@ -9758,7 +9770,18 @@ static enum runloop_state_enum runloop_check_state(
                retroarch_menu_running_finished(false);
          }
          else
+         {
+#ifdef HAVE_POCKET_MENU
+            /* In game the menu opens on the Pocket Menu root, wherever
+             * it was left: the pending push below lands it there. */
+            if (!core_type_is_dummy && core_is_running && pocket_menu_active())
+            {
+               bool flush_stack = true;
+               menu_driver_ctl(RARCH_MENU_CTL_SET_PENDING_QUICK_MENU, &flush_stack);
+            }
+#endif
             retroarch_menu_running();
+         }
       }
       /* Initial menu toggle on startup; a stream being received has the
        * screen instead, and the menu comes back when it ends */
@@ -9949,8 +9972,14 @@ static enum runloop_state_enum runloop_check_state(
 
          p_disp->flags |= GFX_DISP_FLAG_MSG_FORCE;
 
+#ifdef HAVE_POCKET_MENU
+         generic_action_ok_displaylist_push("", NULL,
+               "", 0, 0, 0, pocket_menu_active()
+               ? ACTION_OK_DL_POCKET_MENU : ACTION_OK_DL_CONTENT_SETTINGS);
+#else
          generic_action_ok_displaylist_push("", NULL,
                "", 0, 0, 0, ACTION_OK_DL_CONTENT_SETTINGS);
+#endif
 
          menu_st->selection_ptr  = 0;
          menu_st->flags         &= ~MENU_ST_FLAG_PENDING_QUICK_MENU;
@@ -11304,6 +11333,20 @@ static void runloop_gpu_device_lost(runloop_state_t *runloop_st)
 
    video_driver_hw_device_lost_note();
    command_event(CMD_EVENT_REINIT, &reinit_flags);
+
+   /* The frame whose submit reported the loss returned false, and
+    * video_driver_frame() takes a false frame as the driver going
+    * inactive: VIDEO_FLAG_ACTIVE is dropped and every frame after is
+    * discarded on entry. The reinit rebuilds the driver but raises
+    * nothing - only the session-start paths do - so the rebuilt
+    * driver never got a frame: the window stayed black with the core
+    * and audio running (Android, Mali-G76, lock then unlock). Raised
+    * again here, once there is a driver to take the frames. */
+   {
+      video_driver_state_t *video_st = video_state_get_ptr();
+      if (video_st->data)
+         video_st->main_flags |= VIDEO_FLAG_ACTIVE;
+   }
 }
 
 int runloop_iterate(void)
@@ -11728,6 +11771,10 @@ int runloop_iterate(void)
          runloop_st->flags       |= RUNLOOP_FLAG_CORE_RUNNING;
          break;
    }
+
+#ifdef HAVE_POCKET_MENU
+   pocket_menu_frame();
+#endif
 
 #ifdef HAVE_THREADS
    if (runloop_st->flags & RUNLOOP_FLAG_AUTOSAVE)

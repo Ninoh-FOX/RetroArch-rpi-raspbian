@@ -67,6 +67,9 @@
 #endif
 
 #include "menu_driver.h"
+#ifdef HAVE_POCKET_MENU
+#include "pocket_menu.h"
+#endif
 #include "menu_media_browser.h"
 #include "menu_bind_trigger.h"
 #include "menu_dirwalk.h"
@@ -13976,6 +13979,14 @@ unsigned menu_event(
                && ok_enum_idx == entry.enum_idx)
             ok_trigger = ok_trigger_release;
 
+#ifdef HAVE_POCKET_MENU
+         /* A Pocket Menu slot saves or loads and resumes: on release,
+          * or the press reaches the game */
+         if (     ok_enum_idx == MENU_ENUM_LABEL_POCKET_STATE_SLOT
+               && ok_enum_idx == entry.enum_idx)
+            ok_trigger = ok_trigger_release;
+#endif
+
          /* Save state resume */
          if (     settings->bools.menu_savestate_resume
                && (  ok_enum_idx == MENU_ENUM_LABEL_LOAD_STATE
@@ -19488,6 +19499,14 @@ int menu_savestate_row_slot(size_t i, int current_slot,
       return (int)i - 1;
    }
 
+#ifdef HAVE_POCKET_MENU
+   if (pocket_menu_entry_state_slot(label, i) >= 0)
+   {
+      *slot_dropdown = true;
+      return (int)i;
+   }
+#endif
+
    if (     string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_LOAD_STATE_STR)
          || string_is_equal(label, MENU_ENUM_LABEL_SAVE_STATE_STR))
@@ -19514,6 +19533,10 @@ bool menu_savestate_thumbnail_path_update(char *s, size_t len,
 
    for (c = name; *c; c++)
       name_hash = name_hash * 33 + (uint8_t)*c;
+#ifdef HAVE_POCKET_MENU
+   /* same path, new capture */
+   name_hash = name_hash * 33 + pocket_menu_save_count();
+#endif
 
    /* Slots run from -1 (Auto): +1 keeps the low word positive */
    next_key = ((uint64_t)name_hash << 32)
@@ -19607,6 +19630,9 @@ bool menu_is_running_quick_menu(void)
    /* memcmp() reads its full count whatever the label's length is, so
     * a label shorter than the literal is read past its end. */
    return    string_is_equal(entry.label, "resume_content")
+#ifdef HAVE_POCKET_MENU
+          || string_is_equal(entry.label, MENU_ENUM_LABEL_POCKET_RETURN_STR)
+#endif
           || string_is_equal(entry.label, "state_slot");
 }
 

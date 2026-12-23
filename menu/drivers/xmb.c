@@ -69,6 +69,15 @@
 #include "../../input/input_osk.h"
 #include "../../tasks/tasks_internal.h"
 #include "../../msg_hash_lbl_str.h"
+#ifdef HAVE_POCKET_MENU
+#include "../pocket_menu.h"
+#define XMB_POCKET_DPI_RATIO 0.65f
+/* Handheld panels: secondary text close to the label's size */
+#define XMB_POCKET_PANEL_WIDTH 1280
+#define XMB_POCKET_FONT2_RATIO 0.87f
+#else
+#define POCKET_SAVESTATE_THUMBNAILS(enabled) (enabled)
+#endif
 
 #ifdef HAVE_AUDIOMIXER
 #include "../../audio/audio_driver.h"
@@ -2718,7 +2727,7 @@ static void xmb_update_savestate_thumbnail_path(void *data, unsigned i)
    }
    xmb->fullscreen_thumbnails_available = false;
 
-   if (     !settings->bools.savestate_thumbnail_enable
+   if (     !POCKET_SAVESTATE_THUMBNAILS(settings->bools.savestate_thumbnail_enable)
          || (state_slot = menu_savestate_row_slot(i,
                settings->ints.state_slot, &slot_dropdown))
                == MENU_SAVESTATE_ROW_NONE)
@@ -5604,7 +5613,11 @@ static void xmb_populate_entries(void *data,
 
    xmb->is_state_slot =
             string_to_unsigned(path) == MENU_ENUM_LABEL_STATE_SLOT
-         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR);
+         || string_is_equal(label, MENU_ENUM_LABEL_STATE_SLOT_RUN_STR)
+#ifdef HAVE_POCKET_MENU
+         || pocket_menu_is_slot_list(label)
+#endif
+         ;
 
 #if defined(HAVE_LIBRETRODB)
    /* Explore list */
@@ -5646,7 +5659,7 @@ static void xmb_populate_entries(void *data,
             settings->uints.menu_xmb_animation_opening_main_menu,
             settings->bools.menu_horizontal_animation && xmb->allow_horizontal_animation
                   && !returning_from_context,
-            settings->bools.savestate_thumbnail_enable);
+            POCKET_SAVESTATE_THUMBNAILS(settings->bools.savestate_thumbnail_enable));
 
    xmb_set_title(xmb);
 
@@ -5972,6 +5985,24 @@ static uintptr_t xmb_icon_get_id(xmb_handle_t *xmb,
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_SHADER_OPTIONS]);
       case MENU_ENUM_LABEL_ACHIEVEMENT_LIST:
          return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_ACHIEVEMENT_LIST]);
+#ifdef HAVE_POCKET_MENU
+      case MENU_ENUM_LABEL_POCKET_STATE_SLOT:
+         return pocket_menu_slot_list_is_save()
+               ? GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_SAVESTATE]) : GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_LOADSTATE]);
+      case MENU_ENUM_LABEL_POCKET_SAVE_STATE:
+      case MENU_ENUM_LABEL_POCKET_SAVE_PERF_CORE:
+      case MENU_ENUM_LABEL_POCKET_SAVE_PERF_ROM:
+         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_SAVESTATE]);
+      case MENU_ENUM_LABEL_POCKET_LOAD_STATE:
+         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_LOADSTATE]);
+      case MENU_ENUM_LABEL_POCKET_PERF_PROFILE:
+         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_POWER]);
+      case MENU_ENUM_LABEL_POCKET_JOYPAD_SENSE:
+         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_INPUT_SETTINGS]);
+      case MENU_ENUM_LABEL_POCKET_SETTINGS:
+      case MENU_ENUM_LABEL_POCKET_RETURN:
+         return GFX_SURFACE_HANDLE(xmb->textures.list[XMB_TEXTURE_QUICKMENU]);
+#endif
       case MENU_ENUM_LABEL_SAVESTATE_LIST:
       case MENU_ENUM_LABEL_SAVE_STATE:
       case MENU_ENUM_LABEL_CORE_CREATE_BACKUP:
@@ -8025,7 +8056,11 @@ static void xmb_status_layout(const xmb_handle_t *xmb, unsigned dims,
    if (battery_icon)
       battery_units += font * 1.25f + gap;
    units = date_units + battery_units + group_gap;
+#ifdef HAVE_POCKET_MENU
+   layout->scale = width > XMB_POCKET_PANEL_WIDTH ? 0.8f : 1.0f;
+#else
    layout->scale = width > 480 ? 0.8f : 1.0f;
+#endif
    available = MAX(1.0f, width - MAX(4.0f, width * 0.02f) - right_pad - padding);
    if (units > 0)
       layout->scale = MAX(0.65f, MIN(layout->scale, available / units));
@@ -8265,7 +8300,11 @@ static void xmb_draw_category_caption(xmb_handle_t *xmb,
          VIDEO_SCALE_W(video_info->dims) - field - 8.0f));
    xmb_draw_fitted_label(xmb, video_info, shadows, xmb_category_label(xmb),
          left, y + xmb->font_size * 0.8f,
+#ifdef HAVE_POCKET_MENU
+         field, MAX(0.7f, MIN(1.0f, 12.0f / MAX(1.0f, xmb->font_size))),
+#else
          field, MAX(0.7f, MIN(1.0f, 9.0f / MAX(1.0f, xmb->font_size))),
+#endif
          alpha, true, true, NULL);
 }
 
@@ -8898,6 +8937,29 @@ static INLINE bool xmb_use_ps3_layout(unsigned menu_xmb_layout,
    /* Automatic
     * > Use PSP layout on tiny screens */
    return (VIDEO_SCALE_W(dims) > 320) && (VIDEO_SCALE_H(dims) > 240);
+}
+
+/* Menu Scale Factor as XMB applies it */
+static float xmb_menu_scale_factor(settings_t *settings, unsigned dims)
+{
+   float factor     = settings->floats.menu_scale_factor;
+#ifdef HAVE_POCKET_MENU
+   /* XMB sizes itself by pixel count, as for a TV, which leaves its
+    * text unreadable on a handheld panel: no smaller than the
+    * DPI-based size the other menus use */
+   unsigned width   = VIDEO_SCALE_W(dims);
+   if (width)
+   {
+      float dpi_factor = gfx_display_get_dpi_scale(disp_get_ptr(),
+            settings, dims, settings->bools.video_fullscreen, false)
+            * XMB_POCKET_DPI_RATIO * 1920.0f / (float)width;
+      if (factor < dpi_factor)
+         factor = dpi_factor;
+   }
+#else
+   (void)dims;
+#endif
+   return factor;
 }
 
 static INLINE float xmb_get_scale_factor(float menu_scale_factor,
@@ -9616,6 +9678,12 @@ static void xmb_layout_common(xmb_handle_t *xmb, float scale_factor, unsigned ne
    xmb->cursor_size              = VIDEO_PX(64.0f  * scale_factor);
    xmb->icon_size                = VIDEO_PX(128.0f * scale_factor);
 
+#ifdef HAVE_POCKET_MENU
+   if (VIDEO_SCALE_W(xmb->last_dims) <= XMB_POCKET_PANEL_WIDTH)
+      xmb->font2_size            = MAX(xmb->font2_size,
+            xmb->font_size * XMB_POCKET_FONT2_RATIO);
+#endif
+
    /* Limit minimum font size */
    xmb->font_size                = (xmb->font_size  < 7) ? 7.0f : xmb->font_size;
    xmb->font2_size               = (xmb->font2_size < 6) ? 6.0f : xmb->font2_size;
@@ -9793,10 +9861,11 @@ static void xmb_layout(xmb_handle_t *xmb)
    size_t selection             = menu_st->selection_ptr;
    unsigned current             = (unsigned)selection;
    unsigned end                 = (unsigned)MENU_LIST_GET_SELECTION(menu_list, 0)->size;
+   float menu_scale_factor      = xmb_menu_scale_factor(settings, xmb->last_dims);
 
-   xmb_init_scale_mod(xmb->scale_mod, settings->floats.menu_scale_factor * 100.0f);
-   xmb->scale_cap = (settings->floats.menu_scale_factor > 1.0f)
-         ? settings->floats.menu_scale_factor
+   xmb_init_scale_mod(xmb->scale_mod, menu_scale_factor * 100.0f);
+   xmb->scale_cap = (menu_scale_factor > 1.0f)
+         ? menu_scale_factor
          : 1.0f;
 
    if (xmb->use_ps3_layout)
@@ -10909,6 +10978,10 @@ static void xmb_render(void *data,
    if (!xmb)
       return;
 
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_update();
+#endif
+
    if (menu_tiles_update(&xmb->media, dims, xmb->show_fullscreen_thumbnails, xmb->show_screensaver,
             &xmb->thumbnails.left, &xmb->thumbnails.right))
       return;
@@ -11006,7 +11079,8 @@ static void xmb_render(void *data,
       xmb_set_title(xmb);
 
    use_ps3_layout                 = xmb_use_ps3_layout(settings->uints.menu_xmb_layout, dims);
-   scale_factor                   = xmb_get_scale_factor(settings->floats.menu_scale_factor,
+   scale_factor                   = xmb_get_scale_factor(
+         xmb_menu_scale_factor(settings, dims),
          use_ps3_layout, VIDEO_SCALE_W(dims));
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
    if (xmb->last_scale_factor > 0.0f && win32_message_modal_active())
@@ -13375,6 +13449,11 @@ static void xmb_frame(void *data, video_frame_info_t *video_info)
    font_driver_bind_block(xmb->font2, NULL);
    font_driver_bind_block(xmb->font_bloom, NULL);
 
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_draw(userdata, video_info->dims,
+         (float)video_width, (float)video_height);
+#endif
+
    /* Draw fullscreen thumbnails, if required */
    xmb_draw_fullscreen_thumbnails(
          xmb,
@@ -13582,6 +13661,7 @@ static void *xmb_init(void **userdata, bool video_is_threaded)
       NULL, xmb_widget_base, false
    };
    unsigned out_dims;
+   float menu_scale_factor;
    int i;
    xmb_handle_t *xmb          = NULL;
    settings_t *settings       = config_get_ptr();
@@ -13607,9 +13687,10 @@ static void *xmb_init(void **userdata, bool video_is_threaded)
     * above; xmb_frame will refresh these every render. */
    xmb->last_dims   = out_dims;
 
-   xmb_init_scale_mod(xmb->scale_mod, settings->floats.menu_scale_factor * 100.0f);
-   xmb->scale_cap = (settings->floats.menu_scale_factor > 1.0f)
-         ? settings->floats.menu_scale_factor
+   menu_scale_factor = xmb_menu_scale_factor(settings, out_dims);
+   xmb_init_scale_mod(xmb->scale_mod, menu_scale_factor * 100.0f);
+   xmb->scale_cap = (menu_scale_factor > 1.0f)
+         ? menu_scale_factor
          : 1.0f;
 
    *userdata                          = xmb;
@@ -13675,7 +13756,7 @@ static void *xmb_init(void **userdata, bool video_is_threaded)
          xmb_use_ps3_layout(settings->uints.menu_xmb_layout, out_dims);
    xmb->last_use_ps3_layout                   = xmb->use_ps3_layout;
    xmb->last_scale_factor                     = xmb_get_scale_factor(
-         settings->floats.menu_scale_factor,
+         menu_scale_factor,
          xmb->use_ps3_layout, VIDEO_SCALE_W(out_dims));
    xmb->margins_title                          = (float)settings->ints.menu_xmb_title_margin * 10.0f;
    xmb->last_margins_title                     = xmb->margins_title;
@@ -13732,6 +13813,9 @@ static void xmb_free_textures(xmb_handle_t *xmb)
 #endif
 #ifdef HAVE_NETWORKING
    xmb->netplay_tab_node.icon            = NULL;
+#endif
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_preview_reset();
 #endif
 }
 

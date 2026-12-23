@@ -126,6 +126,9 @@
 
 #ifdef HAVE_MENU
 #include "menu/menu_driver.h"
+#ifdef HAVE_POCKET_MENU
+#include "menu/pocket_menu.h"
+#endif
 #if defined(HAVE_THREADS) && defined(HAVE_LANGEXTRA) && (defined(HAVE_RGUI) || defined(HAVE_PIX16))
 #define HAVE_MENU_HAN_PRELOAD
 #include "menu/drivers/rgui_bitmapfont.h"
@@ -4636,7 +4639,16 @@ bool command_event(enum event_command cmd, void *data)
                retroarch_menu_running_finished(false);
          }
          else
+         {
+#ifdef HAVE_POCKET_MENU
+            if (pocket_menu_active())
+            {
+               bool flush_stack = true;
+               menu_driver_ctl(RARCH_MENU_CTL_SET_PENDING_QUICK_MENU, &flush_stack);
+            }
+#endif
             retroarch_menu_running();
+         }
 #endif
          break;
       case CMD_EVENT_RESET:

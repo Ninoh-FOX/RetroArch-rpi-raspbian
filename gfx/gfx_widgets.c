@@ -57,6 +57,12 @@
 
 #define BASE_FONT_SIZE      32.0f
 #define MSG_QUEUE_FONT_SIZE 20.0f
+#ifdef HAVE_POCKET_MENU
+/* Handhelds: the messages at the bottom larger than the banners */
+#define MSG_QUEUE_FONT_SCALE 1.6f
+#else
+#define MSG_QUEUE_FONT_SCALE 1.0f
+#endif
 
 static dispgfx_widget_t dispwidget_st = {0};
 
@@ -1320,7 +1326,7 @@ static void gfx_widgets_layout(
       }
       gfx_widgets_font_init(p_disp, p_dispwidget,
             &p_dispwidget->gfx_widget_fonts.msg_queue,
-            is_threaded, font_file, MSG_QUEUE_FONT_SIZE);
+            is_threaded, font_file, MSG_QUEUE_FONT_SIZE * MSG_QUEUE_FONT_SCALE);
 
       /* Only the message-queue font follows the language; the regular
        * and bold ones are always the ozone faces. Marking it lets a
@@ -1341,7 +1347,7 @@ static void gfx_widgets_layout(
             is_threaded, font_path, BASE_FONT_SIZE);
       gfx_widgets_font_init(p_disp, p_dispwidget,
             &p_dispwidget->gfx_widget_fonts.msg_queue,
-            is_threaded, font_path, MSG_QUEUE_FONT_SIZE);
+            is_threaded, font_path, MSG_QUEUE_FONT_SIZE * MSG_QUEUE_FONT_SCALE);
    }
 
    /* Calculate dimensions */

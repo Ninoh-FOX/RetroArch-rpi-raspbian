@@ -3439,6 +3439,7 @@ static void sw2_kept_release(gfx_ctx_vulkan_data_t *vk, bool surface)
    }
 }
 #endif
+static void vulkan_consume_stale_acquires(gfx_ctx_vulkan_data_t *vk);
 
 static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
 {
@@ -3475,6 +3476,28 @@ static void vulkan_destroy_swapchain(gfx_ctx_vulkan_data_t *vk)
        * a rebuild after an out-of-date acquire, or a resize, has
        * not, and a threaded hardware core's work goes on. */
       vulkan_context_wait_frames(vk);
+   }
+
+   /* Destroying a semaphore whose signal is pending makes Mali's
+    * Android WSI lose the device on the next swapchain's first present:
+    * consume the acquired image's and the stale ones first. */
+   if (     vk->context.queue != VK_NULL_HANDLE
+         && vk->context.swapchain_acquire_semaphore != VK_NULL_HANDLE)
+   {
+      if (vk->context.num_stale_acquire_semaphores
+            == VULKAN_MAX_SWAPCHAIN_IMAGES)
+         vulkan_consume_stale_acquires(vk);
+      vk->context.swapchain_stale_acquire_semaphores[
+         vk->context.num_stale_acquire_semaphores++] =
+            vk->context.swapchain_acquire_semaphore;
+      vk->context.swapchain_acquire_semaphore = VK_NULL_HANDLE;
+   }
+   if (     vk->context.queue != VK_NULL_HANDLE
+         && vk->context.num_stale_acquire_semaphores)
+      vulkan_consume_stale_acquires(vk);
+
+   if (vk->swapchain != VK_NULL_HANDLE)
+   {
 #ifdef __SWITCH2__
       if (sw2_keep_swapchain_now)
       {
