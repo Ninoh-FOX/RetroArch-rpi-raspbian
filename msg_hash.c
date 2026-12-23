@@ -17,8 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <compat/strl.h>
-#include <string/stdstring.h> /* for string_replace_substring */
 #include <libretro.h>
 #include <retro_miscellaneous.h> /* ARRAY_SIZE */
 
@@ -38,19 +36,55 @@
 
 /* TODO/FIXME - static public global variable */
 static unsigned uint_user_language;
+static unsigned msg_hash_generation = 1;
 
 int msg_hash_get_help_enum(enum msg_hash_enums msg, char *s, size_t len)
 {
    int ret = msg_hash_get_help_us_enum(msg, s, len);
-   /* Replace line-breaks with "empty line-breaks" for readability */
-   const char *temp = string_replace_substring(s, strlen(s),
-         "\n",    (sizeof("\n")-1),
-         "\n \n", (sizeof("\n \n")-1));
+   size_t read = 0;
+   size_t write;
+   size_t limit;
 
-   if (temp)
+   if (!len)
+      return ret;
+   limit = len - 1;
+   while (read < limit && s[read] && s[read] != '\n')
+      read++;
+   if (read == limit || !s[read])
    {
-      strlcpy(s, temp, len);
-      free((void*)temp);
+      s[read] = '\0';
+      return ret;
+   }
+
+   /* Find the input prefix whose expanded text fits. A final newline
+    * may leave room for only the first one or two replacement bytes. */
+   write = read;
+   while (write < limit && s[read])
+   {
+      size_t width = s[read] == '\n' ? 3 : 1;
+      if (width > limit - write)
+         break;
+      write += width;
+      read++;
+   }
+   if (write < limit && s[read])
+   {
+      memcpy(s + write, "\n ", limit - write);
+      s[limit] = '\0';
+   }
+   else
+      s[write] = '\0';
+
+   /* Fill backwards so unread bytes stay intact. */
+   while (write > read)
+   {
+      char c = s[--read];
+      s[--write] = c;
+      if (c == '\n')
+      {
+         s[--write] = ' ';
+         s[--write] = '\n';
+      }
    }
    return ret;
 }
@@ -77,13 +111,18 @@ void msg_hash_strtab_index_build(msg_hash_strtab_index_t *idx,
       /* Rows are contiguous NUL-terminated strings; recover each
        * row's offset with one walk. */
       const char *p = tab->blob;
+      const char *row = p;
       for (i = 0; i < tab->count; i++)
       {
-         if (tab->ids[i] < (uint32_t)MSG_LAST)
-            id_slots[tab->ids[i]] = (uint32_t)(p - tab->blob) + 1;
-         while (*p)
-            p++;
-         p++;
+         unsigned key = tab->ids[i];
+         if (!(key & MSG_HASH_ALIAS_BIT))
+         {
+            row = p;
+            p += strlen(p) + 1;
+         }
+         key &= ~MSG_HASH_ALIAS_BIT;
+         if (key < (uint32_t)MSG_LAST)
+            id_slots[key] = (uint32_t)(row - tab->blob) + 1;
       }
    }
 
@@ -120,13 +159,18 @@ const char *msg_hash_strtab_lookup(const msg_hash_strtab_t *tab,
    {
       uint32_t i;
       const char *p = tab->blob;
+      const char *row = p;
       for (i = 0; i < tab->count; i++)
       {
-         if (tab->ids[i] == id)
-            return p;
-         while (*p)
-            p++;
-         p++;
+         unsigned key = tab->ids[i];
+         if (!(key & MSG_HASH_ALIAS_BIT))
+         {
+            row = p;
+            p += strlen(p) + 1;
+         }
+         key &= ~MSG_HASH_ALIAS_BIT;
+         if (key == id)
+            return row;
       }
    }
 
@@ -267,233 +311,56 @@ const char *get_user_language_iso639_1(bool limit)
 #include "intl/msg_hash_ga.h"
 #include "intl/msg_hash_th.h"
 
-static const msg_hash_strtab_t msg_hash_strtab_he =
-{ msg_hash_he_ids,
-  (uint32_t)(sizeof(msg_hash_he_ids) / sizeof(msg_hash_he_ids[0])),
-  (const char*)&msg_hash_he_blob };
-static const msg_hash_strtab_t msg_hash_strtab_sk =
-{ msg_hash_sk_ids,
-  (uint32_t)(sizeof(msg_hash_sk_ids) / sizeof(msg_hash_sk_ids[0])),
-  (const char*)&msg_hash_sk_blob };
-static const msg_hash_strtab_t msg_hash_strtab_uk =
-{ msg_hash_uk_ids,
-  (uint32_t)(sizeof(msg_hash_uk_ids) / sizeof(msg_hash_uk_ids[0])),
-  (const char*)&msg_hash_uk_blob };
-static const msg_hash_strtab_t msg_hash_strtab_eo =
-{ msg_hash_eo_ids,
-  (uint32_t)(sizeof(msg_hash_eo_ids) / sizeof(msg_hash_eo_ids[0])),
-  (const char*)&msg_hash_eo_blob };
-static const msg_hash_strtab_t msg_hash_strtab_pl =
-{ msg_hash_pl_ids,
-  (uint32_t)(sizeof(msg_hash_pl_ids) / sizeof(msg_hash_pl_ids[0])),
-  (const char*)&msg_hash_pl_blob };
-static const msg_hash_strtab_t msg_hash_strtab_fi =
-{ msg_hash_fi_ids,
-  (uint32_t)(sizeof(msg_hash_fi_ids) / sizeof(msg_hash_fi_ids[0])),
-  (const char*)&msg_hash_fi_blob };
-static const msg_hash_strtab_t msg_hash_strtab_hu =
-{ msg_hash_hu_ids,
-  (uint32_t)(sizeof(msg_hash_hu_ids) / sizeof(msg_hash_hu_ids[0])),
-  (const char*)&msg_hash_hu_blob };
-static const msg_hash_strtab_t msg_hash_strtab_be =
-{ msg_hash_be_ids,
-  (uint32_t)(sizeof(msg_hash_be_ids) / sizeof(msg_hash_be_ids[0])),
-  (const char*)&msg_hash_be_blob };
-static const msg_hash_strtab_t msg_hash_strtab_en =
-{ msg_hash_en_ids,
-  (uint32_t)(sizeof(msg_hash_en_ids) / sizeof(msg_hash_en_ids[0])),
-  (const char*)&msg_hash_en_blob };
-static const msg_hash_strtab_t msg_hash_strtab_it =
-{ msg_hash_it_ids,
-  (uint32_t)(sizeof(msg_hash_it_ids) / sizeof(msg_hash_it_ids[0])),
-  (const char*)&msg_hash_it_blob };
-static const msg_hash_strtab_t msg_hash_strtab_fa =
-{ msg_hash_fa_ids,
-  (uint32_t)(sizeof(msg_hash_fa_ids) / sizeof(msg_hash_fa_ids[0])),
-  (const char*)&msg_hash_fa_blob };
-static const msg_hash_strtab_t msg_hash_strtab_ast =
-{ msg_hash_ast_ids,
-  (uint32_t)(sizeof(msg_hash_ast_ids) / sizeof(msg_hash_ast_ids[0])),
-  (const char*)&msg_hash_ast_blob };
-static const msg_hash_strtab_t msg_hash_strtab_nl =
-{ msg_hash_nl_ids,
-  (uint32_t)(sizeof(msg_hash_nl_ids) / sizeof(msg_hash_nl_ids[0])),
-  (const char*)&msg_hash_nl_blob };
-static const msg_hash_strtab_t msg_hash_strtab_sv =
-{ msg_hash_sv_ids,
-  (uint32_t)(sizeof(msg_hash_sv_ids) / sizeof(msg_hash_sv_ids[0])),
-  (const char*)&msg_hash_sv_blob };
-static const msg_hash_strtab_t msg_hash_strtab_id =
-{ msg_hash_id_ids,
-  (uint32_t)(sizeof(msg_hash_id_ids) / sizeof(msg_hash_id_ids[0])),
-  (const char*)&msg_hash_id_blob };
-static const msg_hash_strtab_t msg_hash_strtab_cs =
-{ msg_hash_cs_ids,
-  (uint32_t)(sizeof(msg_hash_cs_ids) / sizeof(msg_hash_cs_ids[0])),
-  (const char*)&msg_hash_cs_blob };
-static const msg_hash_strtab_t msg_hash_strtab_ar =
-{ msg_hash_ar_ids,
-  (uint32_t)(sizeof(msg_hash_ar_ids) / sizeof(msg_hash_ar_ids[0])),
-  (const char*)&msg_hash_ar_blob };
-static const msg_hash_strtab_t msg_hash_strtab_fr =
-{ msg_hash_fr_ids,
-  (uint32_t)(sizeof(msg_hash_fr_ids) / sizeof(msg_hash_fr_ids[0])),
-  (const char*)&msg_hash_fr_blob };
-static const msg_hash_strtab_t msg_hash_strtab_cht =
-{ msg_hash_cht_ids,
-  (uint32_t)(sizeof(msg_hash_cht_ids) / sizeof(msg_hash_cht_ids[0])),
-  (const char*)&msg_hash_cht_blob };
-static const msg_hash_strtab_t msg_hash_strtab_de =
-{ msg_hash_de_ids,
-  (uint32_t)(sizeof(msg_hash_de_ids) / sizeof(msg_hash_de_ids[0])),
-  (const char*)&msg_hash_de_blob };
-static const msg_hash_strtab_t msg_hash_strtab_es =
-{ msg_hash_es_ids,
-  (uint32_t)(sizeof(msg_hash_es_ids) / sizeof(msg_hash_es_ids[0])),
-  (const char*)&msg_hash_es_blob };
-static const msg_hash_strtab_t msg_hash_strtab_ca =
-{ msg_hash_ca_ids,
-  (uint32_t)(sizeof(msg_hash_ca_ids) / sizeof(msg_hash_ca_ids[0])),
-  (const char*)&msg_hash_ca_blob };
-static const msg_hash_strtab_t msg_hash_strtab_el =
-{ msg_hash_el_ids,
-  (uint32_t)(sizeof(msg_hash_el_ids) / sizeof(msg_hash_el_ids[0])),
-  (const char*)&msg_hash_el_blob };
-static const msg_hash_strtab_t msg_hash_strtab_jp =
-{ msg_hash_ja_ids,
-  (uint32_t)(sizeof(msg_hash_ja_ids) / sizeof(msg_hash_ja_ids[0])),
-  (const char*)&msg_hash_ja_blob };
-static const msg_hash_strtab_t msg_hash_strtab_ko =
-{ msg_hash_ko_ids,
-  (uint32_t)(sizeof(msg_hash_ko_ids) / sizeof(msg_hash_ko_ids[0])),
-  (const char*)&msg_hash_ko_blob };
-static const msg_hash_strtab_t msg_hash_strtab_pt_pt =
-{ msg_hash_pt_pt_ids,
-  (uint32_t)(sizeof(msg_hash_pt_pt_ids) / sizeof(msg_hash_pt_pt_ids[0])),
-  (const char*)&msg_hash_pt_pt_blob };
-static const msg_hash_strtab_t msg_hash_strtab_ru =
-{ msg_hash_ru_ids,
-  (uint32_t)(sizeof(msg_hash_ru_ids) / sizeof(msg_hash_ru_ids[0])),
-  (const char*)&msg_hash_ru_blob };
-static const msg_hash_strtab_t msg_hash_strtab_tr =
-{ msg_hash_tr_ids,
-  (uint32_t)(sizeof(msg_hash_tr_ids) / sizeof(msg_hash_tr_ids[0])),
-  (const char*)&msg_hash_tr_blob };
-static const msg_hash_strtab_t msg_hash_strtab_val =
-{ msg_hash_val_ids,
-  (uint32_t)(sizeof(msg_hash_val_ids) / sizeof(msg_hash_val_ids[0])),
-  (const char*)&msg_hash_val_blob };
-static const msg_hash_strtab_t msg_hash_strtab_vn =
-{ msg_hash_vn_ids,
-  (uint32_t)(sizeof(msg_hash_vn_ids) / sizeof(msg_hash_vn_ids[0])),
-  (const char*)&msg_hash_vn_blob };
-static const msg_hash_strtab_t msg_hash_strtab_chs =
-{ msg_hash_chs_ids,
-  (uint32_t)(sizeof(msg_hash_chs_ids) / sizeof(msg_hash_chs_ids[0])),
-  (const char*)&msg_hash_chs_blob };
-static const msg_hash_strtab_t msg_hash_strtab_pt_br =
-{ msg_hash_pt_br_ids,
-  (uint32_t)(sizeof(msg_hash_pt_br_ids) / sizeof(msg_hash_pt_br_ids[0])),
-  (const char*)&msg_hash_pt_br_blob };
-static const msg_hash_strtab_t msg_hash_strtab_gl =
-{ msg_hash_gl_ids,
-  (uint32_t)(sizeof(msg_hash_gl_ids) / sizeof(msg_hash_gl_ids[0])),
-  (const char*)&msg_hash_gl_blob };
-static const msg_hash_strtab_t msg_hash_strtab_no =
-{ msg_hash_no_ids,
-  (uint32_t)(sizeof(msg_hash_no_ids) / sizeof(msg_hash_no_ids[0])),
-  (const char*)&msg_hash_no_blob };
-static const msg_hash_strtab_t msg_hash_strtab_ga =
-{ msg_hash_ga_ids,
-  (uint32_t)(sizeof(msg_hash_ga_ids) / sizeof(msg_hash_ga_ids[0])),
-  (const char*)&msg_hash_ga_blob };
-static const msg_hash_strtab_t msg_hash_strtab_th =
-{ msg_hash_th_ids,
-  (uint32_t)(sizeof(msg_hash_th_ids) / sizeof(msg_hash_th_ids[0])),
-  (const char*)&msg_hash_th_blob };
+/* Indexed by the language numbers in the libretro ABI, starting at
+ * Japanese (1). English (0) uses the base table. */
+#define LANG_TABLE(code) { msg_hash_##code##_ids, \
+      ARRAY_SIZE(msg_hash_##code##_ids), (const char*)&msg_hash_##code##_blob }
+static const msg_hash_strtab_t msg_hash_lang_tables[] = {
+   LANG_TABLE(ja),
+   LANG_TABLE(fr),
+   LANG_TABLE(es),
+   LANG_TABLE(de),
+   LANG_TABLE(it),
+   LANG_TABLE(nl),
+   LANG_TABLE(pt_br),
+   LANG_TABLE(pt_pt),
+   LANG_TABLE(ru),
+   LANG_TABLE(ko),
+   LANG_TABLE(cht),
+   LANG_TABLE(chs),
+   LANG_TABLE(eo),
+   LANG_TABLE(pl),
+   LANG_TABLE(vn),
+   LANG_TABLE(ar),
+   LANG_TABLE(el),
+   LANG_TABLE(tr),
+   LANG_TABLE(sk),
+   LANG_TABLE(fa),
+   LANG_TABLE(he),
+   LANG_TABLE(ast),
+   LANG_TABLE(fi),
+   LANG_TABLE(id),
+   LANG_TABLE(sv),
+   LANG_TABLE(uk),
+   LANG_TABLE(cs),
+   LANG_TABLE(val),
+   LANG_TABLE(ca),
+   LANG_TABLE(en),
+   LANG_TABLE(hu),
+   LANG_TABLE(be),
+   LANG_TABLE(gl),
+   LANG_TABLE(no),
+   LANG_TABLE(ga),
+   LANG_TABLE(th),
+};
+#undef LANG_TABLE
 
 static msg_hash_strtab_index_t msg_hash_lang_index;
 
 static const msg_hash_strtab_t *msg_hash_lang_strtab(unsigned lang)
 {
-   switch (lang)
-   {
-      case RETRO_LANGUAGE_FRENCH:
-         return &msg_hash_strtab_fr;
-      case RETRO_LANGUAGE_GERMAN:
-         return &msg_hash_strtab_de;
-      case RETRO_LANGUAGE_SPANISH:
-         return &msg_hash_strtab_es;
-      case RETRO_LANGUAGE_ITALIAN:
-         return &msg_hash_strtab_it;
-      case RETRO_LANGUAGE_PORTUGUESE_BRAZIL:
-         return &msg_hash_strtab_pt_br;
-      case RETRO_LANGUAGE_PORTUGUESE_PORTUGAL:
-         return &msg_hash_strtab_pt_pt;
-      case RETRO_LANGUAGE_DUTCH:
-         return &msg_hash_strtab_nl;
-      case RETRO_LANGUAGE_ESPERANTO:
-         return &msg_hash_strtab_eo;
-      case RETRO_LANGUAGE_POLISH:
-         return &msg_hash_strtab_pl;
-      case RETRO_LANGUAGE_RUSSIAN:
-         return &msg_hash_strtab_ru;
-      case RETRO_LANGUAGE_JAPANESE:
-         return &msg_hash_strtab_jp;
-      case RETRO_LANGUAGE_KOREAN:
-         return &msg_hash_strtab_ko;
-      case RETRO_LANGUAGE_VIETNAMESE:
-         return &msg_hash_strtab_vn;
-      case RETRO_LANGUAGE_CHINESE_SIMPLIFIED:
-         return &msg_hash_strtab_chs;
-      case RETRO_LANGUAGE_CHINESE_TRADITIONAL:
-         return &msg_hash_strtab_cht;
-      case RETRO_LANGUAGE_ARABIC:
-         return &msg_hash_strtab_ar;
-      case RETRO_LANGUAGE_GREEK:
-         return &msg_hash_strtab_el;
-      case RETRO_LANGUAGE_TURKISH:
-         return &msg_hash_strtab_tr;
-      case RETRO_LANGUAGE_SLOVAK:
-         return &msg_hash_strtab_sk;
-      case RETRO_LANGUAGE_PERSIAN:
-         return &msg_hash_strtab_fa;
-      case RETRO_LANGUAGE_HEBREW:
-         return &msg_hash_strtab_he;
-      case RETRO_LANGUAGE_ASTURIAN:
-         return &msg_hash_strtab_ast;
-      case RETRO_LANGUAGE_FINNISH:
-         return &msg_hash_strtab_fi;
-      case RETRO_LANGUAGE_INDONESIAN:
-         return &msg_hash_strtab_id;
-      case RETRO_LANGUAGE_SWEDISH:
-         return &msg_hash_strtab_sv;
-      case RETRO_LANGUAGE_UKRAINIAN:
-         return &msg_hash_strtab_uk;
-      case RETRO_LANGUAGE_CZECH:
-         return &msg_hash_strtab_cs;
-      case RETRO_LANGUAGE_CATALAN_VALENCIA:
-         return &msg_hash_strtab_val;
-      case RETRO_LANGUAGE_CATALAN:
-         return &msg_hash_strtab_ca;
-      case RETRO_LANGUAGE_BRITISH_ENGLISH:
-         return &msg_hash_strtab_en;
-      case RETRO_LANGUAGE_HUNGARIAN:
-         return &msg_hash_strtab_hu;
-      case RETRO_LANGUAGE_BELARUSIAN:
-         return &msg_hash_strtab_be;
-      case RETRO_LANGUAGE_GALICIAN:
-         return &msg_hash_strtab_gl;
-      case RETRO_LANGUAGE_NORWEGIAN:
-         return &msg_hash_strtab_no;
-      case RETRO_LANGUAGE_IRISH:
-         return &msg_hash_strtab_ga;
-      case RETRO_LANGUAGE_THAI:
-         return &msg_hash_strtab_th;
-      default:
-         break;
-   }
-   return NULL;
+   unsigned i = lang - RETRO_LANGUAGE_JAPANESE;
+   return i < ARRAY_SIZE(msg_hash_lang_tables) ? &msg_hash_lang_tables[i] : NULL;
 }
 #endif
 
@@ -617,17 +484,26 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "crc",       FILE_TYPE_CRC },
       { "sha1",      FILE_TYPE_SHA1 },
       { "md5",       FILE_TYPE_MD5 },
-#if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG) && !defined(HAVE_MPV)
+#if defined(HAVE_WEBMPLAYER) && !defined(HAVE_FFMPEG_CORE) && !defined(HAVE_MPV)
+#ifdef HAVE_RAVI
+      { "avi",       FILE_TYPE_AVI },
+#endif
       /* video containers the built-in WebM/MP4 player handles */
       { "mkv",       FILE_TYPE_MKV },
       { "webm",      FILE_TYPE_WEBM },
+#ifdef HAVE_RDVDPLAYER
+      { "vob",       FILE_TYPE_VOB },
+#endif
 #ifdef HAVE_RMP4
       { "mp4",       FILE_TYPE_MP4 },
       { "m4v",       FILE_TYPE_MP4 },
       { "mov",       FILE_TYPE_MOV },
+#ifdef HAVE_RMPEG4
+      { "flv",       FILE_TYPE_FLV },
 #endif
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
+#endif
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV)
       /* video containers */
       { "ogm",       FILE_TYPE_OGM },
       { "mkv",       FILE_TYPE_MKV },
@@ -653,9 +529,18 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "ps",        FILE_TYPE_PS },
       { "ts",        FILE_TYPE_TS },
       { "mxf",       FILE_TYPE_MXF },
+#endif
+#ifdef HAVE_RDVDPLAYER
+      { "ifo",       FILE_TYPE_VOB },
+#endif
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV) || defined(HAVE_RWMA)
       { "wma",       FILE_TYPE_WMA },
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV) || defined(HAVE_AUDIOMIXER)
+#ifdef HAVE_RWMA
+      { "xwma",      FILE_TYPE_WMA },
+      { "xma",       FILE_TYPE_WMA },
+#endif
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV) || defined(HAVE_AUDIOMIXER)
 #if !defined(HAVE_AUDIOMIXER) || defined(HAVE_RMP3)
       { "mp3",       FILE_TYPE_MP3 },
 #endif
@@ -673,11 +558,16 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "s3m",       FILE_TYPE_S3M },
       { "xm",        FILE_TYPE_XM },
 #endif
+#if defined(HAVE_AUDIOMIXER) && defined(HAVE_RDTS_DECODER)
+      { "dts",       FILE_TYPE_DTS },
+#endif
 #if defined(HAVE_AUDIOMIXER) && defined(HAVE_RAAC)
 #ifdef HAVE_RMP4
       { "m4a",       FILE_TYPE_M4A },
 #endif
       { "aac",       FILE_TYPE_AAC },
+      { "loas",      FILE_TYPE_AAC },
+      { "latm",      FILE_TYPE_AAC },
       { "ac3",       FILE_TYPE_AC3 },
       { "eac3",      FILE_TYPE_AC3 },
       { "ec3",       FILE_TYPE_AC3 },
@@ -692,7 +582,7 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "weba",      FILE_TYPE_WEBA },
 #endif
 #endif
-#if defined(HAVE_FFMPEG) || defined(HAVE_MPV)
+#if defined(HAVE_FFMPEG_CORE) || defined(HAVE_MPV)
       /* Further media formats; with FFmpeg, only routed to the player
        * if its build can open them. Extensions claimed above win. */
       { "ogv",       FILE_TYPE_MOVIE_OTHER },
@@ -712,6 +602,8 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "weba",      FILE_TYPE_MUSIC_OTHER },
       { "m4b",       FILE_TYPE_MUSIC_OTHER },
       { "aac",       FILE_TYPE_MUSIC_OTHER },
+      { "loas",      FILE_TYPE_MUSIC_OTHER },
+      { "latm",      FILE_TYPE_MUSIC_OTHER },
       { "ac3",       FILE_TYPE_MUSIC_OTHER },
       { "eac3",      FILE_TYPE_MUSIC_OTHER },
       { "dts",       FILE_TYPE_MUSIC_OTHER },
@@ -731,12 +623,18 @@ enum msg_file_type msg_hash_to_file_type(const char *value)
       { "JPG",       FILE_TYPE_JPEG },
       { "jpeg",      FILE_TYPE_JPEG },
       { "JPEG",      FILE_TYPE_JPEG },
+#if !defined(HAVE_RPDF) || HAVE_RPDF
+      { "pdf",       FILE_TYPE_PDF },
+      { "PDF",       FILE_TYPE_PDF },
+#endif
       { "png",       FILE_TYPE_PNG },
       { "PNG",       FILE_TYPE_PNG },
       { "tga",       FILE_TYPE_TGA },
       { "bmp",       FILE_TYPE_BMP },
       { "webp",      FILE_TYPE_WEBP },
       { "WEBP",      FILE_TYPE_WEBP },
+      { "gif",       FILE_TYPE_GIF },
+      { "GIF",       FILE_TYPE_GIF },
 #endif
 #ifdef HAVE_EASTEREGG
       { "gong",      FILE_TYPE_GONG },
@@ -807,6 +705,8 @@ void msg_hash_set_uint(enum msg_hash_action type, unsigned val)
    {
       case MSG_HASH_USER_LANGUAGE:
          uint_user_language = val;
+         if (!++msg_hash_generation)
+            msg_hash_generation = 1;
 #if defined(MSG_HASH_HAVE_STRTAB)
          msg_hash_us_index_init();
 #ifdef HAVE_LANGEXTRA
@@ -818,6 +718,11 @@ void msg_hash_set_uint(enum msg_hash_action type, unsigned val)
       case MSG_HASH_NONE:
          break;
    }
+}
+
+unsigned msg_hash_get_generation(void)
+{
+   return msg_hash_generation;
 }
 
 const char *msg_hash_get_wideglyph_str(void)

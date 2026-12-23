@@ -53,6 +53,22 @@ int main(void)
          qsa_mock_device_rate(), new_rate);
    CHECK(drv->buffer_size(h) > 0, "buffer_size is zero");
 
+   /* A short direct write retains the suffix even if the caller
+    * immediately reuses its buffer. The next prefix completes it. */
+   {
+      uint8_t block[2048];
+      memset(block, 17, sizeof(block));
+      qsa_mock_limit_once(512);
+      CHECK(drv->write(h, block, sizeof(block)) == sizeof(block), "block accepted");
+      CHECK(qsa_mock_source() == block, "whole block borrowed by QSA");
+      memset(block, 31, sizeof(block));
+      CHECK(drv->write(h, block, 512) == 512, "next prefix accepted");
+      for (i = 0; i < sizeof(block); i++)
+         block[i] = i < 1536 ? 17 : 31;
+      CHECK(!memcmp(qsa_mock_last(), block, sizeof(block)), "short write suffix and next prefix");
+      qsa_mock_drain((size_t)-1);
+   }
+
    printf("   write_avail is what a write takes, across the staging and the device queue\n");
    {
       /* audio_driver.h: buffer_size() is everything between write()
@@ -126,6 +142,39 @@ int main(void)
       } while (w == (ssize_t)sizeof(frame) && tries < 512);
       printf("      accepted %u bytes over %u writes before refusing\n", (unsigned)total, tries);
       CHECK(tries < 512, "non-blocking writes never returned short on a full device");
+   }
+
+   printf("   a lent span reaches the device\n");
+   {
+      void  *span = NULL;
+      size_t got, placed = 0, sent_before;
+      unsigned spins = 0;
+      drv->set_nonblock_state(h, true);
+      qsa_mock_drain(1u << 24);
+      sent_before = qsa_mock_written();
+      /* Through a whole staging block and past it */
+      while (placed <= drv->buffer_size(h) && spins++ < 4096)
+      {
+         got = drv->write_begin(h, 1023, &span);
+         if (!got)
+         {
+            qsa_mock_drain(1u << 24);
+            continue;
+         }
+         CHECK(span != NULL && !(got % 4) && got <= 1023,
+               "a lent span of %u bytes", (unsigned)got);
+         memset(span, 0x5a, got);
+         CHECK(drv->write_end(h, got) == (ssize_t)got,
+               "write_end did not take %u bytes", (unsigned)got);
+         placed += got;
+      }
+      CHECK(placed > drv->buffer_size(h), "only %u bytes lent", (unsigned)placed);
+      CHECK(qsa_mock_written() > sent_before,
+            "a full staging block lent never reached the device");
+      /* Abandoned, nothing is taken */
+      got = drv->write_begin(h, 4, &span);
+      if (got)
+         CHECK(drv->write_end(h, 0) == 0, "an abandoned lend took bytes");
    }
 
    printf("   stop pauses and start resumes\n");

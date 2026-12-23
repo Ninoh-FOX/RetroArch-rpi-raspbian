@@ -6,10 +6,13 @@
 #include "gfx_thumbnail.h"
 #include <retro_atomic.h>
 
+struct gfx_anim_preview;
+struct gfx_anim_preview_audio_track;
+
 typedef struct gfx_media_rect { int x, y, w, h; } gfx_media_rect_t;
 typedef struct gfx_media_layout
 {
-   gfx_media_rect_t panel, timeline, buttons[8];
+   gfx_media_rect_t panel, timeline, buttons[10];
    int unit;
    unsigned button_count;
 } gfx_media_layout_t;
@@ -34,9 +37,25 @@ typedef struct gfx_media_target
    bool (*step)(void *user, int direction);
    void *settings_user;
    bool (*settings)(void *user);
+   bool (*shaders)(void *user);
+   bool (*chapter)(void *user, bool next);
+   bool (*document_page)(void *user, bool next);
+   void (*document_boundary)(void *user, bool last);
+   bool (*spread)(void *user,const char *path);
+   bool (*scroll_spread)(void *user,float rows);
+   bool spread_active;
+   bool image;
+   unsigned image_dims;
    const char *source_path; /* main thread, immutable session path */
+   const struct gfx_anim_preview_audio_track *audio_tracks;
+   bool (*select_audio)(void *user, int index, int64_t now);
+   bool (*request_audio)(void *user, int index);
+   unsigned audio_track_count;
+   int audio_track_index;
    unsigned directions;
    bool subtitle_tracks;
+   bool docked, compact_captions;
+   bool (*dvd_command)(void *user, unsigned buttons);
 } gfx_media_target_t;
 
 typedef struct gfx_media_controls
@@ -46,28 +65,58 @@ typedef struct gfx_media_controls
    gfx_media_layout_t layout;
    int64_t last_activity, drag_us;
    int last_x, last_y, hover, press_target;
-   unsigned focus;
+   unsigned focus, image_zoom;
+   int pan_width, pan_height;
+   bool pan_capture, pan_moved;
+   float pan_x, pan_y; /* Fraction of available travel, -1 to +1. */
    unsigned seek_seconds, hide_seconds;
-   bool configured, subtitle_requested;
-   bool settings_preview;
+   bool configured, subtitle_requested, subtitle_active, mouse_tip;
+   bool suppress_hover;
+   bool settings_preview, statusbars_hidden, external_image;
    bool visible, row_focus, held, dragging, release_inhibit;
 } gfx_media_controls_t;
 
-/* Numeric-only snapshots cross to a video/render thread. Three bounded
- * slot attempts; a busy producer/consumer keeps its previous frame.
+/* Value snapshots, including bounded text, cross to a video/render thread.
+ * Three bounded slot attempts; a busy producer keeps its previous frame.
  * Single producer and single consumer. Zero-initialize once. Never reset this mailbox while a reader runs. */
 typedef struct gfx_media_view
 {
    gfx_media_layout_t layout;
    gfx_media_playback_state_t playback;
    int64_t drag_us;
+   int64_t hover_us;
+   int timeline_hover_x; /* -1 outside the seekable track */
    unsigned focus;
    unsigned seek_seconds;
    unsigned directions;
+   unsigned audio_track_number;
    int hover;
-   bool visible, row_focus, dragging, subtitle_tracks;
-   bool settings_preview;
+   bool visible, row_focus, dragging, subtitle_tracks, button_pressed;
+   bool subtitle_active, mouse_tip;
+   bool compact_captions;
+   bool settings_preview, audio_tracks, shaders, image, statusbars_hidden, external_image;
+   bool dvd, pages, chapters, spread, spread_active;
+   unsigned image_zoom;
+   float pan_x, pan_y;
+   char audio_language[64];
 } gfx_media_view_t;
+
+static INLINE void gfx_media_image_zoom_step(gfx_media_controls_t *c, bool zoom_in)
+{
+   if (zoom_in && c->image_zoom < 4)
+      c->image_zoom++;
+   else if (!zoom_in && c->image_zoom)
+      c->image_zoom--;
+   if (!c->image_zoom)
+      c->pan_x = c->pan_y = 0;
+}
+
+/* Magnify the complete image or page around the centre of its viewport. */
+static INLINE float gfx_media_image_scale(const gfx_media_view_t *view)
+{
+   return 1.0f + 0.5f * view->image_zoom;
+}
+
 typedef struct gfx_media_mailbox
 {
    gfx_media_view_t views[3];
@@ -75,8 +124,15 @@ typedef struct gfx_media_mailbox
 } gfx_media_mailbox_t;
 RETRO_BEGIN_DECLS
 
+unsigned gfx_media_page_directions(unsigned page, unsigned count, bool spread);
+
 void gfx_media_controls_publish(const gfx_media_controls_t *c, gfx_media_mailbox_t *m);
 bool gfx_media_controls_consume(gfx_media_mailbox_t *m, gfx_media_view_t *out);
+void gfx_media_controls_audio_target(gfx_media_target_t *target,
+      const struct gfx_anim_preview *session,
+      bool (*select_audio)(void *user, int index, int64_t now),
+      bool (*request_audio)(void *user, int index));
+
 void gfx_media_controls_thumbnail_target(gfx_thumbnail_t *thumbnail, gfx_media_target_t *out);
 
 void gfx_media_controls_reset(gfx_media_controls_t *c);
@@ -84,6 +140,8 @@ void gfx_media_controls_configure(gfx_media_controls_t *c,
       unsigned seek_seconds, unsigned hide_seconds);
 /* Cancel held/drag state on focus loss, device loss or context reset. */
 void gfx_media_controls_cancel(gfx_media_controls_t *c);
+/* Discard a pending release without changing gamepad focus. */
+void gfx_media_controls_cancel_pointer(gfx_media_controls_t *c);
 bool gfx_media_controls_update(gfx_media_controls_t *c, const gfx_media_target_t *target,
       unsigned width, unsigned height, int64_t now);
 bool gfx_media_controls_action(gfx_media_controls_t *c,

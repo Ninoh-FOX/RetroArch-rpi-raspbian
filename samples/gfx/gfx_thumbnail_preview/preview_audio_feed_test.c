@@ -8,17 +8,32 @@
 #include <formats/audio.h>
 #include <formats/video_player.h>
 #include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
 #include <memmap.h>
 #ifdef PREVIEW_COUNT_READS
 #include <retro_atomic.h>
 #include <streams/file_stream.h>
 static retro_atomic_int_t window_reads, window_bytes;
 int64_t __real_filestream_read(RFILE *file, void *data, int64_t size);
+int64_t __real_filestream_read_at(RFILE *file, void *data, int64_t size,
+      int64_t offset);
 int64_t __wrap_filestream_read(RFILE *file, void *data, int64_t size)
 {
    retro_atomic_fetch_add_int(&window_reads, 1);
    retro_atomic_fetch_add_int(&window_bytes, (int)size);
    return __real_filestream_read(file, data, size);
+}
+/* Reads at an offset count the same; a -1 is counted by the read after */
+int64_t __wrap_filestream_read_at(RFILE *file, void *data, int64_t size,
+      int64_t offset)
+{
+   int64_t got = __real_filestream_read_at(file, data, size, offset);
+   if (got >= 0)
+   {
+      retro_atomic_fetch_add_int(&window_reads, 1);
+      retro_atomic_fetch_add_int(&window_bytes, (int)size);
+   }
+   return got;
 }
 #endif
 #ifdef HAVE_THREADS
@@ -62,6 +77,8 @@ bool image_transfer_anim_stream_set_argb(void *s, enum image_type_enum t, int a)
 
 /* Video drawing is outside this audio test; accidental calls fail loudly. */
 uint64_t mem_stats_free(void) { abort(); return 0; }
+enum image_type_enum image_texture_get_type_len(const char *p, size_t len)
+{ (void)p; (void)len; abort(); return IMAGE_TYPE_NONE; }
 enum image_type_enum image_texture_get_type(const char *p)
 { (void)p; abort(); return IMAGE_TYPE_NONE; }
 void *image_transfer_anim_stream_new_hw_avail(void *b, size_t n, size_t a,
@@ -101,6 +118,13 @@ const uint32_t *image_transfer_anim_stream_next(void *s,
 { (void)s; (void)t; (void)ms; abort(); return NULL; }
 int64_t image_transfer_anim_stream_start_ns(void *s, enum image_type_enum t)
 { (void)s; (void)t; return 0; }
+bool image_transfer_anim_stream_audio_track(const void *s,
+      enum image_type_enum t, unsigned ordinal, video_audio_track_t *out)
+{
+   (void)s; (void)t; (void)ordinal;
+   if (out) memset(out, 0, sizeof(*out));
+   return false;
+}
 bool image_transfer_anim_stream_seekable(void *s, enum image_type_enum t)
 { return s && (t == IMAGE_TYPE_MP4 || t == IMAGE_TYPE_WEBM); }
 bool image_transfer_anim_stream_seek_begin(void *s, enum image_type_enum t,
@@ -152,7 +176,7 @@ static void stopped(audio_mixer_sound_t *s, unsigned reason)
 
 bool audio_driver_mixer_add_stream(audio_mixer_stream_params_t *p)
 {
-   sound = audio_mixer_load_m4a(p->buf, p->bufsize);
+   #include "preview_m4a_load.h"
    audio_mixer_sound_set_data_owner(sound, p->buf_owner, p->buf_owner_free);
    if (!sound) return false;
    audio_mixer_sound_set_avail(sound, p->avail);
@@ -385,8 +409,57 @@ static int run_one(const char *path, unsigned rate)
    return failed;
 }
 
+static int startup_session(const char *path)
+{
+   FILE *file = fopen(path, "rb");
+   uint8_t *data;
+   size_t size, i;
+   long length;
+   rmp4_t *demux;
+   gfx_anim_preview_t *p;
+   float block[128];
+   double energy = 0;
+   int failed;
+   if (!file) return 1;
+   fseek(file, 0, SEEK_END);
+   length = ftell(file);
+   rewind(file);
+   data = length > 0 ? (uint8_t*)malloc((size_t)length) : NULL;
+   size = (size_t)length;
+   if (!data || fread(data, 1, size, file) != size)
+   { free(data); fclose(file); return 1; }
+   fclose(file);
+   demux = rmp4_open_memory(data, size);
+   if (!demux) { free(data); return 1; }
+   p = gfx_anim_preview_wrap(demux, IMAGE_TYPE_MP4, NULL, data, size, false, path);
+   if (!p) { rmp4_close(demux); free(data); return 1; }
+   audio_mixer_init(48000);
+   settings.bools.menu_thumbnail_preview_audio = true;
+   gfx_anim_preview_audio_begin(p);
+   failed = !p->audio_dt || !voice;
+   if (p->audio_dt && size > 8 * 1024 * 1024
+         && data_transfer_window_is_reserved(p->audio_dt)
+         && data_transfer_window_resident(p->audio_dt) >= size)
+      failed = 1;
+   for (i = 0; i < 2048 && voice; i++)
+   {
+      size_t j;
+      if (!gfx_anim_preview_audio_feed(p)) { failed = 1; break; }
+      memset(block, 0, sizeof(block));
+      audio_mixer_mix(block, 64, 1.0f, false);
+      for (j = 0; j < 128; j++) energy += block[j] * block[j];
+   }
+   failed |= energy <= 0;
+   gfx_anim_preview_release(p);
+   audio_mixer_done();
+   rmp4_close(demux);
+   free(data);
+   printf("normal windowed MP4 startup: energy=%g blocks=%lu %s\n", energy, (unsigned long)i, failed ? "FAIL" : "PASS");
+   return failed;
+}
+
 static int prepared_session(const char *path, bool s16, bool webm,
-      int64_t target_us)
+      int64_t target_us, int track)
 {
    FILE *file = fopen(path, "rb");
    uint8_t *data = NULL;
@@ -398,6 +471,7 @@ static int prepared_session(const char *path, bool s16, bool webm,
    void *demux = NULL;
    enum audio_type_enum type = AUDIO_TYPE_AAC;
    enum image_type_enum container = webm ? IMAGE_TYPE_WEBM : IMAGE_TYPE_MP4;
+   int reference_track = track;
    size_t size, got, frames = 123, resident = 0;
    bool reserved = false;
    unsigned rate, channels, i, steps;
@@ -410,10 +484,16 @@ static int prepared_session(const char *path, bool s16, bool webm,
    size = (size_t)length;
    data = (uint8_t*)malloc(size);
    if (!data || fread(data, 1, size, file) != size) goto done;
-   if (webm) type = audio_transfer_webm_audio_type(data, size);
+   if (webm) type = audio_transfer_webm_audio_track_type(data, size, track);
+   else type = audio_transfer_mp4_resolve_track(data, size, size, track, &reference_track);
    reference = audio_transfer_new(type);
    if (!reference) goto done;
    audio_transfer_set_buffer_ptr(reference, type, data, size);
+   if (type == AUDIO_TYPE_MP3 || type == AUDIO_TYPE_LPCM)
+      audio_transfer_set_avail(reference, type, size);
+   else
+      reference_track = track;
+   if (!audio_transfer_set_container_track(reference, type, reference_track)) goto done;
    if (!audio_transfer_start(reference, type)
          || !audio_transfer_info(reference, type, &channels, &rate, NULL)
          || !channels || channels > 2) goto done;
@@ -433,7 +513,8 @@ static int prepared_session(const char *path, bool s16, bool webm,
    demux = webm ? (void*)rwebm_open_memory(data, size) : (void*)rmp4_open_memory(data, size);
    if (!demux) goto done;
    p = gfx_anim_preview_wrap(demux, container, NULL, data, size, false, path);
-   if (!p) goto done;
+   if (!p || !gfx_anim_preview_audio_set_track(p, track)
+         || gfx_anim_preview_audio_set_track(p, -2)) goto done;
    audio_mixer_init(rate);
    prepared_s16 = s16;
    gfx_anim_preview_set_paused(p, true);
@@ -454,6 +535,8 @@ static int prepared_session(const char *path, bool s16, bool webm,
       if (gfx_anim_preview_seek_step(p, target_us, true, &position)
             != VIDEO_PLAYER_SEEK_PROGRESS || p->seek_audio)
          goto mixer_done;
+      /* A later request cannot alter preparation already in this seek. */
+      if (track >= 0 && !gfx_anim_preview_audio_set_track(p, 1)) goto mixer_done;
       if (gfx_anim_preview_seek_step(p, target_us, false, &position)
             != VIDEO_PLAYER_SEEK_PROGRESS || !p->seek_audio)
          goto mixer_done;
@@ -1035,6 +1118,17 @@ static int bounded_video_seek(void)
             }
             seek_probe_boundary = 0;
             seek_probe_sparse = seek_probe_wait = true;
+            /* The index is resident beyond playback's read limit. */
+            seek_probe_anchor = 65536;
+            seek_probe_avail = seek_probe_anchor;
+            seek_probe_stride = 0;
+            seek_probe_calls = seek_probe_end = 0;
+            p.seek_phase = 1;
+            p.seek_feed_anchor = seek_probe_anchor;
+            p.seek_feed_hi = seek_probe_anchor + 4096;
+            if (!seek_pending(gfx_anim_preview_seek_step(&p, 0, false, &position))
+                  || seek_probe_avail < seek_probe_anchor + 10)
+               failed = 1;
             seek_probe_calls = seek_probe_end = 0;
             seek_probe_stride = 128;
             seek_probe_anchor = 65536;
@@ -1127,6 +1221,26 @@ int main(int argc, char **argv)
    int first_arg = prepared_only ? 2 : 1;
    int i, failed = argc <= first_arg;
    gfx_anim_preview_t fallback;
+   if (argc == 4 && !strcmp(argv[1], "--selected-track"))
+   {
+      bool selected_webm = !strcmp(argv[2], "webm");
+      return prepared_session(argv[3], false, selected_webm, 50000, 2)
+         | prepared_session(argv[3], true, selected_webm, 50000, 2);
+   }
+   if (argc == 3 && !strcmp(argv[1], "--pcm-seek"))
+      return prepared_session(argv[2], false, false, 250000, -1)
+         | prepared_session(argv[2], true, false, 520000, -1);
+   if (argc == 3 && !strcmp(argv[1], "--mpeg-seek"))
+      return prepared_session(argv[2], false, false, 15000000, -1)
+         | prepared_session(argv[2], true, false, 5000000, -1);
+   if (argc == 3 && !strcmp(argv[1], "--ac3-seek"))
+      return prepared_session(argv[2], false, false, 3000000, -1)
+         | prepared_session(argv[2], true, false, 1000000, -1);
+   if (argc == 3 && !strcmp(argv[1], "--startup"))
+      return startup_session(argv[2]);
+   if (argc == 3 && !strcmp(argv[1], "--ac3"))
+      return prepared_session(argv[2], false, false, 50000, -1)
+         | prepared_session(argv[2], true, false, 50000, -1);
    if (argc == 2 && !strcmp(argv[1], "--seek-batch")) return bounded_video_seek();
    failed |= bounded_video_seek();
    if (argc == 3 && !strcmp(argv[1], "--continuous-webm"))
@@ -1144,12 +1258,12 @@ int main(int argc, char **argv)
    if (gfx_anim_preview_clock(&fallback, 10000) != 3000) failed = 1;
    for (i = first_arg; i < argc; i++)
    {
-      failed |= prepared_session(argv[i], false, webm_only, 1250000);
-      failed |= prepared_session(argv[i], true, webm_only, 1250000);
+      failed |= prepared_session(argv[i], false, webm_only, 1250000, -1);
+      failed |= prepared_session(argv[i], true, webm_only, 1250000, -1);
       if (webm_only)
       {
-         failed |= prepared_session(argv[i], false, true, 3250000);
-         failed |= prepared_session(argv[i], true, true, 3250000);
+         failed |= prepared_session(argv[i], false, true, 3250000, -1);
+         failed |= prepared_session(argv[i], true, true, 3250000, -1);
          continue;
       }
       failed |= bounded_aac_seek(argv[i]);

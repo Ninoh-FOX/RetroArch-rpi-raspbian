@@ -17,6 +17,7 @@
 #define MENU_CBS_H__
 
 #include <stdlib.h>
+#include <stdint.h>
 
 #include <boolean.h>
 #include <retro_common_api.h>
@@ -32,6 +33,38 @@
 #include "../msg_hash.h"
 
 RETRO_BEGIN_DECLS
+
+/* Label to table-row lookup for the bind tables, whose rows name a
+ * label by its msg_hash id and were matched by a linear string_is_equal
+ * against msg_hash_to_str() of every row - for every entry appended,
+ * though nearly all entries (files, playlist rows) match no row.  The
+ * index hashes each row's string once per msg_hash generation into
+ * caller-owned slots; a lookup is one hash of @label and a probe.
+ * Same answers as the scan: the first row whose string equals @label. */
+typedef struct menu_label_index
+{
+   uint16_t *buckets;     /* @cap entries: row + 1, 0 = empty    */
+   size_t    cap;         /* power of two, at least twice the rows */
+   unsigned  generation;  /* msg_hash generation buckets were built for */
+} menu_label_index_t;
+
+#define MENU_LABEL_INDEX(slots_array) \
+   { (slots_array), sizeof(slots_array) / sizeof((slots_array)[0]), 0 }
+
+/* @row_id returns the msg_hash id row @i of @rows names.
+ * Returns the first matching row, or -1. */
+int menu_label_index_find(menu_label_index_t *ix,
+      const void *rows, size_t count,
+      enum msg_hash_enums (*row_id)(const void *rows, size_t i),
+      const char *label);
+
+/* The same, for tables keyed by the entry's own msg_hash id rather
+ * than its label: the first row naming @id, or -1.  Ids do not change
+ * with the language, so the buckets are filled once. */
+int menu_enum_index_find(menu_label_index_t *ix,
+      const void *rows, size_t count,
+      enum msg_hash_enums (*row_id)(const void *rows, size_t i),
+      enum msg_hash_enums id);
 
 enum
 {
@@ -54,6 +87,11 @@ enum
    ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_RIGHT_THUMBNAIL_MODE,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_LEFT_THUMBNAIL_MODE,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_PLAYLIST_SORT_MODE,
+   ACTION_OK_DL_PLAYLIST_VIEW_FOLDER,
+   ACTION_OK_DL_PLAYLIST_VIEW_OPTIONS,
+   ACTION_OK_DL_PLAYLIST_VIEW_SORT,
+   ACTION_OK_DL_PLAYLIST_VIEW_GROUP,
+
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_METHOD,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_USE_DB,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_SCAN_DB_SELECT,
@@ -65,6 +103,8 @@ enum
    ACTION_OK_DL_DROPDOWN_BOX_LIST_INPUT_DESCRIPTION,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_INPUT_DESCRIPTION_KBD,
    ACTION_OK_DL_DROPDOWN_BOX_LIST_INPUT_SELECT_RESERVED_DEVICE,
+   ACTION_OK_DL_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS,
+   ACTION_OK_DL_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS_ADD,
 #ifdef ANDROID
    ACTION_OK_DL_DROPDOWN_BOX_LIST_INPUT_SELECT_PHYSICAL_KEYBOARD,
 #endif
@@ -105,6 +145,8 @@ enum
    ACTION_OK_DL_FILE_BROWSER_SELECT_FILE,
    ACTION_OK_DL_FILE_BROWSER_SELECT_DIR,
    ACTION_OK_DL_INPUT_SETTINGS_LIST,
+   ACTION_OK_DL_INPUT_CONTROLLERS_LIST,
+   ACTION_OK_DL_INPUT_HEADSET_CONTROLS_LIST,
    ACTION_OK_DL_INPUT_TURBO_FIRE_SETTINGS_LIST,
    ACTION_OK_DL_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST,
    ACTION_OK_DL_INPUT_SENSOR_SETTINGS_LIST,
@@ -118,13 +160,20 @@ enum
    ACTION_OK_DL_VIDEO_WINDOWED_MODE_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_SYNCHRONIZATION_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_OUTPUT_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_THREADING_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_SCALING_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_HDR_SETTINGS_LIST,
    ACTION_OK_DL_VIDEO_STEREO_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_GAME_SCREENS_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_HEADSET_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_SCREEN_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+   ACTION_OK_DL_VIDEO_SCREEN_SHADER_LIST,
    ACTION_OK_DL_VIDEO_DLSS_NR_SETTINGS_LIST,
    ACTION_OK_DL_CRT_SWITCHRES_SETTINGS_LIST,
    ACTION_OK_DL_AUDIO_SETTINGS_LIST,
    ACTION_OK_DL_AUDIO_OUTPUT_SETTINGS_LIST,
+   ACTION_OK_DL_AUDIO_THREADING_SETTINGS_LIST,
 #ifdef HAVE_MICROPHONE
    ACTION_OK_DL_MICROPHONE_SETTINGS_LIST,
 #endif
@@ -158,6 +207,7 @@ enum
    ACTION_OK_DL_ACCOUNTS_FACEBOOK_LIST,
    ACTION_OK_DL_ACCOUNTS_KICK_LIST,
    ACTION_OK_DL_USER_BINDS_LIST,
+   ACTION_OK_DL_INPUT_PORT_CONTROLLERS_LIST,
    ACTION_OK_DL_CONTENT_LIST,
    ACTION_OK_DL_REMAP_FILE,
    ACTION_OK_DL_OVERRIDE_FILE,
@@ -166,6 +216,8 @@ enum
    ACTION_OK_DL_DISK_IMAGE_APPEND_LIST,
    ACTION_OK_DL_SUBSYSTEM_ADD_LIST,
    ACTION_OK_DL_SUBSYSTEM_LOAD,
+   ACTION_OK_DL_SESSION_CORE_LIST,
+   ACTION_OK_DL_SESSION_ADD_ROM,
    ACTION_OK_DL_PLAYLIST_COLLECTION,
    ACTION_OK_DL_CONTENT_COLLECTION_LIST,
    ACTION_OK_DL_CHEAT_FILE,
@@ -199,6 +251,7 @@ enum
    ACTION_OK_DL_ONSCREEN_OVERLAY_SETTINGS_LIST,
    ACTION_OK_DL_OSK_OVERLAY_SETTINGS_LIST,
    ACTION_OK_DL_OVERLAY_LIGHTGUN_SETTINGS_LIST,
+   ACTION_OK_DL_OVERLAY_EDITOR_LIST,
    ACTION_OK_DL_OVERLAY_MOUSE_SETTINGS_LIST,
    ACTION_OK_DL_ONSCREEN_NOTIFICATIONS_SETTINGS_LIST,
    ACTION_OK_DL_ONSCREEN_NOTIFICATIONS_VIEWS_SETTINGS_LIST,
@@ -235,6 +288,7 @@ enum
    ACTION_OK_DL_WIFI_NETWORKS_LIST,
    ACTION_OK_DL_NETWORK_SETTINGS_LIST,
    ACTION_OK_DL_SUBSYSTEM_SETTINGS_LIST,
+   ACTION_OK_DL_SESSION_SETUP,
    ACTION_OK_DL_NETWORK_HOSTING_SETTINGS_LIST,
    ACTION_OK_DL_NETPLAY_KICK_LIST,
    ACTION_OK_DL_NETPLAY_BAN_LIST,
@@ -245,6 +299,7 @@ enum
    ACTION_OK_DL_DIRECTORY_SETTINGS_LIST,
    ACTION_OK_DL_PRIVACY_SETTINGS_LIST,
    ACTION_OK_DL_MIDI_SETTINGS_LIST,
+   ACTION_OK_DL_CAMERA_SETTINGS_LIST,
    ACTION_OK_DL_LOAD_DISC_LIST,
    ACTION_OK_DL_DUMP_DISC_LIST,
 #ifdef HAVE_LAKKA
@@ -257,6 +312,7 @@ enum
 #endif
    ACTION_OK_DL_CDROM_INFO_DETAIL_LIST,
    ACTION_OK_DL_RGUI_MENU_THEME_PRESET,
+   ACTION_OK_DL_VULKAN_DRIVER,
    ACTION_OK_DL_MANUAL_CONTENT_SCAN_LIST,
    ACTION_OK_DL_MANUAL_CONTENT_SCAN_DAT_FILE,
    ACTION_OK_DL_CORE_RESTORE_BACKUP_LIST,
@@ -293,43 +349,64 @@ void action_ok_manual_content_scan_set_dir(const char *content_dir);
 
 bool action_ok_manual_content_scan_dir_browsing(void);
 
-/**
- * @brief Open a Content Downloader category list
- *
- * Fetches the remote 'cores/.index-dirs' index and pushes the list of
- * content sub-folders to the menu.
- *
- * @param path Path of the originating menu entry (unused for this list)
- * @param label Label of the originating menu entry (unused for this list)
- * @param type Type of the originating menu entry
- * @param idx Index of the originating menu entry
- * @param entry_idx Entry index of the originating menu entry
- * @return 0 on success
- */
-int action_ok_core_content_dirs_list(const char *path,
-      const char *label, unsigned type, size_t idx, size_t entry_idx);
-
 void input_keyboard_mapping_bits(unsigned mode, unsigned key);
 
 unsigned libretro_device_get_size(unsigned *devices, size_t devices_size, unsigned port);
 
+/* Loads the remap file at @path, handing the core the device types it
+ * sets. */
+bool menu_remap_file_load(const char *path);
+
+/* Saves the remaps as @name in the core's remap folder. */
+int menu_remap_file_save_as(const char *name);
+
+/* Loads override file @path in place of the overrides in effect,
+ * keeping which pad plays as which player. */
+bool menu_override_file_load(const char *path);
+
+/* Saves the settings that differ from the config as override @name,
+ * telling the outcome as the menu does: 1 saved, 0 or -1 not. */
+int menu_override_file_save_as(const char *name);
+
+/* Saves the menu shader as preset @name, telling the outcome. */
+bool menu_shader_preset_save_as(const char *name);
+
 /* End of function callbacks */
 
+/* Parent menu distinctions shared by both directional binders. */
+enum menu_cbs_parent
+{
+   MENU_CBS_PARENT_OTHER,
+   MENU_CBS_PARENT_CORE,
+   MENU_CBS_PARENT_MAIN,
+   MENU_CBS_PARENT_TAB,
+   MENU_CBS_PARENT_PLAYLISTS
+};
+
+enum menu_cbs_navigation
+{
+   MENU_CBS_NAV_DEFAULT,
+   MENU_CBS_NAV_MAIN,
+   MENU_CBS_NAV_GROUP,
+   MENU_CBS_NAV_SCROLL
+};
+
 int menu_cbs_init_bind_left(menu_file_list_cbs_t *cbs,
-      const char *path,
-      const char *label, size_t lbl_len,
-      unsigned type, size_t idx,
-      const char *menu_label, size_t menu_lbl_len);
+      unsigned type, enum menu_cbs_parent parent, enum menu_cbs_navigation nav);
 
 int menu_cbs_init_bind_right(menu_file_list_cbs_t *cbs,
-      const char *path,
-      const char *label, size_t lbl_len,
-      unsigned type, size_t idx,
-      const char *menu_label, size_t menu_lbl_len);
+      unsigned type, enum menu_cbs_parent parent, enum menu_cbs_navigation nav);
 
 int menu_cbs_init_bind_get_string_representation(menu_file_list_cbs_t *cbs,
-      const char *path, const char *label, size_t lbl_len,
+      const char *path, const char *label,
       unsigned type, size_t idx);
+
+bool menu_cbs_plain_playlist_value(const menu_file_list_cbs_t *cbs,
+      unsigned *width, char *value, size_t len);
+
+/* Borrow an unformatted browser filename with no separate description.
+ * NULL means the caller must resolve the title and sublabel normally. */
+const char *menu_cbs_get_file_caption(const struct menu_row *item);
 
 int menu_cbs_init_bind_label(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
@@ -344,11 +421,13 @@ size_t menu_cbs_sublabel_for_enum(enum msg_hash_enums enum_idx,
       unsigned type, size_t size, char *s, size_t len);
 
 int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
-      const char *path, const char *label, size_t lbl_len,
+      const char *path, const char *label,
       unsigned type, size_t idx);
 
 int menu_cbs_init_bind_info(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
+
+bool menu_cbs_start_resets_setting(const menu_file_list_cbs_t *cbs);
 
 int menu_cbs_init_bind_start(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
@@ -356,18 +435,19 @@ int menu_cbs_init_bind_start(menu_file_list_cbs_t *cbs,
 int menu_cbs_init_bind_drag(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
 
+void menu_apply_wallpaper_path(const char *path);
 int menu_cbs_init_bind_drop(menu_file_list_cbs_t *cbs,
       const char *path, const char *label, unsigned type, size_t idx);
 
 int menu_cbs_init_bind_cancel(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx,
       const char *menu_label, size_t menu_lbl_len);
 
 int menu_cbs_init_bind_ok(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx,
       const char *menu_label, size_t menu_lbl_len);
 
@@ -393,6 +473,11 @@ int action_scan_file(const char *path,
 
 /* Loads menu->scratch2_buf (directory) + menu->scratch_buf (file),
  * detecting the core. */
+int menu_load_content_file(const char *file, const char *path,
+      const char *label, unsigned type, size_t idx, size_t entry_idx, bool file_reference);
+int menu_load_content_path(const char *path, unsigned core_type);
+int menu_load_core_path(const char *path);
+
 int action_ok_load_archive_detect_core(const char *path,
       const char *label, unsigned type, size_t idx, size_t entry_idx);
 
@@ -402,6 +487,12 @@ int action_ok_core_option_dropdown_list(const char *path,
 void cb_generic_download(retro_task_t *task,
       void *task_data,
       void *user_data, const char *err);
+
+#ifdef HAVE_NETWORKING
+int action_ok_download_bundle(enum msg_hash_enums enum_idx);
+#endif
+
+int menu_action_ok_playlist_view_options(size_t idx);
 
 RETRO_END_DECLS
 

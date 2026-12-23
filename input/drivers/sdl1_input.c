@@ -233,7 +233,7 @@ static void sdl1_poll_mouse(sdl1_input_t *sdl)
  * port's, and the mouse stands for one touch, its left button. */
 static void sdl1_publish_pointers(sdl1_input_t *sdl)
 {
-   input_pointer_frame_t frame;
+   input_pointer_frame_t *frame = input_driver_pointers_lend();
    unsigned buttons = 0;
 
    if (sdl->mouse_l)
@@ -250,45 +250,57 @@ static void sdl1_publish_pointers(sdl1_input_t *sdl)
       buttons |= INPUT_POINTER_WHEEL_UP;
    if (sdl->mouse_wd)
       buttons |= INPUT_POINTER_WHEEL_DOWN;
-   frame.pos     = sdl->mouse_abs;
-   frame.rel     = sdl->mouse_rel;
-   frame.buttons = (uint16_t)buttons;
+   frame->pos     = sdl->mouse_abs;
+   frame->rel     = sdl->mouse_rel;
+   frame->buttons = (uint16_t)buttons;
 
-   input_driver_publish_pointers(&frame, 1,
+   input_driver_publish_pointers(frame, 1,
          INPUT_POINTERS_BY_MOUSE_INDEX | INPUT_POINTERS_AIM_EVERY_PORT);
 }
 
 static void sdl1_input_poll(void *data)
 {
-   SDL_Event event;
+   SDL_Event events[8];
+   int next_event = 0;
+   int count = 0;
    sdl1_input_t *sdl = (sdl1_input_t*)data;
 
    SDL_PumpEvents();
 
    sdl1_poll_mouse(sdl);
 
-   while (SDL_PeepEvents(&event, 1,
-            SDL_GETEVENT, SDL_KEYEVENTMASK) > 0)
+   for (;;)
    {
-      if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP)
+      const SDL_Event *event;
+
+      if (next_event == count)
+      {
+         count = SDL_PeepEvents(events, sizeof(events) / sizeof(events[0]),
+               SDL_GETEVENT, SDL_KEYEVENTMASK);
+         if (count <= 0)
+            break;
+         next_event = 0;
+      }
+      event = &events[next_event++];
+      if (event->type == SDL_KEYDOWN || event->type == SDL_KEYUP)
       {
          uint16_t mod  = 0;
          unsigned code = input_keymaps_translate_keysym_to_rk(
-               event.key.keysym.sym);
+               event->key.keysym.sym);
 
-         if (event.key.keysym.mod & KMOD_SHIFT)
+         if (event->key.keysym.mod & KMOD_SHIFT)
             mod |= RETROKMOD_SHIFT;
 
-         if (event.key.keysym.mod & KMOD_CTRL)
+         if (event->key.keysym.mod & KMOD_CTRL)
             mod |= RETROKMOD_CTRL;
 
-         if (event.key.keysym.mod & KMOD_ALT)
+         if (event->key.keysym.mod & KMOD_ALT)
             mod |= RETROKMOD_ALT;
 
-         if (event.key.keysym.mod & KMOD_NUM)
+         if (event->key.keysym.mod & KMOD_NUM)
             mod |= RETROKMOD_NUMLOCK;
 
-         if (event.key.keysym.mod & KMOD_CAPS)
+         if (event->key.keysym.mod & KMOD_CAPS)
             mod |= RETROKMOD_CAPSLOCK;
 
          {
@@ -296,7 +308,7 @@ static void sdl1_input_poll(void *data)
             uint32_t character = input_keymaps_translate_rk_to_ascii(
                   (enum retro_key)code, (enum retro_mod)mod);
 
-            input_keyboard_event(event.type == SDL_KEYDOWN, code,
+            input_keyboard_event(event->type == SDL_KEYDOWN, code,
                   character, mod, RETRO_DEVICE_KEYBOARD);
          }
       }

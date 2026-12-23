@@ -18,9 +18,7 @@ SOURCES_C := \
 	stopped_submit_test.c \
 	../../../audio/audio_upmix.c \
 	../../../audio/audio_stretch.c \
-	../../../audio/audio_pipeline_stretch.c \
 	../../../audio/audio_speed_lpf.c \
-	../../../audio/audio_binaural.c \
 	stubs_retroarch.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
 	$(LIBRETRO_COMM_DIR)/lists/dir_list.c \
@@ -31,6 +29,8 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
 	$(LIBRETRO_COMM_DIR)/queues/retro_spsc.c \
+	../mixer_fold_stub.c \
+	$(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/float_to_s16.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/s16_to_float.c \
 	$(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
@@ -54,7 +54,7 @@ SOURCES_C := \
 
 CFLAGS += -Wall $(INCDIRS)
 CFLAGS += -DRARCH_INTERNAL -DHAVE_THREADS -DHAVE_AUDIOMIXER -DHAVE_MENU \
-	-DHAVE_CONFIGFILE -D_GNU_SOURCE
+	-DHAVE_CONFIGFILE -D_GNU_SOURCE -DHAVE_RUNAHEAD -DHAVE_DYNAMIC -DHAVE_REWIND
 LDFLAGS += -lm -lpthread
 
 ifneq ($(SAN),)

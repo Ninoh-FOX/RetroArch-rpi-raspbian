@@ -30,7 +30,7 @@
 
 #include <net/net_http.h>
 #include <net/net_compat.h>
-#include <lists/string_list.h>
+#include <features/features_cpu.h>
 
 #define MAX_CONNS   16
 #define CONN_BUF    (256 * 1024)
@@ -51,9 +51,7 @@ static void check(int ok, const char *what)
 
 static int64_t now_ms(void)
 {
-   struct timeval tv;
-   gettimeofday(&tv, NULL);
-   return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+   return cpu_features_get_time_usec() / 1000;
 }
 
 static unsigned char pat(size_t i)
@@ -566,7 +564,10 @@ static void xfer_run_url(struct xfer *x, const char *url)
    if (x->use_sink)
    {
       sink_len = 0;
-      net_http_connection_set_sink(conn, test_sink, NULL);
+      if (x->use_sink == 2)
+         net_http_connection_set_range_sink(conn, test_sink, NULL);
+      else
+         net_http_connection_set_sink(conn, test_sink, NULL);
    }
    h = net_http_new(conn);
    net_http_connection_free(conn);
@@ -905,6 +906,10 @@ static void run_section_a3(void)
       { "HTTP/1.1 307 Temporary Redirect\r\nLocation: /put2\r\nContent-Length: 0\r\n\r\n", 0, B_NONE, 0 },
       { "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok", 0, B_NONE, 0 },
    };
+   static const struct step s_partial[] = {
+      { "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n", 0, B_NONE, 0 },
+      { "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\no\r\n1\r\nk\r\n0\r\n\r\n", 0, B_NONE, 0 },
+   };
    static const struct step s_sink[] = {
       { "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 13\r\n\r\nredirect-body", 0, B_NONE, 0 },
       { OK_2, 0, B_NONE, 0 },
@@ -982,6 +987,20 @@ static void run_section_a3(void)
    xfer_run(&a, "/start");
    check(a.done && !a.err && sink_len == 2 && !memcmp(sink_buf, "ok", 2),
          "302 with a body and a sink: only the final body reaches the sink");
+   xfer_free(&a);
+
+   case_begin(s_partial, 2, 0);
+   a.use_sink = 2;
+   xfer_run(&a, "/start");
+   check(a.done && !a.err && !a.data && sink_len == 2
+         && !memcmp(sink_buf, "ok", 2), "range sink streams redirected 206");
+   xfer_free(&a);
+
+   case_begin(s_sink, 2, 0);
+   a.use_sink = 2;
+   xfer_run(&a, "/start");
+   check(a.done && !a.err && !sink_len && a.data && a.len == 2
+         && !memcmp(a.data, "ok", 2), "range sink retains buffered 200");
    xfer_free(&a);
 }
 
@@ -1201,14 +1220,10 @@ static char many_head[8192];
 static void run_section_headers(void)
 {
    struct xfer a;
-   struct string_list *l;
-   struct http_connection_t *conn;
-   struct http_t *h;
    const char *line;
    unsigned long few, many;
    size_t off, i;
    int n;
-   char url[128];
    struct step st[1];
    static const struct step s_one[] = {
       { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 0, B_NONE, 0 },
@@ -1259,22 +1274,7 @@ static void run_section_headers(void)
          "64 header lines cost no per-line allocations");
    xfer_free(&a);
 
-   /* Legacy string_list accessor, for code outside RetroArch. */
-   case_begin(s_vals, 1, 0);
-   snprintf(url, sizeof(url), "http://127.0.0.1:%d/legacy", srv_port);
-   conn = net_http_connection_new(url, "GET", NULL);
-   net_http_connection_iterate(conn);
-   net_http_connection_done(conn);
-   h = net_http_new(conn);
-   net_http_connection_free(conn);
-   while (h && !net_http_update(h, NULL, NULL))
-      net_http_wait(h, 20);
-   l = net_http_headers_ex(h, false);
-   check(l && l->size == 5 && !strcmp(l->elems[1].data, "ETag:   \"v1\""),
-         "net_http_headers_ex: legacy string_list still built from the block");
-   if (l)
-      string_list_free(l);
-   net_http_delete(h);
+
 }
 
 /* ---- interim responses do not frame the final one ---- */
@@ -1363,7 +1363,11 @@ static int64_t xfer_timed(struct xfer *x, const char *path)
 
 static int stalled_in_time(const struct xfer *x, int64_t ms)
 {
-   return x->done && x->err && ms >= STALL_MS && ms < CASE_MS;
+   int ok = x->done && x->err && ms >= STALL_MS && ms < CASE_MS;
+   if (!ok)
+      fprintf(stderr, "stall: done=%d err=%d status=%d len=%lu elapsed=%ld ms\n",
+            x->done, x->err, x->status, (unsigned long)x->len, (long)ms);
+   return ok;
 }
 
 static void run_section_stall(void)

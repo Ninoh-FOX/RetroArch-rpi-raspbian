@@ -27,7 +27,7 @@
 #include <retro_spsc.h>
 #include <retro_inline.h>
 #include <retro_math.h>
-#include <lists/string_list.h>
+#include "../device_list.h"
 #include <string/stdstring.h>
 
 #include "SDL.h"
@@ -70,15 +70,25 @@ static size_t sdl2_ring_room(const retro_spsc_t *ring, size_t ring_size)
 }
 
 
+/* Both devices are paused while their new, empty rings are primed. */
+static void sdl2_prime_ring(retro_spsc_t *ring, size_t bytes)
+{
+   void *span;
+   if (retro_spsc_write_reserve(ring, &span, bytes))
+   {
+      memset(span, 0, bytes);
+      retro_spsc_write_end(ring, bytes);
+   }
+}
+
 /* The frontend builds the device list whether or not the driver came
  * up, so enumeration cannot assume SDL_INIT_AUDIO is already on: bring
  * the subsystem up for the query and put it back down. SDL refcounts
  * it, so a running driver is left alone. */
-static struct string_list *sdl2_audio_enumerate(bool capture)
+static struct audio_device_list *sdl2_audio_enumerate(bool capture)
 {
    int i, num;
-   union string_list_elem_attr attr;
-   struct string_list *sl;
+   struct audio_device_list *sl;
    bool inited = (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) != 0;
 
    if (!inited && SDL_InitSubSystem(SDL_INIT_AUDIO) < 0)
@@ -88,16 +98,15 @@ static struct string_list *sdl2_audio_enumerate(bool capture)
       return NULL;
    }
 
-   if ((sl = string_list_new()))
+   if ((sl = audio_device_list_new()))
    {
-      attr.i = 0;
       num    = SDL_GetNumAudioDevices(capture);
 
       for (i = 0; i < num; i++)
       {
          const char *name = SDL_GetAudioDeviceName(i, capture);
          if (name)
-            string_list_append(sl, name, attr);
+            audio_device_list_append(sl, name, 0);
       }
    }
 
@@ -213,7 +222,6 @@ static void *sdl2_microphone_open_mic(void *driver_context, const char *device,
 {
    int frames;
    size_t bufsize;
-   void *tmp                    = NULL;
    sdl2_microphone_handle_t *mic = NULL;
    SDL_AudioSpec desired_spec   = {0};
 
@@ -339,28 +347,14 @@ static void *sdl2_microphone_open_mic(void *driver_context, const char *device,
 
    /* Create a buffer twice as big as needed and prefill the buffer. */
    bufsize            = mic->device_spec.samples * 2 * (SDL_AUDIO_BITSIZE(mic->device_spec.format) / 8);
-   tmp                = calloc(1, bufsize);
    mic->ring_size     = bufsize;
    mic->ring_init     = retro_spsc_init(&mic->ring, bufsize);
 
    RARCH_DBG("[SDL audio] Initialized microphone sample queue with %u bytes.\n", bufsize);
 
-   /* Bail to the existing 'error' label on OOM - it frees 'mic' and
-    * returns NULL, same as the outer calloc-failure path at the top
-    * of this function.  'tmp' is freed by the 'if (tmp)' block below,
-    * not here (calloc may have succeeded even if the ring init
-    * failed, so defer tmp cleanup to after the guard). */
    if (!mic->ring_init)
-   {
-      free(tmp);
       goto error;
-   }
-
-   if (tmp)
-   {
-      retro_spsc_write(&mic->ring, tmp, bufsize);
-      free(tmp);
-   }
+   sdl2_prime_ring(&mic->ring, bufsize);
 
    RARCH_LOG("[SDL audio] Initialized microphone with device ID %u.\n", mic->device_id);
    return mic;
@@ -468,6 +462,24 @@ static size_t sdl2_microphone_wait_readable(void *driver_context,
    return retro_spsc_read_avail(&mic->ring);
 }
 
+static const void *sdl2_microphone_borrow(void *context, size_t len)
+{
+   sdl2_microphone_handle_t *mic = (sdl2_microphone_handle_t*)context;
+   const void *span;
+   size_t align = SDL_AUDIO_ISFLOAT(mic->device_spec.format)
+         ? sizeof(float) : sizeof(int16_t);
+   if (retro_spsc_peek_span(&mic->ring, &span) < len
+         || ((uintptr_t)span & (align - 1)))
+      return NULL;
+   return span;
+}
+
+static void sdl2_microphone_release(void *context, size_t len)
+{
+   sdl2_microphone_handle_t *mic = (sdl2_microphone_handle_t*)context;
+   retro_spsc_read_end(&mic->ring, len);
+}
+
 static int sdl2_microphone_read(void *driver_context, void *mic_context, void *sv, size_t len)
 {
    uint8_t *s   = (uint8_t*)sv;
@@ -534,17 +546,17 @@ static bool sdl2_microphone_mic_use_float(const void *driver_context, const void
    return SDL_AUDIO_ISFLOAT(mic->device_spec.format);
 }
 
-static struct string_list *sdl2_microphone_device_list_new(
+static struct audio_device_list *sdl2_microphone_device_list_new(
       const void *driver_context)
 {
    return sdl2_audio_enumerate(true);
 }
 
 static void sdl2_microphone_device_list_free(const void *driver_context,
-      struct string_list *devices)
+      struct audio_device_list *devices)
 {
    if (devices)
-      string_list_free(devices);
+      audio_device_list_free(devices);
 }
 
 microphone_driver_t microphone_sdl = {
@@ -560,7 +572,9 @@ microphone_driver_t microphone_sdl = {
       sdl2_microphone_start_mic,
       sdl2_microphone_stop_mic,
       sdl2_microphone_mic_use_float,
-      sdl2_microphone_wait_readable
+      sdl2_microphone_wait_readable,
+      sdl2_microphone_borrow,
+      sdl2_microphone_release
 };
 #endif
 
@@ -637,7 +651,6 @@ static void *sdl2_audio_init(const char *device,
    int frames;
    size_t bufsize;
    SDL_AudioSpec spec           = {0};
-   void *tmp                    = NULL;
    sdl2_audio_t *sdl             = NULL;
    uint32_t sdl_subsystem_flags = SDL_WasInit(0);
 
@@ -765,23 +778,15 @@ static void *sdl2_audio_init(const char *device,
          (unsigned)sdl->device_spec.samples,
          (unsigned)(sdl->device_spec.samples * 1000 / (*new_rate)));
 
-   tmp                    = calloc(1, bufsize);
    sdl->speaker_ring_size = bufsize;
    sdl->speaker_ring_init = retro_spsc_init_mirrored(&sdl->speaker_ring, bufsize);
 
-   /* Bail on OOM (see the mic path above). */
    if (!sdl->speaker_ring_init)
    {
-      free(tmp);
       sdl2_audio_free(sdl);
       return NULL;
    }
-
-   if (tmp)
-   {
-      retro_spsc_write(&sdl->speaker_ring, tmp, bufsize);
-      free(tmp);
-   }
+   sdl2_prime_ring(&sdl->speaker_ring, bufsize);
 
    RARCH_DBG("[SDL audio] Initialized speaker sample queue with %u bytes.\n", bufsize);
 
@@ -1059,10 +1064,10 @@ static size_t sdl2_audio_underruns(void *data)
 
 static void sdl2_audio_list_free(void *u, void *slp)
 {
-   struct string_list *sl = (struct string_list*)slp;
+   struct audio_device_list *sl = (struct audio_device_list*)slp;
 
    if (sl)
-      string_list_free(sl);
+      audio_device_list_free(sl);
 }
 
 audio_driver_t audio_sdl2 = {
@@ -1088,5 +1093,8 @@ audio_driver_t audio_sdl2 = {
    NULL, /* device_clock_ppm */
    NULL, /* thread_grant */
    sdl2_audio_write_begin,
-   sdl2_audio_write_end
+   sdl2_audio_write_end,
+   NULL, /* presentation_position */
+   NULL, /* set_pass_bytes */
+   true  /* lend_complete */
 };

@@ -15,9 +15,7 @@ SOURCES_C := \
 	sink_rate_test.c \
 	../../../audio/audio_upmix.c \
 	../../../audio/audio_stretch.c \
-	../../../audio/audio_pipeline_stretch.c \
 	../../../audio/audio_speed_lpf.c \
-	../../../audio/audio_binaural.c \
 	stubs_retroarch.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
 	$(LIBRETRO_COMM_DIR)/lists/dir_list.c \
@@ -28,6 +26,8 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
 	$(LIBRETRO_COMM_DIR)/queues/retro_spsc.c \
+	../mixer_fold_stub.c \
+	$(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/float_to_s16.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/s16_to_float.c \
 	$(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
@@ -72,6 +72,10 @@ all: $(TARGET)
 $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).c
 	@mkdir -p $(@D)
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -c -o$@ $<
+
+# The test includes the driver whole: an edit to it is an edit to the
+# test, which make would not otherwise see.
+sink_rate_test.o: $(CORE_DIR)/audio/audio_driver.c $(CORE_DIR)/audio/audio_driver.h
 
 $(TARGET): $(OBJS)
 	$(CC) -o$@ $(OBJS) $(LDFLAGS)

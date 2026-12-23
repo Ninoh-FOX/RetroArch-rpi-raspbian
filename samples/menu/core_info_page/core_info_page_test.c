@@ -27,7 +27,7 @@
 #include <file/config_file.h>
 #include <file/file_path.h>
 #include <streams/file_stream.h>
-#include <lists/file_list.h>
+#include "../../../menu/menu_rows.h"
 #include <time/rtime.h>
 #include <queues/task_queue.h>
 #include <string/stdstring.h>
@@ -70,11 +70,11 @@ static void pump(unsigned n)
 }
 
 /* The menu list a displaylist type builds, as the menu builds it */
-static file_list_t *build(enum menu_displaylist_ctl_state type,
+static menu_rows_t *build(enum menu_displaylist_ctl_state type,
       unsigned info_type, const char *label)
 {
    menu_displaylist_info_t info;
-   file_list_t *list = (file_list_t*)calloc(1, sizeof(*list));
+   menu_rows_t *list = (menu_rows_t*)calloc(1, sizeof(*list));
    if (!list)
       return NULL;
    menu_displaylist_info_init(&info);
@@ -117,20 +117,20 @@ static void check_page(const char *when)
 
    /* Information menu: Core Information first */
    {
-      file_list_t *list = build(DISPLAYLIST_INFORMATION_LIST,
+      menu_rows_t *list = build(DISPLAYLIST_INFORMATION_LIST,
             0, msg_hash_to_str(MENU_ENUM_LABEL_INFORMATION_LIST));
       CHECK(list && list->size > 0 && list->list[0].label
             && string_is_equal(list->list[0].label,
                msg_hash_to_str(MENU_ENUM_LABEL_CORE_INFORMATION)),
             what(when, "the Information menu does not list Core Information first"));
-      file_list_free(list);
+      menu_rows_free(list);
    }
 
    /* Core Information page */
    {
       size_t i;
       bool named = false;
-      file_list_t *list = build(DISPLAYLIST_CORE_INFO,
+      menu_rows_t *list = build(DISPLAYLIST_CORE_INFO,
             0, msg_hash_to_str(MENU_ENUM_LABEL_CORE_INFORMATION));
       CHECK(list && list->size > 1,
             what(when, "the Core Information page is empty"));
@@ -144,7 +144,7 @@ static void check_page(const char *when)
             named = true;
       }
       CHECK(named, what(when, "the Core Information page does not name the core"));
-      file_list_free(list);
+      menu_rows_free(list);
    }
 
    if (failures == had)
@@ -254,6 +254,43 @@ int main(int argc, char *argv[])
    if (!(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
       command_event(CMD_EVENT_MENU_TOGGLE, NULL);
    pump(2);
+
+   {
+      char empty[512];
+      unsigned attempt;
+      bool complete = false;
+      snprintf(empty, sizeof(empty), "%s/empty", dir);
+      CHECK(path_mkdir(empty), "could not create empty core directory");
+      for (attempt = 0; attempt < 1000 && !complete; attempt++)
+      {
+         menu_displaylist_info_t info;
+         size_t i;
+         menu_displaylist_info_init(&info);
+         info.list = (menu_rows_t*)calloc(1, sizeof(*info.list));
+         info.path = strdup(empty);
+         info.label = strdup(msg_hash_to_str(MENU_ENUM_LABEL_CORE_LIST));
+         menu_displaylist_ctl(DISPLAYLIST_CORES, &info, config_get_ptr());
+         complete = true;
+         for (i = 0; i < info.list->size; i++)
+         {
+            const char *row = info.list->list[i].path;
+            if (string_is_equal(row, msg_hash_to_str(MSG_LOADING)))
+               complete = false;
+            CHECK(!string_is_equal(row, msg_hash_to_str(
+                        MENU_ENUM_LABEL_VALUE_DIRECTORY_NOT_FOUND)),
+                  "Load Core reported an existing empty directory as missing");
+         }
+         if (complete)
+            CHECK(info.flags & MD_FLAG_DOWNLOAD_CORE,
+                  "Load Core omitted the downloader for an empty directory");
+         menu_rows_free(info.list);
+         menu_displaylist_info_free(&info);
+         if (!complete)
+            pump(1);
+      }
+      CHECK(complete, "empty core directory scan did not finish");
+      path_rmdir(empty);
+   }
 
    check_page("the core up");
 

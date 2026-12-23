@@ -32,6 +32,7 @@ static unsigned drive_map[128];
 #endif
 static void *direct_buffer;
 static int saw_direct;
+static int raw_probe;
 #define CHECK(x) do { if (!(x)) { \
    fprintf(stderr, "line %d: %s\n", __LINE__, #x); failures++; } } while (0)
 
@@ -43,10 +44,23 @@ static int drive_command(unsigned char *cmd, void *buf, size_t len)
    calls++;
    if (cmd[0] == 0x25 || cmd[0] == 0x28 || cmd[0] == 0x46)
       CHECK(cmd[1] == 0 && cmd[6] == 0 && cmd[9] == 0);
-   if (cmd[0] != 0xB9)
+   if (raw_probe)
+      CHECK(cmd[0] == 0x12 && len == 256 && cmd[4] == 0xff);
+   else if (cmd[0] != 0xB9)
       CHECK(((uintptr_t)buf & 4095) == 0);
    if (fail_at && (int)calls == fail_at)
       return 1;
+   if (cmd[0] == 0xa3 || cmd[0] == 0xa4 || cmd[0] == 0xad)
+   {
+      CHECK(len == (((size_t)cmd[8] << 8) | cmd[9]));
+      if (cmd[0] == 0xa3)
+      {
+         CHECK(dst && dst[0] == 0x5a && dst[len - 1] == 0x5a);
+      }
+      else
+         for (i = 0; i < len; i++) dst[i] = (unsigned char)(cmd[0] + i);
+      return 0;
+   }
    if (cmd[0] == 0x43 || cmd[0] == 0x52)
       toc_reads++;
    if (cmd[0] == 0x12)
@@ -188,7 +202,10 @@ static BOOL WINAPI drive_ioctl(HANDLE h, DWORD code, LPVOID in,
    (void)insize; (void)out; (void)outsize; (void)overlapped;
    CHECK(code == IOCTL_SCSI_PASS_THROUGH_DIRECT && (s->CdbLength == 9 || s->CdbLength == 10 || s->CdbLength == 12));
    CHECK(s->DataIn == SCSI_IOCTL_DATA_IN
-         || s->DataIn == SCSI_IOCTL_DATA_OUT || s->Cdb[0] == 0xBB || s->Cdb[0] == 0x00);
+         || s->DataIn == SCSI_IOCTL_DATA_OUT || s->Cdb[0] == 0xBB || s->Cdb[0] == 0x00
+         || (s->Cdb[0] == 0xa4 && (s->Cdb[10] & 0x3f) == 0x3f));
+   if (s->Cdb[0] == 0xa3) CHECK(s->DataIn == SCSI_IOCTL_DATA_OUT);
+   if (s->Cdb[0] == 0xad) CHECK(s->DataIn == SCSI_IOCTL_DATA_IN);
    rv = drive_command(s->Cdb, s->DataBuffer, s->DataTransferLength);
    s->ScsiStatus = rv ? 2 : 0;
    if (rv)
@@ -222,11 +239,9 @@ static UINT WINAPI mock_drive_type(LPCSTR root)
    return (root[0] == 'd' || root[0] == 'e') ? DRIVE_CDROM : DRIVE_FIXED;
 }
 #define GetLogicalDrives mock_logical_drives
-#undef GetDriveType
-#define GetDriveType mock_drive_type
+#define GetDriveTypeA mock_drive_type
 #define DeviceIoControl drive_ioctl
-#undef CreateFile
-#define CreateFile drive_open
+#define CreateFileA drive_open
 #define CloseHandle drive_close
 #define IMAGE_PATH "D:/drive.iso"
 #define BIN_A "cdrom://D:/drive-track01.bin"
@@ -249,7 +264,12 @@ static int drive_ioctl(int fd, unsigned long request, ...)
    va_end(ap);
    CHECK(request == SG_IO && (s->cmd_len == 9 || s->cmd_len == 10 || s->cmd_len == 12));
    CHECK(s->dxfer_direction == SG_DXFER_FROM_DEV
-         || s->dxfer_direction == SG_DXFER_TO_DEV || s->cmdp[0] == 0xBB || s->cmdp[0] == 0x00);
+         || s->dxfer_direction == SG_DXFER_TO_DEV || s->cmdp[0] == 0xBB || s->cmdp[0] == 0x00
+         || (s->cmdp[0] == 0xa4 && (s->cmdp[10] & 0x3f) == 0x3f));
+   if (s->cmdp[0] == 0xa3) CHECK(s->dxfer_direction == SG_DXFER_TO_DEV);
+   if (s->cmdp[0] == 0xad) CHECK(s->dxfer_direction == SG_DXFER_FROM_DEV);
+   if (raw_probe)
+      CHECK(s->flags == 0 && s->timeout == 5000);
    rv = drive_command(s->cmdp, s->dxferp, s->dxfer_len);
    s->info = rv ? SG_INFO_CHECK : 0;
    if (rv) drive_sense(s->sbp);
@@ -369,6 +389,72 @@ static void test_bounded_staging(unsigned char *buf)
    for (i = 0; i < 4704; i++) CHECK(buf[i] == (i < 2352 ? 5 : 6));
    staging_limit = 0;
    CHECK(retro_vfs_file_close_impl(file) == 0);
+}
+
+static void test_css_transport(void)
+{
+   unsigned char cdb[12] = {0xa4, 0, 0, 0, 0, 0, 0, 0, 0, 12, 0x82, 0};
+   unsigned char *buffer = (unsigned char*)malloc(2053);
+   libretro_vfs_implementation_file *file = retro_vfs_file_open_impl(DEVICE_A,
+         RETRO_VFS_FILE_ACCESS_READ, 0);
+   size_t transferred = 99;
+   unsigned before;
+   CHECK(file && buffer);
+   if (!file || !buffer) { if (file) retro_vfs_file_close_impl(file); free(buffer); return; }
+   memset(buffer, 0x7b, 2053);
+   before = calls;
+   CHECK(!cdrom_dvd_command(file, cdb, CDROM_DVD_READ, buffer + 1, 12, &transferred));
+   CHECK(transferred == 12 && calls == before + 1 && buffer[0] == 0x7b
+         && buffer[1] == 0xa4 && buffer[12] == 0xaf && buffer[13] == 0x7b);
+   short_transfer = 1; transferred = 99; before = calls;
+   memset(buffer, 0x7b, 2053);
+   CHECK(cdrom_dvd_command(file, cdb, CDROM_DVD_READ, buffer + 1, 12, &transferred));
+   CHECK(!transferred && calls == before + 1 && buffer[1] == 0x7b);
+   short_transfer = 0;
+   cdb[0] = 0xa3; cdb[10] = 0x83;
+   memset(buffer, 0x5a, 2053);
+   CHECK(!cdrom_dvd_command(file, cdb, CDROM_DVD_WRITE, buffer + 1, 12, &transferred));
+   cdb[10] = 0x86; before = calls; /* RPC region changes are never allowed. */
+   CHECK(cdrom_dvd_command(file, cdb, CDROM_DVD_WRITE, buffer, 12, &transferred));
+   CHECK(!transferred && calls == before);
+   cdb[0] = 0xad; cdb[7] = 2; cdb[8] = 8; cdb[9] = 4; cdb[10] = 0x80;
+   CHECK(!cdrom_dvd_command(file, cdb, CDROM_DVD_READ, buffer + 1, 2052, &transferred));
+   CHECK(transferred == 2052 && buffer[1] == 0xad);
+   cdb[0] = 0xa4; cdb[7] = cdb[8] = cdb[9] = 0; cdb[10] = 0xbf;
+   CHECK(!cdrom_dvd_command(file, cdb, CDROM_DVD_NONE, NULL, 0, &transferred));
+   file->cdrom->media_changed = true; before = calls;
+   CHECK(cdrom_dvd_command(file, cdb, CDROM_DVD_NONE, NULL, 0, &transferred));
+   CHECK(calls == before && !transferred);
+   CHECK(retro_vfs_file_close_impl(file) == 0);
+   free(buffer);
+}
+
+static void test_content_path(void)
+{
+   static const uint16_t profiles[] = {
+      0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+      0x1a, 0x1b, 0x2a, 0x2b, 0x08, 0x09, 0x0a
+   };
+   char path[64], tiny[2];
+   unsigned i, before = toc_reads;
+   for (i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++)
+   {
+      const char *want = i < 12 ? "cdrom://" IMAGE_PATH : CUE_A;
+      media_profile = profiles[i];
+      CHECK(cdrom_device_fillcontentpath(path, sizeof(path), DRIVE_A) == strlen(want));
+      CHECK(strcmp(path, want) == 0);
+      CHECK(cdrom_device_fillcontentpath(tiny, sizeof(tiny), DRIVE_A) == strlen(want));
+      CHECK(tiny[0] == 'c' && tiny[1] == '\0');
+   }
+   CHECK(toc_reads == before);
+   fail_at = (int)calls + 1;
+   CHECK(cdrom_device_fillcontentpath(path, sizeof(path), DRIVE_A) == strlen(CUE_A));
+   CHECK(strcmp(path, CUE_A) == 0);
+   fail_at = 0;
+   CHECK(cdrom_device_fillcontentpath(path, sizeof(path), '?') == 0 && !path[0]);
+   CHECK(cdrom_device_fillcontentpath(NULL, 64, DRIVE_A) == 0);
+   CHECK(cdrom_device_fillcontentpath(path, 0, DRIVE_A) == 0);
+   media_profile = 0x10;
 }
 
 static void test_media_change(unsigned char *buf)
@@ -517,24 +603,46 @@ static void test_handle_geometry(unsigned char *buf)
 /* Drive enumeration identifies drives by INQUIRY alone: it must open
  * metadata-only device handles and never read a TOC, which would spin
  * up every drive (and drop empty ones) each time the menu is built. */
+static void check_drive(void *ctx, int drive, const char *model)
+{
+   unsigned *count = (unsigned*)ctx;
+   CHECK(drive == (*count == 0 ? 'd' : 'e'));
+   if (!*count)
+      CHECK(strstr(model, "LIBRETRO") != NULL);
+   (*count)++;
+}
+
 static void test_enumeration(void)
 {
    unsigned before_toc = toc_reads, before_inquiry = inquiries;
    unsigned before_opens = opens;
-   struct string_list *list = cdrom_get_available_drives();
-   CHECK(list != NULL);
-   if (!list)
-      return;
-   CHECK(list->size == 2);
-   if (list->size == 2)
-   {
-      CHECK(list->elems[0].attr.i == 'd' && list->elems[1].attr.i == 'e');
-      CHECK(strstr(list->elems[0].data, "LIBRETRO") != NULL);
-   }
+   unsigned count = 0;
+   CHECK(cdrom_visit_available_drives(check_drive, &count));
+   CHECK(count == 2);
    CHECK(opens == before_opens + 2);
    CHECK(inquiries == before_inquiry + 2);
    CHECK(toc_reads == before_toc);
-   string_list_free(list);
+   CHECK(cdrom_visit_available_drives(NULL, NULL));
+   CHECK(opens == before_opens + 3 && inquiries == before_inquiry + 3);
+   CHECK(toc_reads == before_toc);
+}
+#endif
+
+#if defined(__linux__) && !defined(ANDROID) && !defined(CDROM_DEBUG)
+static void test_linux_probe(void)
+{
+   char model[32];
+   unsigned before = inquiries;
+   raw_probe = 1;
+   CHECK(cdrom_drive_model("/dev/null", model, sizeof(model)));
+   CHECK(!strcmp(model, "LIBRETRO VIRTUAL DRIVE    1.00"));
+   CHECK(inquiries == before + 1);
+   fail_at = calls + 1;
+   CHECK(!cdrom_drive_model("/dev/null", model, sizeof(model)));
+   fail_at = 0;
+   raw_probe = 0;
+   CHECK(!cdrom_drive_model("/dev/null/missing", model, sizeof(model)));
+   CHECK(inquiries == before + 1);
 }
 #endif
 
@@ -728,6 +836,9 @@ int main(void)
    sector_size = 2352;
    CHECK(retro_vfs_file_open_impl("cdrom://" IMAGE_PATH,
          RETRO_VFS_FILE_ACCESS_READ, 0) == NULL);
+#if defined(__linux__) && !defined(ANDROID) && !defined(CDROM_DEBUG)
+   test_linux_probe();
+#endif
    test_handle_geometry(buf);
    test_bounded_staging(buf);
    {
@@ -765,6 +876,8 @@ int main(void)
          CHECK(retro_vfs_file_close_impl(file) == 0);
       }
    }
+   test_content_path();
+   test_css_transport();
    test_media_change(buf);
 #if defined(_WIN32)
    test_enumeration();

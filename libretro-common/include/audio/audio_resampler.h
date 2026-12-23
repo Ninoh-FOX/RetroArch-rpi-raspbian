@@ -179,6 +179,16 @@ typedef void *(*resampler_sibling_t)(void *data);
 typedef size_t (*resampler_fit_t)(void *data, double ratio,
       size_t max_output, size_t max_input);
 
+/* The stream's state as bytes, for a savestate: everything reset()
+ * forgets, nothing of the configuration. With @buf NULL, the size.
+ * Otherwise copies the state out to @buf (@write 0) or in from it
+ * (@write 1) and returns the bytes moved, or 0 when @len is not the
+ * size, which leaves the stream as it was: a state from an instance of
+ * another configuration is refused, and the caller resets instead. The
+ * instance read into has the configuration the state came from. */
+typedef size_t (*resampler_state_t)(void *data, void *buf, size_t len,
+      int write);
+
 /* What a backend reads of the settings the frontend exposes. One that
  * reads neither leaves this zero, and the frontend has no control to
  * offer for it. */
@@ -215,6 +225,10 @@ typedef struct retro_resampler
    /* Optional; last, so a backend that does not set it is NULL here, and
     * the caller sizes its output from a bound instead. */
    resampler_fit_t      fit;
+
+   /* Optional; NULL where the stream cannot be saved, and the caller
+    * resets it on restore. */
+   resampler_state_t    state;
 } retro_resampler_t;
 
 typedef struct audio_frame_float
@@ -224,10 +238,35 @@ typedef struct audio_frame_float
 } audio_frame_float_t;
 
 extern retro_resampler_t sinc_resampler;
+
+/* Fixed-rate capture. If has_mono reports true use only the bounded mono
+ * processor, otherwise use the normal stereo processor. Free with the
+ * sinc_resampler vtable in either case. */
+void *sinc_resampler_init_capture(double ratio, enum resampler_quality quality,
+      resampler_simd_mask_t mask);
+bool sinc_resampler_has_mono(const void *state);
+
+/* Only for fresh fixed-rate sinc capture states reporting mono support.
+ * Resume until *input is NULL, even when *frames is zero. NULL dst drops
+ * all remaining output while retaining the input history. */
+size_t sinc_resampler_float_mono_s16(void *state, const float **input,
+      size_t *frames, double ratio, int16_t *dst, size_t capacity);
 #ifdef HAVE_CC_RESAMPLER
 extern retro_resampler_t CC_resampler;
+#ifndef _MIPS_ARCH_ALLEGREX
+bool cc_resampler_has_mono(const void *state);
+/* For fresh mono-capable states at their nominal rate. Resume each batch
+ * with the returned cursor until *input is NULL. NULL dst drops the rest. */
+size_t cc_resampler_float_mono_s16(void *state, const float **input,
+      size_t *frames, double rate, int16_t *dst, size_t capacity);
+#endif
 #endif
 extern retro_resampler_t nearest_resampler;
+
+/* Resume at *input if capacity runs out during a repeated sample.
+ * A NULL destination advances through all remaining input without stores. */
+size_t nearest_resampler_float_mono_s16(void *state, const float **input,
+      size_t *frames, double ratio, int16_t *dst, size_t capacity);
 
 /* The deterministic integer counterpart of a float backend. Zeroed
  * where the named backend has no int16 implementation, which is the
@@ -249,6 +288,12 @@ typedef struct retro_resampler_int16
 bool retro_resampler_int16_new(retro_resampler_int16_t *out,
       const char *short_ident, enum resampler_quality quality,
       double bw_ratio, bool hq_oversampling);
+
+/* Fixed-rate microphone capture with an already resolved backend.
+ * For sinc, process identifies the driver but only its mono entry is valid. */
+bool retro_resampler_int16_new_capture(retro_resampler_int16_t *out,
+      const retro_resampler_t *backend, enum resampler_quality quality,
+      double ratio);
 
 /* The backend the named one resolves to, by the lookup
  * retro_resampler_realloc() uses: NULL or an unknown name gives the

@@ -28,13 +28,39 @@
 
 #include <boolean.h>
 
-#include <lists/string_list.h>
 #include <lists/dir_list.h>
 #include <formats/logiqx_dat.h>
 
 #include "playlist.h"
 
 RETRO_BEGIN_DECLS
+
+struct scan_path_row
+{
+   char *path;
+   int type;
+};
+
+/* Rows may move. Path bytes remain valid until scan_paths_free(). */
+struct scan_paths
+{
+   struct scan_path_row *rows;
+   size_t size;
+   size_t capacity;
+   struct scan_path_block *block;
+};
+
+struct scan_paths *scan_paths_new(void);
+void scan_paths_free(struct scan_paths *paths);
+void scan_paths_discard_tail(struct scan_paths *paths, size_t start);
+char *scan_paths_reserve(struct scan_paths *paths, size_t bytes, int type);
+bool scan_paths_append(struct scan_paths *paths, const char *path, int type);
+struct scan_paths *scan_paths_clone(const struct scan_paths *paths);
+void scan_paths_sort(struct scan_paths *paths);
+dir_list_iter_t *scan_paths_walk(const char *dir, const char *ext,
+      bool hidden, bool compressed, bool recursive, struct scan_paths *paths);
+struct scan_paths *scan_paths_list_dir(const char *dir, const char *ext,
+      bool hidden);
 
 enum manual_content_scan_method
 {
@@ -52,6 +78,14 @@ enum manual_content_scan_system_name_type
    MANUAL_CONTENT_SCAN_SYSTEM_NAME_CUSTOM,
    MANUAL_CONTENT_SCAN_SYSTEM_NAME_AUTO,
    MANUAL_CONTENT_SCAN_SYSTEM_NAME_DATABASE
+};
+
+/* What the caller knows a content dir to be */
+enum manual_content_scan_path_kind
+{
+   MANUAL_CONTENT_SCAN_PATH_UNKNOWN = 0,
+   MANUAL_CONTENT_SCAN_PATH_FOLDER,
+   MANUAL_CONTENT_SCAN_PATH_FILE
 };
 
 /* Defines types of matching content to databases */
@@ -301,6 +335,15 @@ void manual_content_scan_fs_free(manual_content_scan_fs_t *fs);
 bool manual_content_scan_set_menu_content_dir_fs(const char *content_dir,
       const manual_content_scan_fs_t *fs);
 
+/* As manual_content_scan_set_menu_content_dir(), of @kind:
+ * a path of known kind is not stat'd again. */
+bool manual_content_scan_set_menu_content_dir_kind(const char *content_dir,
+      enum manual_content_scan_path_kind kind);
+
+/* Stat flags for @path, the content directory last set:
+ * its known kind, or path_stat() when unknown. */
+int manual_content_scan_content_stat(const char *path);
+
 bool manual_content_scan_set_menu_scan_method(
       enum manual_content_scan_method method);
 
@@ -346,13 +389,13 @@ enum manual_content_scan_playlist_refresh_status
  * paths of the installed databases in @rdb_list (NULL: none). */
 enum manual_content_scan_playlist_refresh_status
       manual_content_scan_set_menu_from_playlist_list(playlist_t *playlist,
-            const struct string_list *rdb_list);
+            const struct scan_paths *rdb_list);
 
 /* As manual_content_scan_set_menu_from_playlist_list(), the folder
  * and the DAT as @fs read them (NULL: asked now) */
 enum manual_content_scan_playlist_refresh_status
       manual_content_scan_set_menu_from_playlist_list_fs(
-            playlist_t *playlist, const struct string_list *rdb_list,
+            playlist_t *playlist, const struct scan_paths *rdb_list,
             const manual_content_scan_fs_t *fs);
 
 manual_content_scan_overrides_t *manual_content_scan_overrides_new(void);
@@ -366,14 +409,14 @@ void manual_content_scan_overrides_free(manual_content_scan_overrides_t *ov);
 enum manual_content_scan_override_status
       manual_content_scan_apply_overrides(
             const manual_content_scan_overrides_t *ov,
-            const struct string_list *rdb_list, unsigned *count);
+            const struct scan_paths *rdb_list, unsigned *count);
 
 /* As manual_content_scan_apply_overrides(), the core path and the
  * DAT as @fs read them for @ov (NULL: asked now) */
 enum manual_content_scan_override_status
       manual_content_scan_apply_overrides_fs(
             const manual_content_scan_overrides_t *ov,
-            const struct string_list *rdb_list, unsigned *count,
+            const struct scan_paths *rdb_list, unsigned *count,
             const manual_content_scan_fs_t *fs);
 
 /* Menu getters */
@@ -401,25 +444,26 @@ bool manual_content_scan_get_menu_core_name(const char **core_name);
 
 /* Menu utility functions */
 
-struct string_list *manual_content_scan_get_menu_scan_method_list(void);
-struct string_list *manual_content_scan_get_menu_scan_use_db_list(void);
-struct string_list *manual_content_scan_get_menu_scan_db_select_list(
-               const char *path_content_database, bool show_hidden_files);
+/* Fixed choices follow the scan enums, independent of translation. */
+const char *manual_content_scan_choice_label(bool database, unsigned index);
+void manual_content_scan_step_choice(bool database, bool forward, bool wraparound);
 
-/* Creates a list of all possible 'system name' menu
- * strings, for use in 'menu_displaylist' drop-down
- * lists and 'menu_cbs_left/right'
- * > Returns NULL in the event of failure
- * > Returned string list must be free()'d */
-struct string_list *manual_content_scan_get_menu_system_name_list(
-      const char *path_content_database, bool show_hidden_files);
+/* Fixed choices precede database names. The caller owns the sort array
+ * (free(files)) and the string store that holds the returned names. */
+struct menu_string_store;
+typedef struct manual_scan_names
+{
+   char **files;
+   size_t size;
+   size_t pos;
+   bool database;
+} manual_scan_names_t;
 
-/* Creates a list of all possible 'core name' menu
- * strings, for use in 'menu_displaylist' drop-down
- * lists and 'menu_cbs_left/right'
- * > Returns NULL in the event of failure
- * > Returned string list must be free()'d */
-struct string_list *manual_content_scan_get_menu_core_name_list(void);
+const char *manual_content_scan_next_name(manual_scan_names_t *names,
+      struct menu_string_store **strings);
+void manual_content_scan_step_name(bool database, bool forward, bool wraparound);
+
+void manual_content_scan_step_core(bool forward, bool wraparound);
 
 /****************/
 /* Task Helpers */
@@ -448,30 +492,13 @@ bool manual_content_scan_get_task_config(
 bool manual_content_scan_dat_path_is_valid(const char *path,
       uint64_t *file_size);
 
-/* Creates a list of all valid content in the specified
- * content directory
- * > Returns NULL in the event of failure
- * > Returned string list must be free()'d */
-struct string_list *manual_content_scan_get_content_list(
-      manual_content_scan_task_config_t *task_config);
+void manual_content_scan_sort_disc_first(struct scan_paths *list);
 
-/* Resumable counterpart of
- * manual_content_scan_get_content_list(): creates
- * @*list and, when the content dir is a directory, a
- * dir_list_iter_t in @*iter that fills it under the
- * caller's budget via dir_list_iter_step().  The same
- * extension / compressed-file policy is applied.  A
- * content dir that is a plain file fills the list here
- * and leaves *iter NULL.  When the walk completes the
- * caller owes the list the same treatment the blocking
- * getter applied: reject it when empty, then
- * dir_list_sort(list, true).
- * > Returns false (leaving *list / *iter NULL) if
- *   config is invalid or the directory cannot be
- *   opened */
+/* For a directory, step *iter to fill *list. A single file fills *list
+ * immediately and leaves *iter NULL. On failure both outputs are NULL. */
 bool manual_content_scan_content_list_iter_new(
       manual_content_scan_task_config_t *task_config,
-      struct string_list **list, dir_list_iter_t **iter);
+      struct scan_paths **list, dir_list_iter_t **iter);
 
 /* Adds specified content to playlist, if not already
  * present */

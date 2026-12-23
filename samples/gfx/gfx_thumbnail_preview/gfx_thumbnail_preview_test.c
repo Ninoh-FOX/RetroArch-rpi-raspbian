@@ -32,6 +32,7 @@
 #include "../../../gfx/gfx_media_cpu.h"
 #include "../../../gfx/video_defines.h"
 #include "../../../libretro-common/include/formats/data_transfer.h"
+#include "../../../gfx/gfx_surface.h"
 
 static double rss_mib(void)
 {
@@ -147,6 +148,8 @@ static void run(const char *path, const char *label, int expect_video)
             check(label, "P1 no stall past the bound",
                   worst_gap_us <= (int64_t)atoi(ms) * 1000);
       }
+      if (pace_hz > 0 && image_texture_get_type(path) == IMAGE_TYPE_GIF)
+         check(label, "GIF advances beyond its first frame", hp.texture_uploads > 1);
       /* The frames above are the measurement window; whether the
        * first picture has landed by then is a matter of how loaded
        * the worker is - under a sanitizer, with other fixtures' jobs
@@ -225,6 +228,34 @@ static void run(const char *path, const char *label, int expect_video)
       check(label, "R2 status AVAILABLE",  th.status == GFX_THUMBNAIL_STATUS_AVAILABLE);
       check(label, "R3 drawable (alpha>0 or fade pushed)",
             (th.alpha > 0.0f) || (hp.fade_pushes > 0));
+      /* OUTPUT_LONG_SIDE: frames larger than the display, on this
+       * driver that takes no planes, are made into pixels at the
+       * display's size - converted and uploaded there, not whole */
+      if (getenv("OUTPUT_LONG_SIDE") && th.anim_player)
+      {
+         const gfx_surface_player_t *gp =
+               (const gfx_surface_player_t*)th.anim_player;
+         unsigned cap = (unsigned)atoi(getenv("OUTPUT_LONG_SIDE"));
+         size_t   pl  = strlen(path);
+         /* capped exactly when the frame is larger than the cap: an
+          * uncapped video's frames are the texture's size */
+         if (pl > 4 && !strcmp(path + pl - 4, ".mp4"))
+            check(label, "C1 a video is capped when, and only when, "
+                  "it is larger than the display",
+                  gp->downscale_src_dims
+                  ? (VIDEO_SCALE_W(gp->downscale_src_dims) > cap
+                        || VIDEO_SCALE_H(gp->downscale_src_dims) > cap)
+                  : (hp.last_tex_w <= cap && hp.last_tex_h <= cap));
+         if (gp->downscale_src_dims)
+         {
+            check(label, "C2 its frames are uploaded at the display's size",
+                  hp.last_tex_w <= cap && hp.last_tex_h <= cap
+                  && (hp.last_tex_w == cap || hp.last_tex_h == cap));
+            printf("      [capped] %ux%u frames made %ux%u\n",
+                  VIDEO_SCALE_W(gp->downscale_src_dims), VIDEO_SCALE_H(gp->downscale_src_dims),
+                  hp.last_tex_w, hp.last_tex_h);
+         }
+      }
       /* the still comes from the session's first frame - for a video
        * since anim-first, for an animated WEBP since the head probe
        * routes it the same way (its still decode read and parsed the
@@ -287,6 +318,7 @@ static void run(const char *path, const char *label, int expect_video)
    }
    if (getenv("TRANSPORT_SEEK") && th.anim_sess)
    {
+      gfx_thumbnail_t still = {0};
       retro_time_t seek_now = cpu_features_get_time_usec();
       int uploads = hp.texture_uploads;
       int tick;
@@ -309,7 +341,9 @@ static void run(const char *path, const char *label, int expect_video)
       for (tick = 0; tick < 2000 && th.anim_sess
             && ((gfx_anim_preview_t*)th.anim_sess)->seeking; tick++)
       {
-         gfx_thumbnail_animate(&th, seek_now + 1000 + tick * 1000);
+         /* A still first slot and absent second must not stall the icon. */
+         gfx_thumbnail_animate_group(&still, NULL, &th,
+               seek_now + 1000 + tick * 1000);
          retro_sleep(1);
       }
       check(label, "latest seek presents and commits", th.anim_sess
@@ -384,12 +418,19 @@ static void env_set(const char *name, const char *value)
  * behind, which ASan's leak check holds to. */
 extern int stub_playlist_entry_set(const char *savestate_dir,
       const char *entry_path);
+extern void stub_dir_savestate_set(const char *d);
 static void lane_savestate_thumbnail_path(void)
 {
    int  i;
    int  wrong = 0;
    char path[512];
-   int  ok    = stub_playlist_entry_set("/states", "/roms/Some Game.zip");
+   int  ok;
+
+   /* The configured folder is the base, not the current one, which
+    * still holds where the last content's states were redirected */
+   stub_dir_savestate_set(".");
+   ok = stub_playlist_entry_set("/states/Other/othercore",
+         "/roms/Some Game.zip");
 
    check("savestate path", "the playlist entry is laid out", ok);
    for (i = 0; ok && i < 64; i++)
@@ -397,8 +438,8 @@ static void lane_savestate_thumbnail_path(void)
       gfx_savestate_thumbnail_get_path(path, sizeof(path),
             "ignored", (i & 1) ? 3 : 0);
       if (strcmp(path, (i & 1)
-               ? "/states/Some Game.state3.png"
-               : "/states/Some Game.state.png"))
+               ? "./Some Game.state3.png"
+               : "./Some Game.state.png"))
       {
          if (!wrong++)
             printf("      savestate thumbnail path: %s\n", path);
@@ -406,6 +447,14 @@ static void lane_savestate_thumbnail_path(void)
    }
    check("savestate path", "built from the entry in the state folder",
          ok && !wrong);
+
+   /* A configured folder that is missing: states sit beside the
+    * content, named after it */
+   stub_dir_savestate_set("./no-such-state-folder");
+   gfx_savestate_thumbnail_get_path(path, sizeof(path), "ignored", 0);
+   check("savestate path", "beside the content when the folder is missing",
+         ok && !strcmp(path, "/roms/Some Game.state.png"));
+   stub_dir_savestate_set(NULL);
    stub_playlist_entry_set(NULL, NULL);
 }
 
@@ -511,7 +560,7 @@ static void lane_still_sets(void)
 #include <retro_atomic.h>
 #include <rthreads/rthreads.h>
 #include <rthreads/retro_eventcount.h>
-#include "../../../gfx/gfx_surface_player.h"
+#include "../../../gfx/gfx_surface.h"
 
 static retro_eventcount_t retire_wake;
 static retro_atomic_int_t retire_entered;
@@ -591,8 +640,11 @@ static void lane_retire(const char *path)
       check("retire", "producer surface remains available", surface != NULL);
       if (surface && surface->num_slots > 1)
       {
-         memset(surface->slots[1], 0, (size_t)VIDEO_SCALE_W(surface->dims)
-               * VIDEO_SCALE_H(surface->dims) * sizeof(uint32_t));
+         /* the slot's frame in the surface's own format (a planar
+          * driver's is packed I420, not four bytes a pixel) */
+         memset(surface->slots[1], 0, IMAGE_PIXFMT_FRAME_SIZE(
+               surface->pixfmt, VIDEO_SCALE_W(surface->dims),
+               VIDEO_SCALE_H(surface->dims)));
          check("retire", "texture created beside the held producer",
                gfx_surface_submit(surface, 1, player->rgba)
                   == GFX_SURFACE_SUBMIT_DONE);
@@ -735,7 +787,7 @@ static void lane_group_seek(const char *path)
       check("group seek", "windowed owner opened", p != NULL);
       if (!p) continue;
       gfx_anim_preview_set_paused(p, true);
-      check("group seek", "seek request accepted", gfx_anim_preview_seek_request(p, 0, false));
+      check("group seek", "seek request accepted", gfx_anim_preview_seek_request(p, 0, false, false));
       for (tick = 0; tick < 512 && (result == 0 || result == VIDEO_PLAYER_SEEK_PROGRESS); tick++)
       {
          result = gfx_anim_preview_seek_step(p, 1200000, tick == 0, &position);
@@ -778,6 +830,167 @@ static void lane_group_seek(const char *path)
       }
       gfx_anim_preview_close(p);
    }
+}
+
+/* CPU_CAP: the CPU media player with a cap (RGUI's).  A frame larger
+ * than the box comes made into pixels fitting it, keeping its shape;
+ * its first frame lines up with the uncapped first frame at the same
+ * taps - closer there than a pixel off either way, so the planes are
+ * where the scale reads them - in the same colours (no bias, so the
+ * matrix and range are the stream's); one within the box is
+ * unchanged. */
+typedef struct cpu_cap_capture
+{
+   unsigned frames, w, h;
+   uint32_t *first;
+} cpu_cap_capture_t;
+
+static bool cpu_cap_capture(void *user, const video_player_frame_t *frame)
+{
+   cpu_cap_capture_t *c = (cpu_cap_capture_t*)user;
+   if (!frame->pixels || frame->hw || !frame->native) return false;
+   if (!c->frames)
+   {
+      size_t n = (size_t)frame->width * frame->height;
+      c->w = frame->width; c->h = frame->height;
+      if ((c->first = (uint32_t*)malloc(n * 4)))
+         memcpy(c->first, frame->pixels, n * 4);
+   }
+   c->frames++;
+   return true;
+}
+
+/* Mean absolute difference in brightness between @c and @w sampled at
+ * each cell's four taps, the taps moved by (@dx, @dy); @bias the
+ * signed mean difference per channel.  The planes in the right place give the least difference
+ * at no shift (what is left is 4:2:0 chroma and rounding); a plane or
+ * row out of place is far off at every shift. */
+static double cpu_cap_err(const cpu_cap_capture_t *w,
+      const cpu_cap_capture_t *c, int dx, int dy, double bias[3])
+{
+   unsigned x, y, k;
+   double err = 0.0;
+   bias[0] = bias[1] = bias[2] = 0.0;
+   for (y = 0; y < c->h; y++)
+      for (x = 0; x < c->w; x++)
+      {
+         unsigned x0 = x * w->w / c->w, x1 = (x + 1) * w->w / c->w;
+         unsigned y0 = y * w->h / c->h, y1 = (y + 1) * w->h / c->h;
+         int tx[2], ty[2];
+         unsigned i, j;
+         double sum[3] = { 0, 0, 0 };
+         tx[0] = (int)(x0 + (x1 - x0 - 1) / 3) + dx;
+         tx[1] = (int)(x1 - 1 - (x1 - x0 - 1) / 3) + dx;
+         ty[0] = (int)(y0 + (y1 - y0 - 1) / 3) + dy;
+         ty[1] = (int)(y1 - 1 - (y1 - y0 - 1) / 3) + dy;
+         for (i = 0; i < 2; i++)
+         {
+            if (tx[i] < 0) tx[i] = 0;
+            if (tx[i] >= (int)w->w) tx[i] = (int)w->w - 1;
+            if (ty[i] < 0) ty[i] = 0;
+            if (ty[i] >= (int)w->h) ty[i] = (int)w->h - 1;
+         }
+         for (j = 0; j < 2; j++)
+            for (i = 0; i < 2; i++)
+               for (k = 0; k < 3; k++)
+                  sum[k] += (w->first[(size_t)ty[j] * w->w + tx[i]] >> (8 * k)) & 0xff;
+         {
+            /* the lining up read off brightness: 4:2:0 chroma, taken
+             * over two pixels, would drown it otherwise */
+            uint32_t p  = c->first[(size_t)y * c->w + x];
+            double   lw = (sum[0] + 2 * sum[1] + sum[2]) / 16.0;
+            double   lc = ((p & 0xff) + 2 * ((p >> 8) & 0xff)
+                  + ((p >> 16) & 0xff)) / 4.0;
+            err += lw > lc ? lw - lc : lc - lw;
+         }
+         for (k = 0; k < 3; k++)
+            bias[k] += sum[k] / 4.0
+               - (double)((c->first[(size_t)y * c->w + x] >> (8 * k)) & 0xff);
+      }
+   for (k = 0; k < 3; k++)
+      bias[k] /= (double)c->w * c->h;
+   return err / ((double)c->w * c->h);
+}
+
+static void cpu_cap_run(const char *path, unsigned cap, cpu_cap_capture_t *c)
+{
+   gfx_anim_preview_t *session = gfx_anim_preview_open(path, -1);
+   gfx_media_cpu_t *player;
+   int tick;
+   memset(c, 0, sizeof(*c));
+   if (!session) return;
+   if (!(player = gfx_media_cpu_new(session, cpu_cap_capture, c, 0)))
+   {
+      gfx_anim_preview_close(session);
+      return;
+   }
+   if (cap)
+      gfx_media_cpu_set_cap(player, cap);
+   for (tick = 0; tick < 4000 && c->frames < 4; tick++)
+   {
+      gfx_media_cpu_poll(player, 1000000 + tick * 2000);
+      retro_sleep(1);
+   }
+   gfx_media_cpu_retire(player);
+   gfx_thumbnail_anim_worker_deinit();
+   gfx_media_cpu_reap();
+}
+
+static void lane_cpu_cap(const char *path)
+{
+   cpu_cap_capture_t whole, capped;
+   const unsigned bw = 64, bh = 48;
+   cpu_cap_run(path, 0, &whole);
+   cpu_cap_run(path, VIDEO_SCALE_PACK(bw, bh), &capped);
+   printf("      [cpu cap] frames %u uncapped, %u capped (%s)\n",
+         whole.frames, capped.frames, path);
+   check(path, "CAP1 plays uncapped and capped",
+         whole.frames >= 4 && capped.frames >= 4
+         && whole.first && capped.first);
+   if (whole.first && capped.first)
+   {
+      size_t pl = strlen(path);
+      bool   video = (pl > 4 && !strcmp(path + pl - 4, ".mp4"))
+                  || (pl > 5 && !strcmp(path + pl - 5, ".webm"));
+      /* a frame within the box, or a source with no planes to hand
+       * out (a WEBP), is handed over as it was */
+      if ((whole.w <= bw && whole.h <= bh) || !video)
+         check(path, "CAP2 a frame within the box, or with no planes, is unchanged",
+               capped.w == whole.w && capped.h == whole.h
+               && !memcmp(capped.first, whole.first,
+                  (size_t)whole.w * whole.h * 4));
+      else
+      {
+         static const int shifts[4][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+         double bias[3], err0, worst = 1e30;
+         unsigned i;
+         check(path, "CAP2 a larger frame fits the box, keeping its shape",
+               capped.w <= bw && capped.h <= bh
+               && (capped.w == bw || capped.h == bh)
+               && (double)capped.w / capped.h > 0.9 * whole.w / whole.h
+               && (double)capped.w / capped.h < 1.1 * whole.w / whole.h);
+         err0 = cpu_cap_err(&whole, &capped, 0, 0, bias);
+         for (i = 0; i < 4; i++)
+         {
+            double b2[3];
+            double e = cpu_cap_err(&whole, &capped, shifts[i][0],
+                  shifts[i][1], b2);
+            if (e < worst)
+               worst = e;
+         }
+         printf("      [cpu cap] %ux%u made %ux%u: error %.2f at its taps, "
+                "%.2f a pixel off; bias %.2f %.2f %.2f (%s)\n", whole.w,
+                whole.h, capped.w, capped.h, err0, worst, bias[0], bias[1],
+                bias[2], path);
+         check(path, "CAP3 the capped frame lines up with the whole one",
+               err0 <= worst && err0 < 8.0);
+         check(path, "CAP4 in the whole one's colours",
+               bias[0] > -3 && bias[0] < 3 && bias[1] > -3 && bias[1] < 3
+               && bias[2] > -3 && bias[2] < 3);
+      }
+   }
+   free(whole.first);
+   free(capped.first);
 }
 
 static void lane_cpu_gap(const char *path)
@@ -1249,6 +1462,87 @@ static void lane_mp4_packet_span(const char *path)
    gfx_anim_preview_close(p);
 }
 
+static void lane_audio_selection(const char *path)
+{
+   static float pcm[512];
+   gfx_anim_preview_t *session;
+   gfx_media_cpu_t *player;
+   cpu_media_capture_t capture;
+   gfx_media_playback_state_t before, after;
+   unsigned pass, tick, block, i, band;
+   bool admitted;
+   memset(&capture, 0, sizeof(capture));
+   hp.force_preview_audio = 1;
+   audio_mixer_init(48000);
+   env_set("FRONTEND_TIMELINE", "1");
+   session = gfx_anim_preview_open(path, -1);
+   check("audio selection", "two tracks discovered", session && session->audio_track_count == 2);
+   if (!session) goto done;
+   player = gfx_media_cpu_new(session, cpu_media_capture, &capture, VIDEO_PLAYER_INLINE);
+   check("audio selection", "CPU player admitted", player != NULL);
+   if (!player) { gfx_anim_preview_close(session); goto done; }
+   for (tick = 0; tick < 1000 && !session->playback_started; tick++)
+      gfx_media_cpu_poll(player, 1000000);
+   check("audio selection", "first picture started playback", session->playback_started && capture.frames);
+   for (pass = 0; pass < 2; pass++)
+   {
+      double real[2] = {0, 0}, imag[2] = {0, 0};
+      check("audio selection", "pause accepted", gfx_media_cpu_pause(player, true, 1000000));
+      check("audio selection", "position captured", gfx_media_cpu_state(player, 1000000, &before));
+      check("audio selection", "video index refused", !gfx_media_cpu_select_audio(player, 0, 48000, false, 1000000));
+      check("audio selection", "unavailable device format refused", !gfx_media_cpu_select_audio(player, 2, 0, false, 1000000));
+      admitted = gfx_media_cpu_select_audio(player, (int)pass + 1, 48000, false, 1000000);
+      check("audio selection", "track request admitted", admitted);
+      if (!admitted) break;
+      for (tick = 0; tick < 10000 && session->seeking; tick++)
+         gfx_media_cpu_poll(player, 1000000);
+      check("audio selection", "prepared selection committed", !session->seeking && !session->seek_failed && session->audio_voice);
+      check("audio selection", "state available after selection", gfx_media_cpu_state(player, 1000000, &after));
+      printf("selection position: before=%ld after=%ld\n", (long)before.position_us, (long)after.position_us);
+      check("audio selection", "pause and exact movie position preserved", after.paused
+            && after.position_us == before.position_us);
+      check("audio selection", "resume accepted", gfx_media_cpu_pause(player, false, 1000000));
+      for (block = 0; block < 18; block++)
+      {
+         memset(pcm, 0, sizeof(pcm));
+         gfx_anim_preview_audio_feed(session);
+         audio_mixer_mix(pcm, 256, 1.0f, false);
+         if (block < 2) continue;
+         for (i = 0; i < 256; i++)
+            for (band = 0; band < 2; band++)
+            {
+               double phase = 6.283185307179586 * (band ? 880 : 440)
+                  * ((block - 2) * 256 + i) / 48000;
+               real[band] += pcm[2 * i] * cos(phase);
+               imag[band] += pcm[2 * i] * sin(phase);
+            }
+      }
+      for (band = 0; band < 2; band++)
+      {
+         double amplitude = 2 * sqrt(real[band] * real[band] + imag[band] * imag[band]) / 4096;
+         printf("selected track %u tone %u amplitude %.6f\n", pass + 1, band ? 880 : 440, amplitude);
+         check("audio selection", "selected tone only", band == pass ? amplitude > .05 : amplitude < .025);
+      }
+   }
+   gfx_media_cpu_pause(player, true, 1000000);
+   check("audio selection", "ordinary seek still admitted", gfx_media_cpu_seek(player, 150000, 48000, false, 1000000));
+   check("audio selection", "track-only clock mode cleared for ordinary seek",
+         !((unsigned)retro_atomic_load_acquire_int(&session->seek_audio_format) & 0x80000000U));
+   for (tick = 0; tick < 10000 && session->seeking; tick++)
+      gfx_media_cpu_poll(player, 1000000);
+   check("audio selection", "ordinary seek state available", gfx_media_cpu_state(player, 1000000, &after));
+   printf("ordinary seek position: %ld\n", (long)after.position_us);
+   check("audio selection", "ordinary seek retains picture landing semantics",
+         !after.seeking && after.paused && after.position_us
+            == (session->type == IMAGE_TYPE_WEBM ? 200000 : 100000));
+   gfx_media_cpu_retire(player);
+   gfx_thumbnail_anim_worker_deinit();
+   gfx_media_cpu_reap();
+done:
+   env_set("FRONTEND_TIMELINE", NULL);
+   audio_mixer_done();
+}
+
 int main(int argc, char **argv)
 {
    int i;
@@ -1256,6 +1550,11 @@ int main(int argc, char **argv)
    {
       printf("usage: %s <video> [more...]\n", argv[0]);
       return 2;
+   }
+   if (getenv("AUDIO_SELECT"))
+   {
+      lane_audio_selection(argv[1]);
+      return fails ? 1 : 0;
    }
    if (getenv("MP4_PACKET_SPAN"))
    {
@@ -1271,6 +1570,13 @@ int main(int argc, char **argv)
    if (getenv("GROUP_SEEK"))
    {
       lane_group_seek(argv[1]);
+      return fails ? 1 : 0;
+   }
+   if (getenv("CPU_CAP"))
+   {
+      int i;
+      for (i = 1; i < argc; i++)
+         lane_cpu_cap(argv[i]);
       return fails ? 1 : 0;
    }
    if (getenv("CPU_GAP"))

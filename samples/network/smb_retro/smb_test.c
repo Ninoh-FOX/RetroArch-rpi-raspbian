@@ -11,6 +11,26 @@
 
 #define CHECK(x, msg) do { if (!(x)) { fprintf(stderr, "FAIL: %s (%s, status 0x%08x)\n", msg, rsmb_get_error(c), rsmb_get_status(c)); return 1; } } while (0)
 
+/* The connect to @server/@share fails, at step @want. */
+static int expect_refused(struct rsmb_ctx *c, const char *server,
+      const char *share, const char *want)
+{
+   static const char *const names[] = { "none", "resolve", "connect", "session", "tree" };
+   unsigned p;
+   CHECK(rsmb_connect(c, server, share) != 0, "connect refused");
+   p = (unsigned)rsmb_get_phase(c);
+   if (p >= sizeof(names) / sizeof(*names) || strcmp(names[p], want) != 0)
+   {
+      fprintf(stderr, "FAIL: failed at step %s, want %s (%s)\n",
+            p < sizeof(names) / sizeof(*names) ? names[p] : "?", want, rsmb_get_error(c));
+      rsmb_free(c);
+      return 1;
+   }
+   printf("ok: %s/%s refused at %s (%s)\n", server, share, want, rsmb_get_error(c));
+   rsmb_free(c);
+   return 0;
+}
+
 int main(int argc, char **argv)
 {
    struct rsmb_ctx *c;
@@ -22,6 +42,8 @@ int main(int argc, char **argv)
    static uint8_t back[200000];
    char small[64];
    unsigned i, n = 0, found = 0;
+   unsigned page_entries = 0;
+   uint8_t page_seen[64];
 
    if (argc < 5)
       return 2;
@@ -37,6 +59,12 @@ int main(int argc, char **argv)
    if (getenv("SMB_KRB_REALM"))
       rsmb_set_kerberos(c, getenv("SMB_KRB_REALM"), getenv("SMB_KRB_KDC"),
             getenv("SMB_KRB_PORT") ? (uint16_t)atoi(getenv("SMB_KRB_PORT")) : 0);
+   if (getenv("SMB_PORT"))
+      rsmb_set_port(c, (uint16_t)atoi(getenv("SMB_PORT")));
+   /* SMB_EXPECT_PHASE (resolve, connect, session or tree): the connect
+    * must fail, at that step */
+   if (getenv("SMB_EXPECT_PHASE"))
+      return expect_refused(c, argv[1], argv[2], getenv("SMB_EXPECT_PHASE"));
    CHECK(rsmb_connect(c, argv[1], argv[2]) == 0, "connect");
    /* the signing algorithm negotiated, when the harness says which */
    if (getenv("SMB_EXPECT_SIGN"))
@@ -48,7 +76,7 @@ int main(int argc, char **argv)
    CHECK(rsmb_mkdir(c, "rsmb_test_dir") == 0, "mkdir");
    CHECK(rsmb_mkdir(c, "rsmb_test_dir") == -EEXIST, "mkdir existing directory");
    CHECK(rsmb_stat(c, "rsmb_test_dir", &st) == 0 && st.is_dir, "stat directory");
-   CHECK(rsmb_mkdir(c, "no_such_parent/child") == -1, "mkdir missing parent");
+   CHECK(rsmb_mkdir(c, "no_such_parent/child") == -ENOENT, "mkdir missing parent");
    CHECK(rsmb_unlink(c, "rsmb_test_dir") == 0, "remove directory");
 
    for (i = 0; i < sizeof(big); i++)
@@ -61,7 +89,9 @@ int main(int argc, char **argv)
    CHECK(rsmb_stat(c, "rsmb_test.bin", &st) == 0, "stat");
    CHECK(st.size == sizeof(big) && !st.is_dir, "stat size");
    CHECK(rsmb_stat(c, "/", &st) == 0 && st.is_dir, "stat root");
-   CHECK(rsmb_stat(c, "no_such_file", &st) != 0, "stat missing");
+   CHECK(rsmb_stat(c, "no_such_file", &st) == -ENOENT, "stat missing");
+   CHECK(rsmb_stat(c, "no_such_dir/file", &st) == -ENOENT,
+         "stat in missing directory");
 
    f = rsmb_open(c, "/rsmb_test.bin", RSMB_O_RDONLY);
    CHECK(f, "open");
@@ -105,14 +135,27 @@ int main(int argc, char **argv)
 
    d = rsmb_opendir(c, "");
    CHECK(d, "opendir");
+   memset(page_seen, 0, sizeof(page_seen));
    while ((e = rsmb_readdir(c, d)))
    {
       n++;
       if (strcmp(e->name, "rsmb_test.bin") == 0 && e->st.size == sizeof(big) && !e->st.is_dir)
          found = 1;
+      if (getenv("SMB_LARGE_DIRECTORY")
+            && sscanf(e->name, "rsmb_page_%u_", &i) == 1)
+      {
+         CHECK(i < 512, "directory fixture index");
+         CHECK(!(page_seen[i / 8] & (1u << (i % 8))), "no duplicate directory entries");
+         page_seen[i / 8] |= (uint8_t)(1u << (i % 8));
+         page_entries++;
+         if (!(page_entries % 64))
+            CHECK(rsmb_echo(c) == 0, "connection reused between directory entries");
+      }
    }
    rsmb_closedir(c, d);
    CHECK(found, "readdir sees the file");
+   CHECK(!getenv("SMB_LARGE_DIRECTORY") || page_entries == 512,
+         "all entries across directory pages");
    CHECK(!rsmb_open(c, "no_such_file", RSMB_O_RDONLY), "open missing");
 
    rsmb_disconnect(c);

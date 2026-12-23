@@ -40,7 +40,7 @@ typedef struct ALIGN(16)
    unsigned          expand_gamut;        /* 0       */
    float             inverse_tonemap;     /* 1.0f    */
    float             hdr10;               /* 1.0f    */
-   unsigned          hdr_mode;            /* 0 = off, 1 = HDR10, 2 = scRGB, 3 = PQ->scRGB */
+   unsigned          hdr_mode;            /* 0 = off, 1 = HDR10, 2 = scRGB, 3 = PQ->scRGB, 4 = scRGB->PQ */
 } dxgi_hdr_uniform_t;
 
 enum dxgi_swapchain_bit_depth
@@ -520,22 +520,40 @@ void dxgi_copy(
  * IDXGISwapChain2, which Windows 7's and Wine's are not */
 bool dxgi_swapchain_waitable(DXGISwapChain chain);
 
+/* Whether the output @swap_chain is on can flip a fullscreen window
+ * straight to the scanout. Where it cannot, DWM composes a borderless
+ * one, and its presents wait for a vblank whatever their flags. */
+bool dxgi_chain_flips_fullscreen(DXGISwapChain swap_chain);
+
 #ifdef HAVE_DXGI_HDR
 #ifdef __WINRT__
 bool dxgi_check_display_hdr_support(DXGIFactory2 factory, HWND hwnd);
-
-/* Applies, on the main thread, the HDR-setting disable the frame-path
- * support check may have flagged; called from video_driver_frame. */
-void dxgi_hdr_process_deferred_disable(void);
 
 /* Self-contained probe: creates and releases its own factory, so the
  * caller's TU needs no COM headers. See dxgi_common.c for details. */
 bool dxgi_display_hdr_active(HWND hwnd);
 #else
 bool dxgi_check_display_hdr_support(DXGIFactory1 factory, HWND hwnd);
+
+#ifndef __cplusplus
+/* Before there is a window: a VIDEO_HDR_DISPLAY_* state. HDR where any
+ * display is in HDR mode, SDR where every one says it is not, UNKNOWN
+ * where one cannot say. Touches no state of the driver's. */
+unsigned dxgi_any_display_hdr(void);
+#endif
 #endif
 void dxgi_swapchain_color_space(DXGISwapChain handle, DXGI_COLOR_SPACE_TYPE
 *chain_color_space, DXGI_COLOR_SPACE_TYPE color_space);
+/* Whether the output @handle presents to is in HDR, its peak in
+ * *@peak_nits; reads and changes nothing else */
+bool dxgi_swapchain_output_hdr(DXGISwapChain handle, float *peak_nits);
+/* Whether @handle takes a colour space (IDXGISwapChain3) */
+bool dxgi_swapchain_has_color_space(DXGISwapChain handle);
+/* Publishes the main window's HDR outcome: @made, the colour space the
+ * chain took for @wanted in HDR mode @asked; @hdr_on, Windows HDR on
+ * for the window's display */
+void dxgi_hdr_outcome_publish(bool hdr_on, DXGI_COLOR_SPACE_TYPE wanted,
+      DXGI_COLOR_SPACE_TYPE made, unsigned asked);
 void dxgi_set_hdr_metadata(
       DXGISwapChain                 handle,
       bool                          hdr_supported,

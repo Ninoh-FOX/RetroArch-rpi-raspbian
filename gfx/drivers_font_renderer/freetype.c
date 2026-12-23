@@ -96,10 +96,14 @@ static void font_rasterizer_ft_free(void *data)
 }
 
 static void *font_rasterizer_ft_init(uint8_t *font_data,
-      size_t font_data_len, unsigned face_index, float font_size)
+      size_t font_data_len, void *owner, unsigned face_index,
+      float font_size)
 {
    int glyph_w, glyph_h;
    ft_face_t *self = (ft_face_t*)calloc(1, sizeof(*self));
+
+   /* FreeType reads the bytes in place and keeps none past free() */
+   (void)owner;
 
    if (!self)
       return NULL;
@@ -265,8 +269,11 @@ static bool font_rasterizer_ft_render_glyph(void *data, uint32_t code,
    {
       copy_w = slot->bitmap.width;
       copy_h = slot->bitmap.rows;
-      for (y = 0; y < cell_h; y++)
-         memset(dst + (size_t)y * pitch * esz, 0, (size_t)cell_w * esz);
+      /* New atlas cells are already zeroed. On reuse, clear the
+       * previous glyph before rendering coverage into the cell. */
+      if (glyph->dims)
+         for (y = 0; y < cell_h; y++)
+            memset(dst + (size_t)y * pitch * esz, 0, (size_t)cell_w * esz);
       if (     copy_w && copy_h
             && !ft_render_in_cell(self, dst, pitch, copy_w, copy_h, fmt16))
          return false;
@@ -311,8 +318,8 @@ static bool font_rasterizer_ft_render_glyph(void *data, uint32_t code,
 
    /* Some glyphs can be blank. */
    glyph->dims          = VIDEO_SCALE_PACK(copy_w, copy_h);
-   glyph->advance_x     = slot->advance.x >> 6;
-   glyph->advance_y     = slot->advance.y >> 6;
+   glyph->advance_x     = (int)(slot->advance.x >> 6);
+   glyph->advance_y     = (int)(slot->advance.y >> 6);
    glyph->draw_offset_x = slot->bitmap_left;
    glyph->draw_offset_y = -slot->bitmap_top;
    return true;
@@ -469,5 +476,5 @@ const font_rasterizer_t freetype_font_rasterizer = {
    font_rasterizer_ft_get_line_metrics,
    font_renderer_ft_get_default_fonts,
    "font_renderer_ft",
-   true                        /* borrows_font_data */
+   NULL                        /* atlas_bind */
 };

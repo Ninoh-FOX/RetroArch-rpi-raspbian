@@ -34,6 +34,7 @@
 #include <string/stdstring.h>
 #include <encodings/utf.h>
 #include <clamping.h>
+#include <retro_endianness.h>
 #include <compat/intrinsics.h>
 
 #ifdef HAVE_CONFIG_H
@@ -51,6 +52,7 @@
 #ifdef HAVE_THREADS
 #include "input_key_lane.h"
 #endif
+#include "input_text_slots.h"
 #include "common/input_device_pins.h"
 #include "common/input_ignore_devices.h"
 #include "common/overlay_contact.h"
@@ -59,7 +61,6 @@
 #endif
 #include "../gfx/gfx_instrument.h"
 #include "../gfx/gfx_surface.h"
-#include "../gfx/gfx_surface_player.h"
 #ifdef HAVE_RPNG
 #include <formats/rpng.h>
 #endif
@@ -98,6 +99,9 @@
 
 #ifdef HAVE_MENU
 #include "../menu/menu_driver.h"
+#ifdef HAVE_CORE_SIGNATURES
+#include "../core_trust_runtime.h"
+#endif
 #endif
 
 #include "../accessibility.h"
@@ -109,8 +113,10 @@
 #include "../gfx/common/win32_common.h"
 #endif
 #include "../core_info.h"
+#include "../core_instance.h"
 #include "../driver.h"
 #include "../frontend/frontend_driver.h"
+#include "../frontend/clipboard.h"
 #include "../list_special.h"
 #include "../paths.h"
 #include "../performance_counters.h"
@@ -154,7 +160,24 @@
 #define INPUT_NOINLINE
 #endif
 
+/* The other way: a once-a-port-a-frame helper with a single call site
+ * that the compiler's size limits would leave out of line. Not at -O0
+ * or -Os. */
+#if defined(__GNUC__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)
+#define INPUT_FORCEINLINE INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER) && _MSC_VER >= 1200
+#define INPUT_FORCEINLINE __forceinline
+#else
+#define INPUT_FORCEINLINE
+#endif
+
 #define HOLD_BTN_DELAY_SEC 2
+
+static INLINE void input_core_read_gate_set(input_driver_state_t *st)
+{
+   st->core_read_gate = st->core_hold_armed | st->enabler_tap_active
+      | st->enabler_tap_idle;
+}
 
 /* Precomputed reciprocals used in analog input scaling.
  * 0x8000 = 32768 is the full int16 range (unsigned half),
@@ -172,25 +195,20 @@
 #define IS_COMPOSITION_KR(c)    ( (c & 0x01000000) ? 1 : 0)
 #define IS_END_COMPOSITION(c)   ( (c & 0xF0000000) ? 1 : 0)
 
+#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORKGAMEPAD)
 struct input_remote
 {
-#if defined(HAVE_NETWORKING) && defined(HAVE_NETWORKGAMEPAD)
-#ifdef _WIN32
-   SOCKET net_fd[MAX_USERS];
-#else
    int net_fd[MAX_USERS];
-#endif
    /* "First Sender Only": the address each user listens to, once a
     * first message has come */
    uint32_t sender[MAX_USERS];
-   bool     sender_known[MAX_USERS];
    /* the device last heard, and the port listened on, for the menu */
    uint32_t last[MAX_USERS];
-   bool     heard[MAX_USERS];
    uint16_t port[MAX_USERS];
-#endif
-   bool state[RARCH_BIND_LIST_END];
+   bool     sender_known[MAX_USERS];
+   bool     heard[MAX_USERS];
 };
+#endif
 
 
 /**
@@ -282,12 +300,57 @@ struct retro_keybind *input_config_binds[MAX_USERS] = {
 };
 typedef char input_binds_rows_for_sixteen[(MAX_USERS == 16) ? 1 : -1];
 
+/* What a bind's button and its axis are called, for the binds that are
+ * called anything: a controller's profile names some of its buttons
+ * and axes, and a user's bind takes the name over when the menu fills
+ * it in from the profile. The rest have no name.
+ *
+ * They were two tables with room for two names for every bind of
+ * every user - 50,176 bytes of pointers, nearly all null. Each user
+ * has a list of the binds that have a name, which is as long as there
+ * are such binds: none for a keyboard, a couple of dozen for a
+ * controller whose profile names everything. */
+struct input_bind_label_entry
+{
+   struct input_bind_label label;
+   uint8_t id;
+};
+
+typedef struct
+{
+   struct input_bind_label_entry *list;
+   retro_atomic_int_t edits;
+   uint8_t count;
+   uint8_t room;
+} input_bind_label_list_t;
+
+static input_bind_label_list_t input_config_label_lists[MAX_USERS];
+static input_bind_label_list_t input_autoconf_label_lists[MAX_USERS];
+
+/* A menu poll invalidates the input caches even when no bind was
+ * edited. Only count the rows that supply this guide. Both counters
+ * advance, so their unsigned sum advances on a change to either row.
+ * This is a redraw hint, not synchronization for accessing the rows. */
+unsigned input_config_bind_edits(unsigned user, unsigned pad)
+{
+   unsigned edits = 0;
+   if (user < MAX_USERS)
+      edits = (unsigned)retro_atomic_load_relaxed_int(
+            &input_config_label_lists[user].edits);
+   if (pad < MAX_USERS)
+      edits += (unsigned)retro_atomic_load_relaxed_int(
+            &input_autoconf_label_lists[pad].edits);
+   return edits;
+}
+
 /* A row that is its user's own, to be written: the one it has, or a
  * copy of the shared one it had. NULL if there is no memory for one. */
 static struct retro_keybind *input_binds_row_own(
       struct retro_keybind **rows, unsigned who)
 {
    struct retro_keybind *row = rows[who];
+   input_bind_label_list_t *labels = rows == input_config_binds
+         ? input_config_label_lists : input_autoconf_label_lists;
    if (     row == input_binds_first_user
          || row == input_binds_other_users
          || row == input_binds_no_profile)
@@ -300,6 +363,7 @@ static struct retro_keybind *input_binds_row_own(
       rows[who] = own;
       row       = own;
    }
+   retro_atomic_fetch_add_int(&labels[who].edits, 1);
    return row;
 }
 
@@ -398,10 +462,16 @@ static const struct retro_keybind input_hotkey_bind_none = {
    AXIS_NONE, NO_BTN,
    RETRO_KEYBIND_ATTR(RETROK_UNKNOWN, NO_BTN, true) };
 
+/* That port's controller may have hotkey buttons of its own (Plays
+ * As): the Plays As entry they are in, or -1; set with the port. */
+static int input_hotkey_port_own = -1;
+static const struct retro_keybind *input_hotkey_bind_own(unsigned i);
+
 #define INPUT_CONFIG_BIND(port, i) \
    (  ((i) < RARCH_FIRST_META_KEY)           ? &input_config_binds[(port)][(i)] \
-    : ((port) == input_hotkey_port_seen)     ? &input_config_binds[0][(i)] \
-    :                                          &input_hotkey_bind_none)
+    : ((port) != input_hotkey_port_seen)     ? &input_hotkey_bind_none \
+    : (input_hotkey_port_own < 0)            ? &input_config_binds[0][(i)] \
+    :                                          input_hotkey_bind_own(i))
 struct retro_keybind *input_autoconf_binds[MAX_USERS] = {
    input_binds_no_profile, input_binds_no_profile, input_binds_no_profile,
    input_binds_no_profile, input_binds_no_profile, input_binds_no_profile,
@@ -414,32 +484,6 @@ retro_atomic_int_t input_binds_generation;
 /* The ports whose keys the last poll made current: see
  * input_port_keys_get(). Taken back to none by a change to a bind. */
 static unsigned input_keys_ports_at_poll;
-
-/* What a bind's button and its axis are called, for the binds that are
- * called anything: a controller's profile names some of its buttons
- * and axes, and a user's bind takes the name over when the menu fills
- * it in from the profile. The rest have no name.
- *
- * They were two tables with room for two names for every bind of
- * every user - 50,176 bytes of pointers, nearly all null. Each user
- * has a list of the binds that have a name, which is as long as there
- * are such binds: none for a keyboard, a couple of dozen for a
- * controller whose profile names everything. */
-struct input_bind_label_entry
-{
-   struct input_bind_label label;
-   uint8_t id;
-};
-
-typedef struct
-{
-   struct input_bind_label_entry *list;
-   uint8_t count;
-   uint8_t room;
-} input_bind_label_list_t;
-
-static input_bind_label_list_t input_config_label_lists[MAX_USERS];
-static input_bind_label_list_t input_autoconf_label_lists[MAX_USERS];
 
 /* a bind with no name: both null, as an empty place in the tables was */
 static const struct input_bind_label input_bind_label_none = { NULL, NULL };
@@ -514,6 +558,7 @@ static void input_bind_label_take(input_bind_label_list_t *l,
    }
    got->joykey  = NULL;
    got->joyaxis = NULL;
+   retro_atomic_fetch_add_int(&l->edits, 1);
 }
 
 /* One bind's names forgotten: its place in the list goes to the last. */
@@ -527,6 +572,7 @@ static void input_bind_label_drop(input_bind_label_list_t *l, unsigned id)
       free(l->list[i].label.joykey);
       free(l->list[i].label.joyaxis);
       l->list[i] = l->list[--l->count];
+      retro_atomic_fetch_add_int(&l->edits, 1);
       return;
    }
 }
@@ -540,6 +586,8 @@ static void input_bind_label_list_free(input_bind_label_list_t *l)
       free(l->list[i].label.joyaxis);
    }
    free(l->list);
+   if (l->count)
+      retro_atomic_fetch_add_int(&l->edits, 1);
    l->list  = NULL;
    l->count = 0;
    l->room  = 0;
@@ -559,6 +607,32 @@ const struct input_bind_label *input_autoconf_bind_names(
    if (port >= MAX_USERS)
       return &input_bind_label_none;
    return input_bind_label_find(&input_autoconf_label_lists[port], id);
+}
+
+const char *input_autoconf_physical_label(unsigned port,
+      const struct retro_keybind *bind)
+{
+   const input_bind_label_list_t *labels;
+   unsigned i;
+   if (port >= MAX_USERS || (bind->joykey == NO_BTN && bind->joyaxis == AXIS_NONE))
+      return NULL;
+
+   /* Only named binds can answer. A profile may use the same physical
+    * control for several actions and give it a name on just one. */
+   labels = &input_autoconf_label_lists[port];
+   for (i = 0; i < labels->count; i++)
+   {
+      const struct input_bind_label_entry *entry = &labels->list[i];
+      const struct retro_keybind *profile = input_autoconf_bind(port, entry->id);
+      if (bind->joykey != NO_BTN)
+      {
+         if (bind->joykey == profile->joykey && !string_is_empty(entry->label.joykey))
+            return entry->label.joykey;
+      }
+      else if (bind->joyaxis == profile->joyaxis && !string_is_empty(entry->label.joyaxis))
+         return entry->label.joyaxis;
+   }
+   return NULL;
 }
 
 void input_config_bind_names_take(unsigned user, unsigned id,
@@ -617,6 +691,11 @@ static uint64_t input_null_get_capabilities(void *data) { return 0; }
 static void input_null_grab_mouse(void *data, bool state) { }
 static bool input_null_grab_stdin(void *data) { return false; }
 static void input_null_keypress_vibrate(void) { }
+/* No keyboard: no key is down. With this the frontend knows that every
+ * frame instead of asking for each bind. */
+static void input_null_keys_down(void *data, unsigned port,
+      const uint16_t *keys, const uint8_t *bind, unsigned count,
+      uint32_t *down) { }
 
 static input_driver_t input_null = {
    input_null_init,
@@ -629,7 +708,9 @@ static input_driver_t input_null = {
    "null",
    input_null_grab_mouse,
    input_null_grab_stdin,
-   input_null_keypress_vibrate
+   input_null_keypress_vibrate,
+   NULL, /* survives_video */
+   input_null_keys_down
 };
 
 static input_device_driver_t null_joypad = {
@@ -1031,50 +1112,56 @@ void input_driver_set_snapshot_bridge(bool on)
  * loop over the binds.
  *
  * - xinput (xinput_hybrid_joypad.c, the Windows driver with XInput and
- *   DirectInput pads). Its state() compares an axis against the
- *   threshold as integers where the common loop divides; the two agree
- *   for every threshold below 1.0, and at 1.0 the driver's own wraps
- *   and reads every bound axis as pressed, which the bridge does not.
- *   The XInput-only driver of the same name has no get_buttons() and
- *   stays as it was.
+ *   DirectInput pads, and xinput_joypad.c, the XInput-only one: UWP,
+ *   Xbox, builds without DirectInput), dinput (dinput_joypad.c,
+ *   DirectInput only) and winmm (winmm_joypad.c). Each makes every pad
+ *   a view of what its poll read, an XInput pad's d-pad its hat 0, and
+ *   lends it.
  *
- * - winraw_joypad (winraw_joypad.c, the Windows RawInput driver). Its
- *   state() is the common loop with the button and axis reads written
- *   out in place, and compares an axis against the threshold as 32-bit
- *   integers, which agrees with the common loop at every threshold.
+ * - winraw_joypad (winraw_joypad.c, Windows RawInput). Its state()
+ *   compares an axis against the threshold as 32-bit integers, which
+ *   agrees with the common loop at every threshold.
  *
- * - udev (udev_joypad.c, Linux). get_buttons() hands over the same
- *   sixty-four bits button() reads, and its state() is the common
- *   loop as written. It has more axes than a copy holds; the ones
- *   past the sixteenth are read from the driver as before.
+ * - udev (udev_joypad.c) and linuxraw (linuxraw_joypad.c), Linux. Both
+ *   keep each pad as a view their events fill in the poll, and lend
+ *   it. Their pads can have more axes than a view holds; those past the
+ *   sixteenth are read from the driver.
  *
- * - dinput (dinput_joypad.c, the DirectInput-only Windows driver). It
- *   had no get_buttons(); it has one now, over the same button array
- *   button() reads. Its state() compares an axis against the
- *   threshold as 32-bit integers, as winraw_joypad's does.
+ * - sdl2, sdl3 and sdl (SDL 1.2). get_buttons() walks the pad's buttons
+ *   through the call button() makes, so SDL is asked once a poll. SDL
+ *   1.2 keeps the state, so its pads are copied: a view would ask it
+ *   for every pad open, read or not.
  *
- * - linuxraw (linuxraw_joypad.c, Linux). Its get_buttons() handed
- *   over sixteen of the thirty-two buttons button() reads; it hands
- *   over all of them now. No hats; state() is the common loop.
+ * - android, parport and sdl_dingux keep each pad as a view filled in
+ *   their polls (android's in its input driver's events, a pad's row of
+ *   keys the bytes of its buttons) and lend it, through
+ *   input_pad_view.h as the consoles below do; android's one hat is
+ *   the view's.
  *
- * - sdl2 (sdl2_joypad.c) and sdl3 (sdl3_joypad.c). Neither had a
- *   get_buttons(); each has one now, a walk of the pad's buttons
- *   through the call button() makes. state() is the common loop.
- *   With these drivers a read is a call into SDL, so here the copy
- *   also saves those.
+ * - rwebpad (the web) makes each live pad a view of the gamepad event
+ *   its poll read, on the browser's thread, and lends it; axes past the
+ *   sixteenth are read from the event.
  *
- * - xinput, the XInput-only driver (xinput_joypad.c: UWP, Xbox, and
- *   builds without DirectInput). It has a get_buttons() now, so it is
- *   served like the hybrid driver of the same name.
+ * - The consoles: gx (gekko_joypad.c and gx_joypad_libogc.c), ps2, ps3,
+ *   ps4, psp and vita (psp_joypad.c), switch, ctr, qnx, xdk, wiiu, mfi
+ *   (Apple's GameController pads) and dos, which reads no pad yet. Each
+ *   keeps its pads as views filled in its poll (qnx's in its input
+ *   driver's events) and answers its reads from them through
+ *   input_pad_view.h, so the bridge reads the driver's own state and
+ *   copies nothing. Of wiiu's, the GamePad's and the Wiimotes' are
+ *   lent; USB HID's pads are copied.
  *
- * - hid, with hidraw or WinUSB behind it: their handlers' state is
- *   what button(), axis() and get_buttons() answer, and they lend it.
- *   With a HID driver that does not lend, it is read directly.
+ * - hid, whichever HID driver is behind it: button(), axis() and
+ *   get_buttons() answer the pad's handler's state, or for a pad no
+ *   handler reads the driver's own. hidraw, WinUSB and IOHIDManager
+ *   take packets in the poll or between frames and lend that state;
+ *   libusb, BTstack and the Wii's and Wii U's take them on threads of
+ *   their own, so their pads are copied once a poll.
  *
- * samples/input/joypad_bridge_checked holds udev, dinput, linuxraw,
- * sdl2, sdl3 and the XInput-only driver to that: for random pads, binds
- * and thresholds, what the bridge would make of the driver's answers
- * is what the driver's own state() says.
+ * samples/input/joypad_bridge_checked holds every driver named here to
+ * that, the consoles' built on the host against their platforms'
+ * headers: for random pads, binds and thresholds, what the bridge would
+ * make of the driver's answers is what the driver's own state() says.
  *
  * Asked several times a frame, so the answer is kept with the driver
  * it was for. */
@@ -1094,10 +1181,26 @@ static bool input_snapshot_driver_checked(const input_device_driver_t *drv)
              || string_is_equal(drv->ident, "linuxraw")
              || string_is_equal(drv->ident, "sdl2")
              || string_is_equal(drv->ident, "sdl3")
-             /* HID's, where its HID driver lends its pads: the Mac's
-              * does not, and its button() has pads its get_buttons()
-              * does not */
-             || (string_is_equal(drv->ident, "hid") && drv->view));
+             || string_is_equal(drv->ident, "android")
+             || string_is_equal(drv->ident, "winmm")
+             || string_is_equal(drv->ident, "parport")
+             || string_is_equal(drv->ident, "sdl")
+             || string_is_equal(drv->ident, "sdl_dingux")
+             || string_is_equal(drv->ident, "rwebpad")
+             || string_is_equal(drv->ident, "gx")
+             || string_is_equal(drv->ident, "ps2")
+             || string_is_equal(drv->ident, "ps3")
+             || string_is_equal(drv->ident, "ps4")
+             || string_is_equal(drv->ident, "psp")
+             || string_is_equal(drv->ident, "vita")
+             || string_is_equal(drv->ident, "switch")
+             || string_is_equal(drv->ident, "ctr")
+             || string_is_equal(drv->ident, "qnx")
+             || string_is_equal(drv->ident, "xdk")
+             || string_is_equal(drv->ident, "wiiu")
+             || string_is_equal(drv->ident, "mfi")
+             || string_is_equal(drv->ident, "dos")
+             || string_is_equal(drv->ident, "hid"));
       if (answer && drv->get_buttons && drv->button && drv->axis)
          RARCH_LOG("[Input] Controllers of the \"%s\" driver are read"
                " through a snapshot taken once a poll.\n", drv->ident);
@@ -1130,7 +1233,6 @@ static void input_snapshot_fetch_hat(const input_device_driver_t *real,
 
 /* The pad's copy for this frame, taken now if this is the first read
  * since the poll. */
-/* Takes the copy of a pad for this poll. */
 INPUT_NOINLINE static void input_snapshot_pad_take(unsigned pad)
 {
    unsigned m;
@@ -1519,14 +1621,6 @@ INPUT_NOINLINE static bool input_port_pad_not_behind(unsigned port,
 {
    const input_port_pads_t *pads = input_port_pads_for(port, joypad_info);
    return pads && !(pads->has_pad[id >> 5] & (1u << (id & 31)));
-}
-
-/* ... and the same for the RetroPad's sixteen together. */
-INPUT_NOINLINE static bool input_port_pad_behind_none(unsigned port,
-      const rarch_joypad_info_t *joypad_info)
-{
-   const input_port_pads_t *pads = input_port_pads_for(port, joypad_info);
-   return pads && !(pads->has_pad[0] & 0xffff);
 }
 
 /* The port's set that @joykeys is the buttons of; NULL where the two
@@ -2029,7 +2123,8 @@ static bool input_driver_button_combo_hold(
       unsigned mode,
       unsigned button,
       retro_time_t current_time,
-      input_bits_t *p_input)
+      unsigned combo_pad,
+      bool combo_enabler)
 {
    rarch_timer_t *timer           = &input_driver_st.combo_timers[mode];
    runloop_state_t *runloop_st    = runloop_state_get_ptr();
@@ -2037,20 +2132,20 @@ static bool input_driver_button_combo_hold(
 
    /* Flag current press when button and 'enable_hotkey' are the same,
     * because 'input_hotkey_block_delay' clears the combo button bit. */
-   if (     BIT256_GET_PTR(p_input, RARCH_ENABLE_HOTKEY)
-         && BIT256_GET_PTR(p_input, button))
+   if (     combo_enabler
+         && (combo_pad & (1u << button)))
       enable_hotkey_dupe = true;
 
    /* Ignore press if 'enable_hotkey' is not the combo button. */
-   if (      BIT256_GET_PTR(p_input, RARCH_ENABLE_HOTKEY)
-         && !BIT256_GET_PTR(p_input, button)
+   if (      combo_enabler
+         && !(combo_pad & (1u << button))
          && !enable_hotkey_dupe)
       return false;
 
    /* Allow using the same button for 'enable_hotkey' if set,
     * and stop timer if holding fast-forward or slow-motion */
-   if (     !BIT256_GET_PTR(p_input, button)
-         && !( BIT256_GET_PTR(p_input, RARCH_ENABLE_HOTKEY)
+   if (     !(combo_pad & (1u << button))
+         && !( combo_enabler
             && !(input_driver_st.flags & INP_FLAG_BLOCK_HOTKEY)
             && !(runloop_st->flags & RUNLOOP_FLAG_SLOWMOTION)
             && !(runloop_st->flags & RUNLOOP_FLAG_FASTMOTION))
@@ -2164,10 +2259,14 @@ static const uint16_t input_combo_pad[INPUT_COMBO_LAST] = {
    /* INPUT_COMBO_L2_R2 */              (1 << RETRO_DEVICE_ID_JOYPAD_L2)   | (1 << RETRO_DEVICE_ID_JOYPAD_R2)
 };
 
-bool input_driver_button_combo(
+/* A combination, from what it reads of the frame: the RetroPad's
+ * buttons and whether Hotkey Enable is down. Nothing else of the
+ * frame's bits is looked at, so nothing else is handed over. */
+static bool input_driver_button_combo_pad(
       unsigned mode,
       retro_time_t current_time,
-      input_bits_t *p_input)
+      unsigned combo_pad,
+      bool combo_enabler)
 {
    uint16_t pad;
 
@@ -2175,12 +2274,24 @@ bool input_driver_button_combo(
       return false;
    if (mode == INPUT_COMBO_HOLD_START)
       return input_driver_button_combo_hold(
-            INPUT_COMBO_HOLD_START, RETRO_DEVICE_ID_JOYPAD_START, current_time, p_input);
+            INPUT_COMBO_HOLD_START, RETRO_DEVICE_ID_JOYPAD_START,
+            current_time, combo_pad, combo_enabler);
    if (mode == INPUT_COMBO_HOLD_SELECT)
       return input_driver_button_combo_hold(
-            INPUT_COMBO_HOLD_SELECT, RETRO_DEVICE_ID_JOYPAD_SELECT, current_time, p_input);
+            INPUT_COMBO_HOLD_SELECT, RETRO_DEVICE_ID_JOYPAD_SELECT,
+            current_time, combo_pad, combo_enabler);
    pad = input_combo_pad[mode];
-   return pad && (p_input->data[0] & pad) == pad;
+   return pad && (combo_pad & pad) == pad;
+}
+
+bool input_driver_button_combo(
+      unsigned mode,
+      retro_time_t current_time,
+      input_bits_t *p_input)
+{
+   return input_driver_button_combo_pad(mode, current_time,
+         p_input->data[0] & 0xFFFF,
+         BIT256_GET_PTR(p_input, RARCH_ENABLE_HOTKEY) != 0);
 }
 
 /* The two settings, looked at once a frame with the ports gone
@@ -2199,7 +2310,7 @@ bool input_driver_button_combo(
 INPUT_NOINLINE static void input_combos_frame(
       input_driver_state_t *input_st,
       unsigned menu_combo, unsigned quit_combo,
-      input_bits_t *bits)
+      input_bits_t *bits, retro_time_t now_us)
 {
    if (menu_combo != INPUT_COMBO_NONE && menu_combo < INPUT_COMBO_LAST)
    {
@@ -2208,12 +2319,13 @@ INPUT_NOINLINE static void input_combos_frame(
                      || menu_combo == INPUT_COMBO_HOLD_SELECT;
       if (timed || (bits->data[0] & pad) == pad)
       {
-         input_bits_t in = *bits;
+         unsigned held = bits->data[0] & 0xFFFF;
 #ifdef HAVE_OVERLAY
-         input_driver_menu_combo_source_gate(&in);
+         held &= ~(unsigned)input_overlay_menu_combo_only(bits);
 #endif
-         if (input_driver_button_combo(menu_combo,
-                  timed ? cpu_features_get_time_usec() : 0, &in))
+         if (input_driver_button_combo_pad(menu_combo,
+                  timed ? now_us : 0, held,
+                  BIT256_GET_PTR(bits, RARCH_ENABLE_HOTKEY) != 0))
             BIT256_SET_PTR(bits, RARCH_MENU_TOGGLE);
       }
    }
@@ -2224,19 +2336,27 @@ INPUT_NOINLINE static void input_combos_frame(
                      || quit_combo == INPUT_COMBO_HOLD_SELECT;
       if (timed || (bits->data[0] & pad) == pad)
       {
-         input_bits_t in = *bits;
+         /* What is held back does not count; the hold never takes
+          * Hotkey Enable (input_driver_hold_take()). */
+         unsigned held = bits->data[0] & 0xFFFF;
          if (input_st->held_bits_phase & INPUT_HELD_PHASE)
-         {
-            unsigned w;
-            for (w = 0; w < ARRAY_SIZE(in.data); w++)
-               in.data[w] &= ~input_st->held_bits.data[w];
-         }
-         if (input_driver_button_combo(quit_combo,
-                  timed ? cpu_features_get_time_usec() : 0, &in))
+            held &= ~input_st->held_bits.data[0];
+         if (input_driver_button_combo_pad(quit_combo,
+                  timed ? now_us : 0, held,
+                  BIT256_GET_PTR(bits, RARCH_ENABLE_HOTKEY) != 0))
             BIT256_SET_PTR(bits, RARCH_QUIT_KEY);
       }
    }
 }
+
+#if defined(HAVE_VIDEO_WINDOWS) && defined(HAVE_MENU) && !defined(VIDEO_WINDOWS_PLACED)
+static int input_pointer_menu_window(void)
+{
+   if (!(menu_state_get_ptr()->flags & MENU_ST_FLAG_ALIVE))
+      return -1;
+   return (int)video_driver_get_ui_layer_window(VIDEO_WINDOW_UI_MENU);
+}
+#endif
 
 #include "input_pointer_frame.h"
 
@@ -2246,6 +2366,11 @@ void input_driver_publish_pointers(const input_pointer_frame_t *frames,
    input_pointer_frames_set(frames, NULL, count, flags);
 }
 
+input_pointer_frame_t *input_driver_pointers_lend(void)
+{
+   return input_pointers.frame;
+}
+
 #ifdef HAVE_VIDEO_WINDOWS
 void input_driver_publish_window_pointers(
       const input_pointer_frame_t *frames,
@@ -2253,6 +2378,11 @@ void input_driver_publish_window_pointers(
       unsigned count, unsigned flags)
 {
    input_pointer_frames_set(frames, windows, count, flags);
+}
+
+input_video_window_t *input_driver_pointer_windows_lend(void)
+{
+   return input_pointers.window;
 }
 #endif
 
@@ -2269,18 +2399,22 @@ bool input_driver_poll_viewport(struct video_viewport *vp)
    return true;
 }
 
-static uint32_t input_touch_contacts[16];
-static int16_t  input_touch_angles[16];
-static unsigned input_touch_contact_count;
+/* lent by the driver until its next poll, or its free */
+static const uint32_t *input_touch_contacts;
+static const int16_t  *input_touch_angles;
+static unsigned        input_touch_contact_count;
 
 void input_driver_publish_touch_contacts(const uint32_t *contacts,
       const int16_t *angles, unsigned count)
 {
-   if (count > ARRAY_SIZE(input_touch_contacts))
-      count = ARRAY_SIZE(input_touch_contacts);
-   memcpy(input_touch_contacts, contacts, count * sizeof(*contacts));
-   memcpy(input_touch_angles,   angles,   count * sizeof(*angles));
+   input_touch_contacts      = contacts;
+   input_touch_angles        = angles;
    input_touch_contact_count = count;
+}
+
+uint32_t *input_driver_touches_lend(void)
+{
+   return input_pointers.touch_pos;
 }
 
 void input_driver_publish_touches(const uint32_t *pos, unsigned count,
@@ -2295,6 +2429,22 @@ void input_driver_publish_window_touches(const uint32_t *pos,
       unsigned present, unsigned down)
 {
    input_pointer_touches_set(pos, windows, count, present, down);
+}
+
+input_video_window_t *input_driver_touch_windows_lend(void)
+{
+   return input_pointers.touch_window;
+}
+
+bool input_driver_window_touch(unsigned window, unsigned idx,
+      uint32_t *screen_pos, bool *down)
+{
+   return input_pointer_window_touch(window, idx, screen_pos, down);
+}
+
+void input_driver_release_window(unsigned window)
+{
+   input_pointer_frames_forget(window);
 }
 #endif
 
@@ -2543,6 +2693,20 @@ static bool input_gun_mouse_button_down(unsigned port, unsigned mbutton)
       && (input_pointers.frame[i].buttons & bit) != 0;
 }
 
+static INLINE int16_t input_pad_mouse_mask(const input_port_keys_t *k,
+      unsigned port)
+{
+   unsigned ret = 0;
+   unsigned mouse = k->pad_mbuttons;
+   for (; mouse; mouse &= mouse - 1)
+   {
+      unsigned i = (unsigned)compat_ctz(mouse);
+      if (input_bind_mouse_button_down(k, port, k->mbutton[i]))
+         ret |= (1u << i);
+   }
+   return (int16_t)ret;
+}
+
 /* The RetroPad buttons, or one bind, of @port from the keys and mouse
  * buttons bound to them: what an input driver's own code for
  * RETRO_DEVICE_JOYPAD worked out. Keys do not count while the keyboard
@@ -2555,19 +2719,8 @@ static int16_t input_joypad_from_keys(input_driver_t *input, void *data,
    const input_port_keys_t *k = input_port_keys_get(input, data, port);
 
    if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
-   {
-      unsigned i;
-      unsigned ret   = keyboard_mapping_blocked ? 0 : k->pad_keys;
-      /* the few, if any, bound to a mouse button */
-      unsigned mouse = k->pad_mbuttons;
-      for (; mouse; mouse &= mouse - 1)
-      {
-         i = (unsigned)compat_ctz(mouse);
-         if (input_bind_mouse_button_down(k, port, k->mbutton[i]))
-            ret |= (1u << i);
-      }
-      return (int16_t)ret;
-   }
+      return (int16_t)((keyboard_mapping_blocked ? 0 : k->pad_keys)
+            | input_pad_mouse_mask(k, port));
 
    if (id < RARCH_BIND_LIST_END)
    {
@@ -2873,7 +3026,11 @@ INPUT_NOINLINE static int32_t input_state_wrap_slow(
 
    {
       int16_t held;
-      if (input_pointer_frame_read(_port, device, idx, id, &held))
+      /* the pointer frame answers for none of these */
+      if (     device != RETRO_DEVICE_JOYPAD
+            && device != RETRO_DEVICE_ANALOG
+            && device != RETRO_DEVICE_KEYBOARD
+            && input_pointer_frame_read(_port, device, idx, id, &held))
          ret |= held;
       else if (  device == RETRO_DEVICE_JOYPAD && binds
               && input && input->keys_down && _port < MAX_USERS)
@@ -2922,6 +3079,32 @@ INPUT_NOINLINE static int32_t input_state_wrap_slow(
    return ret;
 }
 
+/* The same RetroPad bit can be held by two devices. Keep their edges
+ * distinct for the menu, but deliver and cache the usual combined mask.
+ * The port's resolved pad already skips a driver with no binds. */
+static INLINE int32_t input_port_button_mask(input_driver_t *input,
+      void *data, const input_device_driver_t *joypad,
+      rarch_joypad_info_t *joypad_info, bool blocked, unsigned port,
+      uint32_t *sources)
+{
+   const input_port_keys_t *k = input_port_keys_get(input, data, port);
+   input_driver_state_t *st = &input_driver_st;
+   uint16_t keys = blocked ? 0 : k->pad_keys;
+   int16_t pad = (joypad && k->pad_any16)
+         ? input_joypad_port_state(joypad, joypad_info, port) : 0;
+   int32_t ret = pad | keys;
+   if (sources)
+      *sources = (uint16_t)pad | ((uint32_t)keys << 16);
+   if (k->pad_mbuttons)
+      ret |= input_pad_mouse_mask(k, port);
+   if (!(st->frame_valid.joypad_cache & (1u << port)))
+   {
+      st->joypad_state_cache[port] = ret;
+      st->frame_valid.joypad_cache |= 1u << port;
+   }
+   return ret;
+}
+
 /* A read of a device through the binds. Ahead of the work above, and
  * inline where it is asked:
  *
@@ -2965,32 +3148,11 @@ static INLINE int32_t input_state_wrap(
          return 0;
       }
    }
-   /* The RetroPad's mask for a port none of whose sixteen a pad may be
-    * behind - with one controller, every port but one, and each of them
-    * is asked every frame: the pad drivers have nothing to say, so it
-    * is what the keys and the mouse hold, kept for the frame as the
-    * work above keeps it. */
    else if (binds && device == RETRO_DEVICE_JOYPAD
          && id == RETRO_DEVICE_ID_JOYPAD_MASK
          && input && input->keys_down && _port < MAX_USERS)
-   {
-      const input_port_keys_t *k = input_port_keys_get(input, data, _port);
-      if (     !k->pad_any16
-            || input_port_pad_behind_none(_port, joypad_info))
-      {
-         input_driver_state_t *input_st = &input_driver_st;
-         int32_t ret                    = keyboard_mapping_blocked ? 0 : k->pad_keys;
-         if (k->pad_mbuttons)
-            ret |= input_joypad_from_keys(input, data,
-                  keyboard_mapping_blocked, _port, RETRO_DEVICE_ID_JOYPAD_MASK);
-         if (!(input_st->frame_valid.joypad_cache & (1 << _port)))
-         {
-            input_st->joypad_state_cache[_port]  = ret;
-            input_st->frame_valid.joypad_cache  |= (1 << _port);
-         }
-         return ret;
-      }
-   }
+      return input_port_button_mask(input, data, joypad, joypad_info,
+            keyboard_mapping_blocked, _port, NULL);
    return input_state_wrap_slow(input, data, joypad,          joypad_info, binds, keyboard_mapping_blocked,
          _port, device, idx, id);
 }
@@ -3846,25 +4008,45 @@ static int16_t input_port_stick_axis(input_driver_state_t *input_st,
    return input_st->stick_cache[port][slot][ident];
 }
 
-void input_keyboard_line_append(struct input_keyboard_line *kb_line,
-      const char *word, size_t len)
+/* Whether len bytes at s hold a Hebrew or Arabic lead byte */
+static bool input_keyboard_text_rtl(const char *s, size_t len)
 {
-   /* Need room for current content + inserted text + NUL terminator.
-    * new_size is the string length after insertion (not counting NUL). */
-   size_t new_size     = kb_line->select_all ? len : kb_line->size + len;
+   const unsigned char *p   = (const unsigned char*)s;
+   const unsigned char *end = p + len;
+   for (; p < end; p++)
+      if (*p - 0xD6u < 6)
+         return true;
+   return false;
+}
+
+/* Room for @len bytes at the cursor, with the @cut bytes before it
+ * taken out in the same move - the text after the cursor is moved
+ * once, by the difference, and not at all when they are the same.
+ * Returns where the @len bytes go, for the caller to write; the line
+ * already counts them. NULL if there is no room: nothing changes. */
+static char *input_keyboard_line_room(struct input_keyboard_line *kb_line,
+      size_t cut, size_t len)
+{
+   char  *dst;
+   size_t new_size;
+
+   if (kb_line->select_all)
+      cut      = 0;
+   if (cut > kb_line->ptr)
+      return NULL;
+   new_size    = kb_line->select_all ? len : kb_line->size - cut + len;
 
    /* Overflow guard */
-   if ((!kb_line->select_all && new_size < kb_line->size) || new_size < len)
-      return;
+   if (new_size < len)
+      return NULL;
 
    /* A native keyboard's buffer cannot grow or move under it */
    if (new_size > kb_line->capacity && kb_line->fixed)
-      return;
+      return NULL;
 
    /* Grow buffer with exponential strategy if needed */
    if (new_size > kb_line->capacity)
    {
-
       /* At least double the current capacity, with a minimum of 64 */
       size_t new_cap = kb_line->capacity ? kb_line->capacity * 2 : 64;
       char *newbuf;
@@ -3875,31 +4057,42 @@ void input_keyboard_line_append(struct input_keyboard_line *kb_line,
       /* +1 for NUL terminator */
       newbuf = (char*)realloc(kb_line->buffer, new_cap + 1);
       if (!newbuf)
-         return;
+         return NULL;
 
       kb_line->buffer   = newbuf;
       kb_line->capacity = new_cap;
    }
+
+   if (!kb_line->buffer)
+      return NULL;
 
    if (kb_line->select_all)
    {
       kb_line->ptr        = 0;
       kb_line->size       = 0;
       kb_line->select_all = false;
+      kb_line->rtl        = false;
    }
 
-   /* Shift existing content after insertion point to make room */
-   memmove(
-         kb_line->buffer + kb_line->ptr + len,
-         kb_line->buffer + kb_line->ptr,
-         kb_line->size - kb_line->ptr);
-
-   /* Insert new text at cursor */
-   memcpy(kb_line->buffer + kb_line->ptr, word, len);
-   kb_line->ptr  += len;
+   dst = kb_line->buffer + kb_line->ptr - cut;
+   if (len != cut)
+      memmove(dst + len, kb_line->buffer + kb_line->ptr,
+            kb_line->size - kb_line->ptr);
+   kb_line->ptr   = kb_line->ptr - cut + len;
    kb_line->size  = new_size;
-
    kb_line->buffer[kb_line->size] = '\0';
+   return dst;
+}
+
+void input_keyboard_line_append(struct input_keyboard_line *kb_line,
+      const char *word, size_t len)
+{
+   char *dst = input_keyboard_line_room(kb_line, 0, len);
+   if (!dst)
+      return;
+   if (!kb_line->rtl)
+      kb_line->rtl = input_keyboard_text_rtl(word, len);
+   memcpy(dst, word, len);
 }
 
 void input_keyboard_line_clear(input_driver_state_t *input_st)
@@ -3912,6 +4105,7 @@ void input_keyboard_line_clear(input_driver_state_t *input_st)
    input_st->keyboard_line.capacity     = 0;
    input_st->keyboard_line.select_all   = false;
    input_st->keyboard_line.fixed        = false;
+   input_st->keyboard_line.rtl          = false;
 }
 
 /* A line of text has been opened, or closed. This is the one place the
@@ -3944,6 +4138,7 @@ void input_keyboard_line_free(input_driver_state_t *input_st)
    kb_line->enabled            = false;
    kb_line->select_all         = false;
    kb_line->fixed              = false;
+   kb_line->rtl                = false;
    input_st->osk_textbox_focus = false;
    input_text_entry_changed(false);
 }
@@ -3962,6 +4157,7 @@ const char **input_keyboard_start_line(
    kb_line->enabled                  = true;
    kb_line->select_all               = false;
    kb_line->fixed                    = false;
+   kb_line->rtl                      = false;
    input_driver_st.osk_textbox_focus = false;
    input_text_entry_changed(true);
 
@@ -4180,11 +4376,21 @@ static void input_remote_parse_packet(
       input_remote_state_t *input_state,
       struct remote_message *msg, unsigned user)
 {
-   /* Parse message */
+   /* A sender writes the message in its own byte order. Every device
+    * fits in 16 bits, so one from a sender of the other order has its
+    * high bytes set. */
+   if ((uint32_t)msg->device > 0xffff)
+   {
+      msg->device = (int)SWAP32((uint32_t)msg->device);
+      msg->index  = (int)SWAP32((uint32_t)msg->index);
+      msg->id     = (int)SWAP32((uint32_t)msg->id);
+      msg->state  = SWAP16(msg->state);
+   }
+
    switch (msg->device)
    {
       case RETRO_DEVICE_JOYPAD:
-         if (msg->id < 16)
+         if ((unsigned)msg->id < 16)
          {
             input_state->buttons[user] &= ~(1 << msg->id);
             if (msg->state)
@@ -4192,7 +4398,7 @@ static void input_remote_parse_packet(
          }
          break;
       case RETRO_DEVICE_ANALOG:
-         if (msg->id<2 && msg->index<2)
+         if ((unsigned)msg->id < 2 && (unsigned)msg->index < 2)
             input_state->analog[msg->index * 2 + msg->id][user] = msg->state;
          break;
    }
@@ -4238,13 +4444,8 @@ static void input_remote_poll(input_driver_state_t *input_st,
 
       if (!settings->bools.network_remote_enable_user[user])
          continue;
-#if defined(_WIN32)
-      if (input_st->remote->net_fd[user] == INVALID_SOCKET)
-#else
-      if (input_st->remote->net_fd[user] < 0)
-#endif
+      if ((fd = input_st->remote->net_fd[user]) < 0)
          continue;
-      fd = (int)input_st->remote->net_fd[user];
 
       for (n = 0; n < INPUT_REMOTE_DRAIN_MAX; n++)
       {
@@ -4297,16 +4498,51 @@ static void input_remote_poll(input_driver_state_t *input_st,
 #endif
 
 /* ===== BEGIN input turbo and hold =====
- * Hold and turbo applied to RetroPad button @id of @port, whose
+ * Advance active release pulses once after an emulated frame. */
+void input_hold_frame_advance(hold_buttons_t *hold)
+{
+   unsigned ports = hold->release_ports;
+   while (ports)
+   {
+      unsigned port = (unsigned)compat_ctz(ports);
+      uint16_t low  = hold->release_low[port];
+      uint16_t high = hold->release_high[port];
+
+      /* Simultaneous saturating decrement: 11 -> 10 -> 01 -> 00. */
+      hold->release_low[port]  = high & ~low;
+      hold->release_high[port] = high & low;
+      if (!high)
+         hold->release_ports &= ~(1U << port);
+      ports &= ports - 1;
+   }
+}
+
+/* Hold and turbo applied to RetroPad button @id of @port, whose
  * plain pressed state is @res; returns the state the core reads. */
 static int16_t input_turbo_hold_apply(
       turbo_buttons_t *turbo, hold_buttons_t *hold,
       const settings_t *settings,
       unsigned port, unsigned id, int16_t res)
 {
+   int32_t button_mask      = 1 << id;
    uint8_t turbo_period     = settings->uints.input_turbo_period;
    uint8_t turbo_duty_cycle = settings->uints.input_turbo_duty_cycle;
    uint8_t turbo_mode       = settings->uints.input_turbo_mode;
+
+   /* A plain press of a held button gets a short release pulse. */
+   if (!res)
+      hold->button_pressed[port] &= ~button_mask;
+   else if (!(hold->button_pressed[port] & button_mask))
+   {
+      hold->button_pressed[port] |= button_mask;
+      if (     !hold->frame_enable[port]
+            && (hold->enable[port] & button_mask))
+      {
+         hold->release_low[port]  |= button_mask;
+         hold->release_high[port] |= button_mask;
+         hold->release_ports      |= 1U << port;
+      }
+   }
 
    /* Apply hold button logic.
     * When hold modifier is pressed, tapping buttons toggles their held state.
@@ -4323,17 +4559,20 @@ static int16_t input_turbo_hold_apply(
    {
       /* Hold modifier is pressed - handle toggle on rising edge */
       if (!res)
-         hold->hold_pressed[port] &= ~(1 << id);
-      else if (!(hold->hold_pressed[port] & (1 << id)))
+         hold->hold_pressed[port] &= ~button_mask;
+      else if (!(hold->hold_pressed[port] & button_mask))
       {
          /* Rising edge - toggle hold for this button */
-         hold->hold_pressed[port] |= (1 << id);
-         hold->enable[port] ^= (1 << id);
+         hold->hold_pressed[port] |= button_mask;
+         hold->enable[port] ^= button_mask;
+         hold->release_low[port]  &= ~button_mask;
+         hold->release_high[port] &= ~button_mask;
+         if (!(hold->release_low[port] | hold->release_high[port]))
+            hold->release_ports &= ~(1U << port);
       }
    }
 
-   /* Apply hold effect: if button is held and not physically pressed */
-   if (!res && (hold->enable[port] & (1 << id)))
+   if (!res && (hold->enable[port] & button_mask))
       res = 1;
 
    /* Apply turbo button if activated. */
@@ -4343,7 +4582,7 @@ static int16_t input_turbo_hold_apply(
          && !settings->bools.input_turbo_allow_dpad
          && id >= RETRO_DEVICE_ID_JOYPAD_UP
          && id <= RETRO_DEVICE_ID_JOYPAD_RIGHT)
-      return res;
+      goto report;
 
    if (turbo_duty_cycle == 0)
       turbo_duty_cycle = turbo_period / 2;
@@ -4367,7 +4606,7 @@ static int16_t input_turbo_hold_apply(
 
       /* Single button modes only care about the defined button. */
       if (id != remap_button)
-         return res;
+         goto report;
 
       /* Pressing turbo bind toggles turbo button on or off.
        * Holding the button will pass through, else
@@ -4462,7 +4701,10 @@ static int16_t input_turbo_hold_apply(
       }
    }
 
-   return res;
+report:
+   /* Keep the forced release out of the turbo state machine. */
+   return ((hold->release_low[port] | hold->release_high[port]) & button_mask)
+         ? 0 : res;
 }
 /* ===== END input turbo and hold ===== */
 
@@ -4479,6 +4721,11 @@ static bool input_state_pointer_second(input_driver_state_t *input_st,
    int16_t second;
 
    if (!input_driver_has_device_state())
+      return false;
+   /* The overlay on the second display holds its touches as it holds
+    * the main window's */
+   if (     (input_st->flags & INP_FLAG_BLOCK_POINTER_INPUT)
+         && video_driver_overlay_on_touch_screen())
       return false;
    second = input_driver_device_state(port, RARCH_DEVICE_POINTER_SECOND,
          0, RETRO_DEVICE_ID_POINTER_COUNT);
@@ -4623,19 +4870,14 @@ static int16_t input_state_device(
       case RETRO_DEVICE_ANALOG:
          {
 #if defined(HAVE_NETWORKGAMEPAD) || defined(HAVE_OVERLAY)
-#ifdef HAVE_NETWORKGAMEPAD
-            input_remote_state_t
-               *input_state         = &input_st->remote_st_ptr;
-
-#endif
             unsigned base           = (idx == RETRO_DEVICE_INDEX_ANALOG_RIGHT)
                ? 2 : 0;
             if (id == RETRO_DEVICE_ID_ANALOG_Y)
                base += 1;
 #ifdef HAVE_NETWORKGAMEPAD
             if (     input_st->remote && idx < RETRO_DEVICE_INDEX_ANALOG_BUTTON
-                  && input_state && input_state->analog[base][port])
-               res          = input_state->analog[base][port];
+                  && input_st->remote_st_ptr.analog[base][port])
+               res          = input_st->remote_st_ptr.analog[base][port];
             else
 #endif
 #endif
@@ -4754,12 +4996,6 @@ static int16_t input_state_device(
       case RETRO_DEVICE_LIGHTGUN:
       case RETRO_DEVICE_POINTER:
 
-#ifdef HAVE_OPENXR
-         /* The headset's laser, ahead of the overlay and the mouse. */
-         if (input_openxr_pointer(port, device, idx, id, &res))
-            break;
-#endif
-
 #ifdef HAVE_VIDEO_WINDOWS
          if (     device == RETRO_DEVICE_POINTER
                && input_state_pointer_second(input_st, settings, port,
@@ -4847,7 +5083,7 @@ static int16_t input_state_device(
  * The steps of every macro are in one pool, so room is by what is
  * written and not by what could be: sixteen macros, thirty-two steps
  * to one, 256 steps in all. */
-#define INPUT_MACROS_MAX       16
+#define INPUT_MACROS_MAX       INPUT_ENTRY_ROWS
 #define INPUT_MACRO_STEPS_MAX  32
 #define INPUT_MACRO_POOL       256
 
@@ -4875,6 +5111,7 @@ static struct
    uint16_t users;     /* bit u: one is playing for user u */
    uint16_t pool_used;
    uint8_t  count;
+   uint8_t  slots[INPUT_MACROS_MAX]; /* one-based index per menu number */
 } input_macros;
 
 /* What is kept of the users' remaps of the pad.
@@ -4894,6 +5131,8 @@ static struct
    uint16_t halves;                /* bit u: user u's touchpad halves are buttons */
    uint16_t work;                  /* ... or a macro playing, or halves: the poll has remap work for user u */
    uint16_t ident16[MAX_USERS];    /* bit n: the RetroPad's n-th is mapped to itself */
+   uint16_t moved16[MAX_USERS];    /* bit n: ... is mapped onto another button or an axis */
+   uint8_t  axes_moved[MAX_USERS]; /* bit n: axis n is mapped onto another axis or a button */
 } input_remap_kept;
 
 INPUT_NOINLINE static void input_remap_kept_make(void)
@@ -4912,14 +5151,29 @@ INPUT_NOINLINE static void input_remap_kept_make(void)
    {
       const unsigned *row = settings->uints.input_remap_ids[user];
       uint16_t ident      = 0;
+      uint16_t moved      = 0;
+      uint8_t  axes_moved = 0;
       if (memcmp(row, unmapped_row, sizeof(unmapped_row)))
          differ |= (uint16_t)(1u << user);
       if (settings->uints.input_touchpad[user] == INPUT_TOUCHPAD_HALVES)
          halves |= (uint16_t)(1u << user);
       for (id = 0; id < RARCH_FIRST_CUSTOM_BIND; id++)
+      {
          if (row[id] == id)
             ident |= (uint16_t)(1u << id);
-      input_remap_kept.ident16[user] = ident;
+         else if (row[id] != RARCH_UNMAPPED)
+            moved |= (uint16_t)(1u << id);
+      }
+      for (id = 0; id < 8; id++)
+      {
+         unsigned to = row[RARCH_FIRST_CUSTOM_BIND + id];
+         if (     to != RARCH_FIRST_CUSTOM_BIND + id
+               && to != RARCH_UNMAPPED)
+            axes_moved |= (uint8_t)(1u << id);
+      }
+      input_remap_kept.ident16[user]    = ident;
+      input_remap_kept.moved16[user]    = moved;
+      input_remap_kept.axes_moved[user] = axes_moved;
    }
    input_remap_kept.rows_differ = differ;
    input_remap_kept.halves      = halves;
@@ -4950,6 +5204,21 @@ static void input_macro_stop(unsigned user)
       | input_remap_kept.halves | input_macros.users;
 }
 
+/* Configuration files may use numbers above the menu range. */
+INPUT_NOINLINE static unsigned input_macro_index(unsigned number)
+{
+   unsigned i;
+   if (number - 1 < INPUT_MACROS_MAX)
+   {
+      unsigned slot = input_macros.slots[number - 1];
+      return slot ? slot - 1 : input_macros.count;
+   }
+   for (i = 0; i < input_macros.count; i++)
+      if (input_macros.macro[i].number == number)
+         break;
+   return i;
+}
+
 /* Macro @number starts for @user, from its first step; one already
  * playing for them is left for it. False if there is no such macro. */
 bool input_macro_start(unsigned number, unsigned user)
@@ -4962,9 +5231,7 @@ bool input_macro_start(unsigned number, unsigned user)
     * played. Not started. */
    if (!config_get_ptr()->bools.input_remap_binds_enable)
       return false;
-   for (m = 0; m < input_macros.count; m++)
-      if (input_macros.macro[m].number == number)
-         break;
+   m = input_macro_index(number);
    if (m == input_macros.count || !input_macros.macro[m].count)
       return false;
    input_macros.run[user].macro = (uint8_t)m;
@@ -5117,6 +5384,7 @@ static bool input_state_device_mask_plain(
 
    /* as the hold rule leaves it with no modifier pressed */
    input_st->hold_btns.hold_pressed[port] = 0;
+   input_st->hold_btns.button_pressed[port] = 0;
 
    *out = (int16_t)(res & 0xffff);
    return true;
@@ -5352,6 +5620,28 @@ static int16_t input_state_internal(
    bitmask_enabled                         =    (device == RETRO_DEVICE_JOYPAD)
                                              && (id == RETRO_DEVICE_ID_JOYPAD_MASK);
    joypad_info.axis_threshold              = settings->floats.input_axis_threshold;
+
+#ifdef HAVE_OPENXR
+   /* The headset's laser is the whole of each core port its
+    * controllers play on: OR'd with a sharer's mouse it would point
+    * nowhere. */
+   if (     (device == RETRO_DEVICE_POINTER || device == RETRO_DEVICE_LIGHTGUN)
+         && input_openxr_pointer_owned())
+   {
+      unsigned i;
+      int16_t res    = 0;
+      uint32_t slots = 0;
+      for (i = 0; input_remap_port_map[i] < MAX_USERS; i++)
+      {
+         unsigned user = input_remap_port_map[i];
+         unsigned slot = settings->uints.input_joypad_index[user];
+         if (user < max_users && slot < 32)
+            slots |= 1u << slot;
+      }
+      if (input_openxr_pointer(slots, device, idx, id, &res))
+         return input_blocked ? 0 : res;
+   }
+#endif
 
    /* Cache once; flag does not change during this function */
    {
@@ -5687,43 +5977,42 @@ static bool input_overlay_add_inputs_inner(overlay_desc_t *desc,
    {
       case OVERLAY_TYPE_BUTTONS:
          {
-            int i;
-
-            /* Check custom binds in the mask */
-            for (i = 0; i < CUSTOM_BINDS_U32_COUNT; ++i)
+            unsigned i;
+            for (i = 0; i < CUSTOM_BINDS_U32_COUNT; i++)
             {
-               /* Get bank */
-               uint32_t bank_mask = BITS_GET_ELEM(desc->button_mask,i);
-               unsigned        id = i * 32;
+               uint32_t mask = BITS_GET_ELEM(desc->button_mask, i);
+               /* Command binds share the last word with custom binds. */
+               if (i == CUSTOM_BINDS_U32_COUNT - 1)
+                  mask &= UINT32_MAX >> (CUSTOM_BINDS_U32_COUNT * 32
+                        - RARCH_CUSTOM_BIND_LIST_END);
+               if (!mask)
+                  continue;
 
-               /* Worth pursuing? Have we got any bits left in here? */
-               while (bank_mask)
+               if (ol_state)
                {
-                  /* If this bit is set then we need to query the pad
-                   * The button must be pressed.*/
-                  if (bank_mask & 1)
+                  /* A chord lights only when every required bit is held. */
+                  if ((BITS_GET_ELEM(ol_state->buttons, i) & mask) != mask)
                   {
-                     if (id >= RARCH_CUSTOM_BIND_LIST_END)
-                        break;
-
-                     /* Light up the button if pressed */
-                     if (     ol_state
-                           ? !BIT256_GET(ol_state->buttons, id)
-                           : !input_state_internal(input_st,
-                              settings, port, RETRO_DEVICE_JOYPAD, 0, id))
+                     desc->touch_mask = 0;
+                     return false;
+                  }
+               }
+               else
+               {
+                  /* Query physical inputs in ascending bind order. */
+                  do
+                  {
+                     unsigned id = i * 32 + (unsigned)compat_ctz(mask);
+                     if (!input_state_internal(input_st, settings, port,
+                              RETRO_DEVICE_JOYPAD, 0, id))
                      {
-                        /* We need ALL of the inputs to be active,
-                         * abort. */
                         desc->touch_mask = 0;
                         return false;
                      }
-
-                     desc->touch_mask   |= (1 << OVERLAY_MAX_TOUCH);
-                  }
-
-                  bank_mask >>= 1;
-                  ++id;
+                     mask &= mask - 1;
+                  } while (mask);
                }
+               desc->touch_mask |= 1u << OVERLAY_MAX_TOUCH;
             }
 
             return (desc->touch_mask != 0);
@@ -5796,6 +6085,17 @@ static bool input_overlay_add_inputs(input_overlay_t *ol,
 {
    size_t i;
    bool button_pressed      = false;
+
+   /* Without touches, keys and axes are clear. A zero stick
+    * threshold can still produce synthetic D-pad buttons. */
+   if (show_touched && !ol_state->touch_count)
+   {
+      for (i = 0; i < CUSTOM_BINDS_U32_COUNT; i++)
+         if (BITS_GET_ELEM(ol_state->buttons, i))
+            break;
+      if (i == CUSTOM_BINDS_U32_COUNT)
+         return false;
+   }
 
    for (i = 0; i < ol->active->size; i++)
    {
@@ -6079,7 +6379,9 @@ static void input_overlay_get_eightway_contact(const input_overlay_t *ol,
    float w        = 0.0f;
    float h        = 0.0f;
 
-   memset(&vp, 0, sizeof(vp));
+   vp.pos         = 0;
+   vp.dims        = 0;
+   vp.full_dims   = 0;
    if (     touch_idx >= 0
          && (unsigned)touch_idx < input_touch_contact_count
          && input_driver_poll_viewport(&vp))
@@ -6120,10 +6422,10 @@ static bool input_overlay_poll(
       int16_t norm_x, int16_t norm_y, float touch_scale)
 {
    size_t i, j;
+   bool use_range_mod;
    struct overlay_desc *descs = ol->active->descs;
    unsigned int highest_prio  = 0;
    bool any_hitbox_pressed    = false;
-   bool use_range_mod;
 
    /* norm_x and norm_y is in [-0x7fff, 0x7fff] range,
     * like RETRO_DEVICE_POINTER. */
@@ -6251,19 +6553,25 @@ static bool input_overlay_poll(
 static void input_overlay_update_desc_geom(input_overlay_t *ol,
       struct overlay_desc *desc)
 {
-   if (!OVERLAY_HAS_IMAGE(&desc->image) || !(desc->flags & OVERLAY_DESC_MOVABLE))
+   struct overlay_v2_motion *m = ol->active->motions
+      ? &ol->active->motions[desc - ol->active->descs] : NULL;
+   float scale = (m && m->duration_ms) ? m->visual_scale : 1.0f;
+   if (!(desc->flags & OVERLAY_DESC_HAS_IMAGE)
+         || (!(desc->flags & OVERLAY_DESC_MOVABLE) && !(m && m->duration_ms)))
       return;
-
-   /* unchanged: a D3D driver would map and rewrite its vertex buffer,
-    * threaded video would queue a packet, for the same rectangle */
-   if (     ol->iface->vertex_geom
-         && (desc->delta_x != desc->sent_dx || desc->delta_y != desc->sent_dy))
+   if (ol->iface->vertex_geom && (desc->delta_x != desc->sent_dx
+            || desc->delta_y != desc->sent_dy
+            || (m && m->duration_ms && scale != m->sent_scale)))
    {
+      float w = desc->mod_w * scale;
+      float h = desc->mod_h * scale;
       ol->iface->vertex_geom(ol->iface_data, desc->image_index,
-            desc->mod_x + desc->delta_x, desc->mod_y + desc->delta_y,
-            desc->mod_w, desc->mod_h);
+            desc->mod_x + desc->delta_x + (desc->mod_w - w) * 0.5f,
+            desc->mod_y + desc->delta_y + (desc->mod_h - h) * 0.5f, w, h);
       desc->sent_dx = desc->delta_x;
       desc->sent_dy = desc->delta_y;
+      if (m)
+         m->sent_scale = scale;
    }
 
    desc->delta_x = 0.0f;
@@ -6273,24 +6581,29 @@ static void input_overlay_update_desc_geom(input_overlay_t *ol,
 
 #ifdef HAVE_RPNG
 /* Show one frame of a two-frame APNG, from the pair composed at load.
- * False when the surface is still the video thread's, the submit
- * failed or was dropped: the caller keeps its current state, so the
- * next poll tries again instead of the press or release being lost. */
+ * The pair is the pack's and never written again, so the surface
+ * uploads the frame from where it lies, the video thread included.
+ * False when the surface is still the video thread's or the submit
+ * failed: the caller keeps its current state, so the next poll tries
+ * again instead of the press or release being lost. */
 static bool input_overlay_update_apng_frame(input_overlay_t *ol,
       size_t i, int target_frame)
 {
    gfx_surface_t *s    = (gfx_surface_t*)ol->surfaces[i];
    const uint32_t *pix = ol->anim_2frame_pix[i];
-   size_t frame_len;
+   gfx_surface_src_t src;
 
-   if (!pix || !s || !s->num_slots || s->inflight)
+   if (!pix || !s || s->inflight)
       return false;
 
    /* the second frame is past the first and the two shared rows */
-   frame_len = VIDEO_SCALE_AREA(s->dims) + 2 * VIDEO_SCALE_W(s->dims);
-   switch (gfx_surface_submit_pixels(s,
-            pix + (target_frame ? frame_len : 0),
-            ol->images[i]->supports_rgba))
+   src.pixels       = pix + (target_frame
+         ? VIDEO_SCALE_AREA(s->dims) + 2 * VIDEO_SCALE_W(s->dims) : 0);
+   src.payload      = NULL;
+   src.payload_free = NULL;
+   src.pixfmt       = IMAGE_PIXFMT_8888;
+   src.rgba         = ol->images[i]->supports_rgba;
+   switch (gfx_surface_submit_external(s, &src, NULL, NULL))
    {
       case GFX_SURFACE_SUBMIT_DONE:
       case GFX_SURFACE_SUBMIT_QUEUED:
@@ -6307,7 +6620,7 @@ static void input_overlay_update_2frame(input_overlay_t *ol)
 {
    size_t i;
 
-   if (!ol->anim_2frame || !ol->surfaces)
+   if (!(ol->flags & INPUT_OVERLAY_HAS_PAIRS) || !ol->surfaces)
       return;
 
    for (i = 0; i < ol->num_images; i++)
@@ -6441,8 +6754,8 @@ static void input_overlay_post_poll(
        * image of the pack, not per page entry, so they are indexed
        * by pack_image_index rather than image_index. */
       if (     desc->touch_mask != 0
-            && ol->anim_2frame
-            && OVERLAY_HAS_IMAGE(&desc->image)
+            && (ol->flags & INPUT_OVERLAY_HAS_PAIRS)
+            && (desc->flags & OVERLAY_DESC_HAS_IMAGE)
             && desc->pack_image_index < ol->num_images
             && ol->anim_2frame[desc->pack_image_index])
          ol->anim_2frame_pressed[desc->pack_image_index] = 1;
@@ -6527,8 +6840,8 @@ static void input_overlay_scale(struct overlay *ol,
 
       desc->y_shift     = desc->y + y_shift_offset;
 
-      scale_w           = ol->mod_w * desc->range_x;
-      scale_h           = ol->mod_h * desc->range_y;
+      scale_w           = ol->mod_w * desc->visual_range_x;
+      scale_h           = ol->mod_h * desc->visual_range_y;
       adj_center_x      = ol->mod_x + desc->x_shift * ol->mod_w;
       adj_center_y      = ol->mod_y + desc->y_shift * ol->mod_h;
 
@@ -6666,7 +6979,7 @@ static void input_overlay_set_vertex_geom(input_overlay_t *ol)
    if (!ol->iface->vertex_geom)
       return;
 
-   if (OVERLAY_HAS_IMAGE(&ol->active->image))
+   if (ol->active->flags & OVERLAY_HAS_BASE_IMAGE)
       ol->iface->vertex_geom(ol->iface_data, 0,
             ol->active->mod_x, ol->active->mod_y,
             ol->active->mod_w, ol->active->mod_h);
@@ -6674,9 +6987,11 @@ static void input_overlay_set_vertex_geom(input_overlay_t *ol)
    for (i = 0; i < ol->active->size; i++)
    {
       struct overlay_desc *desc = &ol->active->descs[i];
-      if (OVERLAY_HAS_IMAGE(&desc->image))
+      if (desc->flags & OVERLAY_DESC_HAS_IMAGE)
          ol->iface->vertex_geom(ol->iface_data, desc->image_index,
                desc->mod_x, desc->mod_y, desc->mod_w, desc->mod_h);
+      if (ol->active->motions)
+         ol->active->motions[i].sent_scale = 1.0f;
       desc->sent_dx = 0.0f;
       desc->sent_dy = 0.0f;
    }
@@ -6746,6 +7061,9 @@ static void input_overlay_load_active_geom(
    input_overlay_set_alpha_mod(ol, opacity);
    input_overlay_set_vertex_geom(ol);
 
+   if (ol->iface->secondary_display)
+      ol->iface->secondary_display(ol->iface_data,
+            (ol->active->flags & OVERLAY_SECONDARY_DISPLAY) != 0);
    if (ol->iface->full_screen)
       ol->iface->full_screen(ol->iface_data,
             (ol->active->flags & OVERLAY_FULL_SCREEN));
@@ -6843,21 +7161,12 @@ static void input_overlay_free_images(input_overlay_t *ol)
    if (ol->anim_data)
       for (i = 0; i < ol->num_images; i++)
          free(ol->anim_data[i]);
-   free(ol->anim_stream);
-   free(ol->anim_data);
-   free(ol->anim_len);
-   free(ol->anim_player);
-   free(ol->anim_resend);
    if (ol->anim_2frame_pix)
       for (i = 0; i < ol->num_images; i++)
          free(ol->anim_2frame_pix[i]);
-   free(ol->anim_2frame);
-   free(ol->anim_2frame_pressed);
-   free(ol->anim_2frame_cur);
-   free(ol->anim_2frame_pix);
+   free(ol->anim_data);
    ol->anim_stream         = NULL;
    ol->anim_data           = NULL;
-   ol->anim_len            = NULL;
    ol->anim_player         = NULL;
    ol->anim_resend         = NULL;
    ol->anim_2frame         = NULL;
@@ -6897,6 +7206,8 @@ void input_overlay_free_overlay(struct overlay *overlay)
       overlay->descs[i].eightway_config = NULL;
    }
 
+   free(overlay->motions);
+   overlay->motions = NULL;
    if (overlay->load_images)
       free(overlay->load_images);
    overlay->load_images = NULL;
@@ -6911,20 +7222,13 @@ void input_overlay_free_overlay(struct overlay *overlay)
  *
  * Frees overlay handle.
  **/
-static void input_overlay_free(input_overlay_t *ol)
+static input_overlay_t *input_overlay_parked;
+
+static void input_overlay_free_memory(input_overlay_t *ol)
 {
-   if (!ol)
-      return;
-
-   /* The driver's page refers to the pack's textures: it lets go of
-    * them first, before they are unloaded - under threaded video a
-    * frame can be drawn between the two calls. */
-   if (ol->iface && ol->iface->enable)
-      ol->iface->enable(ol->iface_data, false);
-
-   input_overlay_release_textures(ol);
    input_overlay_free_images(ol);
 
+   config_file_free(ol->editable_conf);
    input_overlay_free_overlays(ol);
 
    if (ol->path)
@@ -6937,6 +7241,41 @@ static void input_overlay_free(input_overlay_t *ol)
    free(ol->alpha_sent);
 
    free(ol);
+}
+
+static void input_overlay_free(input_overlay_t *ol)
+{
+   if (!ol)
+      return;
+
+   /* The driver's page refers to the pack's textures: it lets go of
+    * them first, before they are unloaded - under threaded video a
+    * frame can be drawn between the two calls. */
+   if (ol->iface && ol->iface->enable)
+      ol->iface->enable(ol->iface_data, false);
+
+   input_overlay_release_textures(ol);
+   /* A page queued for the driver reads the pack's pixels when it is
+    * handed on: the pack waits for it, parked, and goes at a poll. */
+   if (!input_overlay_retired_free())
+   {
+      ol->parked_next      = input_overlay_parked;
+      input_overlay_parked = ol;
+      return;
+   }
+   input_overlay_free_memory(ol);
+}
+
+void input_overlay_reap(void)
+{
+   if (!input_overlay_retired_free())
+      return;
+   while (input_overlay_parked)
+   {
+      input_overlay_t *ol  = input_overlay_parked;
+      input_overlay_parked = ol->parked_next;
+      input_overlay_free_memory(ol);
+   }
 }
 
 void input_overlay_auto_rotate_(
@@ -6975,33 +7314,17 @@ void input_overlay_auto_rotate_(
    if (screen_orientation == active_overlay_orientation)
       return;
 
-   /* Attempt to find index of overlay corresponding
-    * to opposite orientation */
+   /* Only explicitly named targets can switch orientation. */
    for (i = 0; i < ol->active->size; i++)
    {
-      overlay_desc_t *desc = &ol->active->descs[i];
-
-      if (!desc)
-         continue;
-
-      if (*desc->next_index_name)
+      const overlay_desc_t *desc = &ol->active->descs[i];
+      if (desc->flags & (screen_orientation == OVERLAY_ORIENTATION_PORTRAIT
+               ? OVERLAY_DESC_TARGET_PORTRAIT : OVERLAY_DESC_TARGET_LANDSCAPE))
       {
-         bool next_overlay_found = false;
-         if (active_overlay_orientation == OVERLAY_ORIENTATION_LANDSCAPE)
-            next_overlay_found = (strstr(desc->next_index_name, "portrait") != 0);
-         else
-            next_overlay_found = (strstr(desc->next_index_name, "landscape") != 0);
-
-         if (next_overlay_found)
-         {
-            /* We have a valid target overlay
-             * > Trigger 'overly next' command event
-             * Note: tmp == false. This prevents CMD_EVENT_OVERLAY_NEXT
-             * from calling input_overlay_auto_rotate_() again */
-            ol->next_index     = desc->next_index;
-            command_event(CMD_EVENT_OVERLAY_NEXT, &tmp);
-            break;
-         }
+         /* Passing false prevents recursive auto-rotation. */
+         ol->next_index = desc->next_index;
+         command_event(CMD_EVENT_OVERLAY_NEXT, &tmp);
+         break;
       }
    }
 }
@@ -7301,38 +7624,55 @@ static void input_overlay_poll_mouse(settings_t *settings,
  * input_overlay_track_touch_inputs
  * @state : Overlay input state for this poll
  * @old_state : Overlay input state for previous poll
+ * @old_index_lut : Previous touch index for each current touch, or -1
  *
  * Matches current touch inputs to previous poll's, based on distance.
- * Updates old_touch_index_lut and assigns -1 to any new inputs.
  */
 static void input_overlay_track_touch_inputs(
-      input_overlay_state_t *state, input_overlay_state_t *old_state)
+      input_overlay_state_t *state, input_overlay_state_t *old_state,
+      int8_t *old_index_lut)
 {
-   int *const old_index_lut = input_driver_st.old_touch_index_lut;
    int i, j, t, new_idx;
    float x_dist, y_dist, sq_dist, outlier;
    float min_sq_dist[OVERLAY_MAX_TOUCH];
 
-   memset(old_index_lut, -1, sizeof(int) * OVERLAY_MAX_TOUCH);
+   if (!state->touch_count)
+      return;
+
+   if (!old_state->touch_count)
+   {
+      memset(old_index_lut, -1, sizeof(*old_index_lut) * OVERLAY_MAX_TOUCH);
+      return;
+   }
 
    /* Compute (squared) distances and match new indexes to old */
    for (i = 0; i < state->touch_count; i++)
    {
-      min_sq_dist[i] = 3e8f;
+      int x = VIDEO_POS_X(state->touch[i]);
+      int y = VIDEO_POS_Y(state->touch[i]);
+      float best;
+      int best_idx = 0;
 
-      for (j = 0; j < old_state->touch_count; j++)
+      /* There is always a first candidate. */
+      x_dist = x - VIDEO_POS_X(old_state->touch[0]);
+      y_dist = y - VIDEO_POS_Y(old_state->touch[0]);
+      best   = x_dist * x_dist + y_dist * y_dist;
+      for (j = 1; j < old_state->touch_count; j++)
       {
-         x_dist  = VIDEO_POS_X(state->touch[i]) - VIDEO_POS_X(old_state->touch[j]);
-         y_dist  = VIDEO_POS_Y(state->touch[i]) - VIDEO_POS_Y(old_state->touch[j]);
+         x_dist = x - VIDEO_POS_X(old_state->touch[j]);
+         y_dist = y - VIDEO_POS_Y(old_state->touch[j]);
 
          sq_dist = x_dist * x_dist + y_dist * y_dist;
 
-         if (sq_dist < min_sq_dist[i])
+         if (sq_dist < best)
          {
-            min_sq_dist[i]   = sq_dist;
-            old_index_lut[i] = j;
+            best     = sq_dist;
+            best_idx = j;
          }
       }
+      if (state->touch_count > old_state->touch_count)
+         min_sq_dist[i] = best < 3e8f ? best : 3e8f;
+      old_index_lut[i] = best < 3e8f ? (int8_t)best_idx : -1;
    }
 
    /* If touch_count increased, find the outliers and assign -1 */
@@ -7425,10 +7765,10 @@ INPUT_NOINLINE static void input_poll_overlay(
       float axis_threshold)
 {
    input_overlay_state_t *old_ol_state;
+   int8_t old_touch_index_lut[OVERLAY_MAX_TOUCH];
    int i, j;
    input_overlay_t *ol                      = (input_overlay_t*)ol_data;
    int blocked_touch_idx                    = -1;
-   uint16_t key_mod                         = 0;
    uint16_t ptrdev_touch_mask               = 0;
    uint16_t hitbox_touch_mask               = 0;
    bool button_pressed                      = false;
@@ -7469,22 +7809,26 @@ INPUT_NOINLINE static void input_poll_overlay(
    }
 
    /* input_data is dereferenced by the driver's pointer paths, so a
-    * NULL current_data (mid driver teardown/reinit, e.g. Android
+    * NULL driver or current_data (mid driver teardown/reinit, e.g. Android
     * surface recreation) must skip driver input for this frame
     * instead of faulting inside the input driver.
     *
     * A stylus-hidden overlay reads no touches either: with none, the
     * rest of this poll releases whatever a finger was holding (button,
     * key, pointing device) the same way lifting it would. */
-   if (     input->input_state
+   if (     input
+         && input->input_state
          && input_data
          && !(ol->flags & INPUT_OVERLAY_STYLUS_HIDDEN))
    {
       rarch_joypad_info_t joypad_info;
       /* Views draw a non-fullscreen overlay over the whole window, and
-       * the pointer device reports packed-frame coordinates. */
+       * the pointer device reports packed-frame coordinates; a driver's
+       * own touch screen has the overlay across all of it. */
       unsigned device                 =
-            ((ol->active->flags & OVERLAY_FULL_SCREEN) || views)
+            (     (ol->active->flags & OVERLAY_FULL_SCREEN)
+               || views
+               || video_driver_overlay_on_touch_screen())
          ? RARCH_DEVICE_POINTER_SCREEN
          : RETRO_DEVICE_POINTER;
       const input_device_driver_t
@@ -7521,13 +7865,15 @@ INPUT_NOINLINE static void input_poll_overlay(
       ol_state->touch_count = i;
 
       /* Update lookup table of new to old touch indexes */
-      input_overlay_track_touch_inputs(ol_state, old_ol_state);
+      input_overlay_track_touch_inputs(ol_state, old_ol_state,
+            old_touch_index_lut);
 
       /* Poll overlay */
       for (i = 0; i < ol_state->touch_count; i++)
       {
          input_overlay_state_t polled_data;
-         int old_i           = input_st->old_touch_index_lut[i];
+         input_overlay_state_t *out = i ? &polled_data : ol_state;
+         int old_i           = old_touch_index_lut[i];
          bool hitbox_pressed = false;
 
          if (old_i != -1)
@@ -7550,9 +7896,6 @@ INPUT_NOINLINE static void input_poll_overlay(
             }
          }
 
-         /* its keys, sticks and buttons: its touches are not used */
-         memset(&polled_data, 0, offsetof(input_overlay_state_t, touch));
-
          /* Check hitboxes only if this touch pointer
           * is not controlling a pointing device.
           * Drivers hide the overlay while views draw the UI per eye. */
@@ -7560,31 +7903,40 @@ INPUT_NOINLINE static void input_poll_overlay(
              && !(ol->flags & INPUT_OVERLAY_GAMEPAD_HIDDEN)
              && !(views && views->ui_per_eye)
              && !BIT16_GET(ptrdev_touch_mask, i))
+         {
+            /* The first touch owns the cleared frame state. Later
+             * touches need private storage for exclusive hitboxes. */
+            if (i)
+               memset(out, 0, offsetof(input_overlay_state_t, touch));
             hitbox_pressed = input_overlay_poll(
-                  ol, &polled_data, i, old_i,
+                  ol, out, i, old_i,
                   VIDEO_POS_X(ol_state->touch[i]),
                   VIDEO_POS_Y(ol_state->touch[i]), touch_scale);
+         }
          else
             ol->flags &= ~INPUT_OVERLAY_BLOCKED;
 
          if (hitbox_pressed)
          {
             /* Block touch pointer if overlay_next was pressed */
-            if (BIT256_GET(polled_data.buttons, RARCH_OVERLAY_NEXT))
+            if (BIT256_GET(out->buttons, RARCH_OVERLAY_NEXT))
                blocked_touch_idx = i;
 
-            bits_or_bits(ol_state->buttons.data,
-                  polled_data.buttons.data,
-                  ARRAY_SIZE(polled_data.buttons.data));
+            if (i)
+            {
+               bits_or_bits(ol_state->buttons.data,
+                     polled_data.buttons.data,
+                     ARRAY_SIZE(polled_data.buttons.data));
 
-            for (j = 0; j < (int)ARRAY_SIZE(ol_state->keys); j++)
-               ol_state->keys[j] |= polled_data.keys[j];
+               for (j = 0; j < (int)ARRAY_SIZE(ol_state->keys); j++)
+                  ol_state->keys[j] |= polled_data.keys[j];
 
-            /* Fingers pressed later take priority and matched up
-             * with overlay poll priorities. */
-            for (j = 0; j < 4; j++)
-               if (polled_data.analog[j])
-                  ol_state->analog[j] = polled_data.analog[j];
+               /* Fingers pressed later take priority and matched up
+                * with overlay poll priorities. */
+               for (j = 0; j < 4; j++)
+                  if (polled_data.analog[j])
+                     ol_state->analog[j] = polled_data.analog[j];
+            }
 
             hitbox_touch_mask |= (1 << i);
          }
@@ -7608,55 +7960,75 @@ INPUT_NOINLINE static void input_poll_overlay(
                ptr_state->count, old_ptr_count);
    }
 
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LSHIFT)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RSHIFT))
-      key_mod |= RETROKMOD_SHIFT;
-
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LCTRL)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RCTRL))
-      key_mod |= RETROKMOD_CTRL;
-
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LALT)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RALT))
-      key_mod |= RETROKMOD_ALT;
-
-   if (     OVERLAY_GET_KEY(ol_state, RETROK_LMETA)
-         || OVERLAY_GET_KEY(ol_state, RETROK_RMETA))
-      key_mod |= RETROKMOD_META;
-
-   /* CAPSLOCK SCROLLOCK NUMLOCK */
-   for (i = (int)ARRAY_SIZE(ol_state->keys); i-- > 0;)
+   /* Only touches set overlay keys. Keep the release poll, then
+    * skip unchanged words before collecting modifiers. */
+   if (ol_state->touch_count || old_ol_state->touch_count)
    {
-      if (ol_state->keys[i] != old_ol_state->keys[i])
+      uint16_t key_mod = 0;
+      uint32_t changed = 0;
+      i = (int)ARRAY_SIZE(ol_state->keys);
+      while (i && !changed)
       {
-         uint32_t orig_bits = old_ol_state->keys[i];
-         uint32_t new_bits  = ol_state->keys[i];
-         osk_state_changed  = true;
+         i--;
+         changed = ol_state->keys[i] ^ old_ol_state->keys[i];
+      }
 
-         for (j = 0; j < 32; j++)
-            if ((orig_bits & (1 << j)) != (new_bits & (1 << j)))
-            {
-               unsigned rk = i * 32 + j;
-               uint32_t c  = input_keymaps_translate_rk_to_ascii((enum retro_key)rk, (enum retro_mod)key_mod);
-               input_keyboard_event(new_bits & (1 << j),
-                     rk, c, key_mod, RETRO_DEVICE_POINTER);
-            }
+      if (changed)
+      {
+         osk_state_changed = true;
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LSHIFT)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RSHIFT))
+            key_mod |= RETROKMOD_SHIFT;
+
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LCTRL)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RCTRL))
+            key_mod |= RETROKMOD_CTRL;
+
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LALT)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RALT))
+            key_mod |= RETROKMOD_ALT;
+
+         if (     OVERLAY_GET_KEY(ol_state, RETROK_LMETA)
+               || OVERLAY_GET_KEY(ol_state, RETROK_RMETA))
+            key_mod |= RETROKMOD_META;
+      }
+
+      while (changed)
+      {
+         uint32_t new_bits = ol_state->keys[i];
+         do
+         {
+            unsigned bit = (unsigned)compat_ctz(changed);
+            unsigned rk  = i * 32 + bit;
+            uint32_t c   = input_keymaps_translate_rk_to_ascii(
+                  (enum retro_key)rk, (enum retro_mod)key_mod);
+            input_keyboard_event((new_bits & (1u << bit)) != 0,
+                  rk, c, key_mod, RETRO_DEVICE_POINTER);
+            changed &= changed - 1;
+         } while (changed);
+
+         while (i && !changed)
+         {
+            i--;
+            changed = ol_state->keys[i] ^ old_ol_state->keys[i];
+         }
       }
    }
 
-   /* Map "analog" buttons to analog axes like regular input drivers do. */
-   for (j = 0; j < 4; j++)
+   /* Map the four adjacent +/- bind pairs to analog axes. */
    {
-      unsigned bind_plus  = RARCH_ANALOG_LEFT_X_PLUS + 2 * j;
-      unsigned bind_minus = bind_plus + 1;
-
-      if (ol_state->analog[j])
-         continue;
-
-      if ((BIT256_GET(INPUT_OVERLAY_ST(ol)->buttons, bind_plus)))
-         ol_state->analog[j] += 0x7fff;
-      if ((BIT256_GET(INPUT_OVERLAY_ST(ol)->buttons, bind_minus)))
-         ol_state->analog[j] -= 0x7fff;
+      uint32_t buttons = BITS_GET_ELEM(INPUT_OVERLAY_ST(ol)->buttons, 0);
+      if (buttons & (0xffu << RARCH_ANALOG_LEFT_X_PLUS))
+         for (j = 0; j < 4; j++)
+         {
+            unsigned plus = RARCH_ANALOG_LEFT_X_PLUS + 2 * j;
+            if (!(buttons & (3u << plus)) || ol_state->analog[j])
+               continue;
+            if (buttons & (1u << plus))
+               ol_state->analog[j] += 0x7fff;
+            if (buttons & (2u << plus))
+               ol_state->analog[j] -= 0x7fff;
+         }
    }
 
    /* Check for analog_dpad_mode.
@@ -7745,7 +8117,7 @@ INPUT_NOINLINE static void input_poll_overlay(
 
          for (t = 0; t < ol_state->touch_count; t++)
          {
-            int old_t = input_st->old_touch_index_lut[t];
+            int old_t = old_touch_index_lut[t];
             if (old_t >= 0 && BIT32_GET(desc->old_touch_mask, old_t))
             {
                input_st->flags |= INP_FLAG_MENU_PRESS_CANCEL;
@@ -7755,6 +8127,14 @@ INPUT_NOINLINE static void input_poll_overlay(
       }
    }
 
+   if (ol->active->motions)
+   {
+      size_t d;
+      retro_time_t now = cpu_features_get_time_usec();
+      for (d = 0; d < ol->active->size; d++)
+         overlay_v2_motion_sample(&ol->active->motions[d], now,
+               ol->active->descs[d].touch_mask != 0);
+   }
    if (button_pressed || ol_state->touch_count)
       input_overlay_post_poll(ol,
             button_pressed, opacity);
@@ -7763,7 +8143,8 @@ INPUT_NOINLINE static void input_poll_overlay(
 
    /* Create haptic feedback for any change in button/key state,
     * unless touch_count decreased. */
-   if (     input->keypress_vibrate
+   if (     input
+         && input->keypress_vibrate
          && settings->bools.vibrate_on_keypress
          && ol_state->touch_count
          && ol_state->touch_count >= old_ol_state->touch_count)
@@ -7794,14 +8175,19 @@ INPUT_NOINLINE static void input_poll_overlay(
  **/
 enum retro_key input_config_translate_str_to_rk(const char *str, size_t len)
 {
-   size_t i;
+   const struct input_key_map *entry;
+   char first;
    if (len == 1 && ISALPHA((int)*str))
       return (enum retro_key)(RETROK_a + (TOLOWER((int)*str) - (int)'a'));
-   for (i = 0; input_config_key_map[i].str; i++)
-   {
-      if (string_is_equal_noncase(input_config_key_map[i].str, str))
-         return input_config_key_map[i].key;
-   }
+   /* What most binds in a configuration file say */
+   if (*str == 'n' && string_is_equal(str, "nul"))
+      return RETROK_UNKNOWN;
+   /* All key names begin with a lowercase ASCII letter. */
+   first = (char)(*str | 0x20);
+   for (entry = input_config_key_map; entry->str[0]; entry++)
+      if (entry->str[0] == first
+            && string_is_equal_noncase(entry->str + 1, str + 1))
+         return (enum retro_key)entry->key;
    return RETROK_UNKNOWN;
 }
 
@@ -7840,9 +8226,11 @@ size_t input_config_get_bind_string(
       const struct retro_keybind *auto_bind,
       const struct input_bind_label *label,
       const struct input_bind_label *auto_label,
+      bool show_auto,
       size_t len)
 {
    settings_t *settings                 = (settings_t*)settings_data;
+   const char *auto_suffix              = show_auto ? "(Auto)" : "";
    size_t _len                          = 0;
    int delim                            = 0;
    bool  input_descriptor_label_show    =
@@ -7863,11 +8251,11 @@ size_t input_config_get_bind_string(
    else if (auto_bind && auto_bind->joykey != NO_BTN)
       _len = input_config_get_bind_string_joykey(
             input_descriptor_label_show,
-            s, "(Auto)", auto_bind, auto_label, len);
+            s, auto_suffix, auto_bind, auto_label, len);
    else if (auto_bind && auto_bind->joyaxis != AXIS_NONE)
       _len = input_config_get_bind_string_joyaxis(
             input_descriptor_label_show,
-            s, "(Auto)", auto_bind, auto_label, len);
+            s, auto_suffix, auto_bind, auto_label, len);
    _len = BIND_STR_CLAMP(_len, len);
 
    if (*s)
@@ -7875,18 +8263,8 @@ size_t input_config_get_bind_string(
 
 #ifndef RARCH_CONSOLE
    {
-      char key[64];
-      key[0] = '\0';
-
-      input_keymaps_translate_rk_to_str(RETRO_KEYBIND_KEY(bind), key, sizeof(key));
-      if (     key[0] == 'n'
-            && key[1] == 'u'
-            && key[2] == 'l'
-            && key[3] == '\0'
-         )
-         *key = '\0';
-      /*empty?*/
-      else if (*key != '\0')
+      const char *key = input_keymaps_get_key_name(RETRO_KEYBIND_KEY(bind));
+      if (*key && RETRO_KEYBIND_KEY(bind) != RETROK_UNKNOWN)
       {
          if (delim)
             _len  = BIND_STR_CLAMP(
@@ -8082,6 +8460,28 @@ void osk_update_last_codepoint(
    }
 }
 
+/* osk_update_last_codepoint() for the whole line: its last character
+ * is found from the end, not by decoding the line from the start each
+ * time a character goes in or comes out. */
+static void osk_update_last_codepoint_of_line(
+      unsigned *last_codepoint,
+      unsigned *last_codepoint_len,
+      const char *line, size_t size)
+{
+   const char *end = line + size;
+   const char *pos = end;
+
+   if (!size)
+   {
+      *last_codepoint     = 0;
+      *last_codepoint_len = 0;
+      return;
+   }
+   while (--pos > line && IS_UTF8_CONTINUATION(*pos));
+   *last_codepoint_len = (unsigned)(end - pos);
+   *last_codepoint     = utf8_walk(&pos);
+}
+
 #ifdef HAVE_LANGEXTRA
 /* combine 3 korean elements. make utf8 character */
 static unsigned get_kr_utf8(int c1, int c2, int c3)
@@ -8243,6 +8643,21 @@ static unsigned get_kr_composition(char* pcur, char* padd)
 }
 #endif
 
+#ifdef HAVE_LANGEXTRA
+/* The composition shown in the line - a Korean syllable being made, as
+ * UTF-8 in its low 3 bytes - which what comes next replaces. */
+static uint32_t input_keyboard_composition;
+
+/* How much of the line before the cursor is that composition. */
+static size_t input_keyboard_composition_cut(
+      const input_keyboard_line_t *state)
+{
+   size_t len = strlen((const char*)&input_keyboard_composition);
+   return (     input_keyboard_composition && state->buffer
+             && state->size >= len && state->ptr >= len) ? len : 0;
+}
+#endif
+
 /**
  * input_keyboard_line_event:
  * @state                    : Input keyboard line handle.
@@ -8261,41 +8676,58 @@ static bool input_keyboard_line_event(
    const char            *word = NULL;
    char            c           = (character >= 128) ? '?' : character;
 #ifdef HAVE_LANGEXTRA
-   static uint32_t composition = 0;
    /* reset composition, when edit box is opened. */
    if (state->size == 0 || state->select_all)
-      composition = 0;
+      input_keyboard_composition = 0;
    /* reset composition, when 1 byte(=english) input */
    if (character && character < 0xff)
-      composition = 0;
+      input_keyboard_composition = 0;
    if (IS_COMPOSITION(character) || IS_END_COMPOSITION(character))
    {
-      size_t _len = strlen((char*)&composition);
-      if (composition && state->buffer && state->size >= _len && state->ptr >= _len)
-      {
-         memmove(state->buffer + state->ptr - _len, state->buffer + state->ptr, _len + 1);
-         state->ptr  -= _len;
-         state->size -= _len;
-      }
-      if (IS_COMPOSITION_KR(character) && composition)
+      /* the composition shown in the line, which what comes now
+       * replaces: taken out in the same move as that goes in */
+      size_t cut = input_keyboard_composition_cut(state);
+
+      if (IS_COMPOSITION_KR(character) && input_keyboard_composition)
       {
          unsigned new_comp;
+         if (cut)
+            input_keyboard_line_room(state, cut, 0);
          character   = character & 0xffffff;
-         new_comp    = get_kr_composition((char*)&composition, (char*)&character);
+         new_comp    = get_kr_composition((char*)&input_keyboard_composition, (char*)&character);
          if (new_comp)
             input_keyboard_line_append(state, (char*)&new_comp, 3);
-         composition = character;
+         input_keyboard_composition = character;
+         if (character)
+            input_keyboard_line_append(state, (char*)&character,
+                  strlen((char*)&character));
       }
       else
       {
+         char  *dst = NULL;
+         size_t n   = 0;
+
          if (IS_END_COMPOSITION(character))
-            composition = 0;
+            input_keyboard_composition = 0;
          else
-            composition = character & 0xffffff;
+            input_keyboard_composition = character & 0xffffff;
          character     &= 0xffffff;
+
+         if (character)
+         {
+            n = strlen((char*)&character);
+            if ((dst = input_keyboard_line_room(state, cut, n)))
+               memcpy(dst, (char*)&character, n);
+         }
+
+         if (dst)
+         {
+            if (!state->rtl)
+               state->rtl = input_keyboard_text_rtl(dst, n);
+         }
+         else if (cut)
+            input_keyboard_line_room(state, cut, 0);
       }
-      if (character)
-         input_keyboard_line_append(state, (char*)&character, strlen((char*)&character));
       word = state->buffer;
    }
    else
@@ -8320,6 +8752,7 @@ static bool input_keyboard_line_event(
          state->buffer[0] = '\0';
          state->ptr = state->size = 0;
          state->select_all = false;
+         state->rtl        = false;
          word = state->buffer;
       }
       else if (state->ptr && state->buffer)
@@ -8337,6 +8770,8 @@ static bool input_keyboard_line_event(
                state->buffer + ptr,
                state->size - ptr + 1);
          state->size -= ptr - state->ptr;
+         if (state->rtl)
+            state->rtl = input_keyboard_text_rtl(state->buffer, state->size);
 
          word     = state->buffer;
       }
@@ -8355,13 +8790,76 @@ static bool input_keyboard_line_event(
    }
 
    /* OSK - update last character */
-   if (word)
+   if (word && word == state->buffer)
+      osk_update_last_codepoint_of_line(
+            &input_st->osk_last_codepoint,
+            &input_st->osk_last_codepoint_len,
+            state->buffer, state->size);
+   else if (word)
       osk_update_last_codepoint(
             &input_st->osk_last_codepoint,
             &input_st->osk_last_codepoint_len,
             word);
 
    return ret;
+}
+
+/* Paste into the edit buffer only. A pasted Return must never activate
+ * the setting's completion callback. Reserve once, then filter directly
+ * into the gap so that replacing a selection is all or nothing. */
+static bool input_keyboard_line_paste(const char *text, size_t length, void *userdata)
+{
+   input_driver_state_t *input_st = (input_driver_state_t*)userdata;
+   input_keyboard_line_t *line = &input_st->keyboard_line;
+   size_t i, n = 0, cut = 0;
+   char *dst;
+
+   for (i = 0; i < length; i++)
+      if ((unsigned char)text[i] >= 0x20 && text[i] != 0x7f)
+         n++;
+   if (!n)
+      return false;
+#ifdef HAVE_LANGEXTRA
+   if (!line->select_all && line->size)
+      cut = input_keyboard_composition_cut(line);
+#endif
+   if (!(dst = input_keyboard_line_room(line, cut, n)))
+      return false;
+   if (n == length)
+      memcpy(dst, text, n);
+   else
+   {
+      size_t out = 0;
+      for (i = 0; i < length; i++)
+         if ((unsigned char)text[i] >= 0x20 && text[i] != 0x7f)
+            dst[out++] = text[i];
+   }
+#ifdef HAVE_LANGEXTRA
+   input_keyboard_composition = 0;
+#endif
+   if (!line->rtl)
+      line->rtl = input_keyboard_text_rtl(dst, n);
+   osk_update_last_codepoint_of_line(&input_st->osk_last_codepoint,
+         &input_st->osk_last_codepoint_len, line->buffer, line->size);
+   input_st->osk_textbox_focus = true;
+   return true;
+}
+
+static bool input_keyboard_command_modifier(uint16_t mod)
+{
+#if defined(__APPLE__)
+   return (mod & (RETROKMOD_META | RETROKMOD_CTRL | RETROKMOD_ALT)) == RETROKMOD_META;
+#else
+   return (mod & (RETROKMOD_META | RETROKMOD_CTRL | RETROKMOD_ALT)) == RETROKMOD_CTRL;
+#endif
+}
+
+static void input_keyboard_line_clipboard(input_driver_state_t *input_st, bool paste)
+{
+   if (paste)
+      frontend_clipboard_read_text(input_keyboard_line_paste, input_st);
+   else if (input_st->keyboard_line.size)
+      frontend_clipboard_set_text(input_st->keyboard_line.buffer);
 }
 
 bool input_osk_native_active(void)
@@ -8505,6 +9003,11 @@ void input_event_osk_append(
       const char *word,
       size_t len)
 {
+   if (*osk_idx == OSK_UPPERCASE_LATIN && (ptr == 0 || ptr == 1))
+   {
+      input_keyboard_line_clipboard(&input_driver_st, ptr == 1);
+      return;
+   }
 #ifdef HAVE_LANGEXTRA
    if (memcmp(word, "\xe2\x87\xa6", 4) == 0) /* backspace character */
       input_keyboard_event(true, '\x7f', '\x7f', 0, RETRO_DEVICE_KEYBOARD);
@@ -8686,15 +9189,32 @@ bool input_set_sensor_state(unsigned port,
       joy_idx, input_sensors_enable, action, rate);
 }
 
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+/* Once a session lays out its ports: false past console k's block,
+ * else its port moved to the global one */
+static bool runloop_console_port(unsigned k, unsigned *port)
+{
+   const runloop_state_t *runloop_st = runloop_state_get_ptr();
+   if (!runloop_st->consoles[0].port_count)
+      return true;
+   if (*port >= runloop_st->consoles[k].port_count)
+      return false;
+   *port += runloop_st->consoles[k].port_base;
+   return true;
+}
+#endif
+
 /* ===== BEGIN input core sensor wrappers ===== */
 /* Core-facing wrappers that track which sensors the core has enabled.
  * Used as the retro_sensor_interface callbacks so the frontend knows
  * what the core requested independently of shader/platform enables. */
-bool input_core_set_sensor_state(unsigned port,
-      enum retro_sensor_action action, unsigned rate)
+static bool input_core_set_sensor_state_inst(unsigned slot,
+      unsigned port, enum retro_sensor_action action, unsigned rate)
 {
    input_driver_state_t *input_st = &input_driver_st;
    unsigned idx                   = RETRO_SENSOR_INDEX(action);
+
+   CORE_INSTANCE_PROBE("sensor_set", NULL, slot);
 
    /* A sub-device's sensor (RETRO_SENSOR_SUBDEVICE): passed on as it
     * came, for a joypad driver that knows the controller's parts */
@@ -8750,10 +9270,51 @@ bool input_core_set_sensor_state(unsigned port,
    return input_set_sensor_state(port, action, rate);
 }
 
-float input_core_get_sensor_state(unsigned port, unsigned id)
+bool input_core_set_sensor_state(unsigned port,
+      enum retro_sensor_action action, unsigned rate)
+{
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+   if (!runloop_console_port(0, &port))
+      return false;
+#endif
+   return input_core_set_sensor_state_inst(CORE_INSTANCE_MAIN_SLOT, port,
+         action, rate);
+}
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+static bool input_core_set_sensor_state_shadow(unsigned port,
+      enum retro_sensor_action action, unsigned rate)
+{
+   return input_core_set_sensor_state_inst(CORE_INSTANCE_SHADOW_SLOT, port,
+         action, rate);
+}
+#endif
+
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+#define INPUT_CORE_SET_SENSOR_STATE_CONSOLE(k) \
+static bool input_core_set_sensor_state_console##k(unsigned port, \
+      enum retro_sensor_action action, unsigned rate) \
+{ \
+   if (!runloop_console_port(k, &port)) \
+      return false; \
+   return input_core_set_sensor_state_inst(CORE_INSTANCE_CONSOLE_SLOT(k), \
+         port, action, rate); \
+}
+CORE_INSTANCE_FOR_CONSOLES(INPUT_CORE_SET_SENSOR_STATE_CONSOLE)
+#endif
+
+const retro_set_sensor_state_t
+input_core_set_sensor_state_slot[CORE_INSTANCE_SLOTS] =
+   CORE_INSTANCE_SLOT_TABLE(input_core_set_sensor_state,
+         input_core_set_sensor_state_shadow);
+
+static float input_core_get_sensor_state_inst(unsigned slot,
+      unsigned port, unsigned id)
 {
    input_driver_state_t *input_st = &input_driver_st;
    unsigned idx                   = RETRO_SENSOR_INDEX(id);
+
+   CORE_INSTANCE_PROBE("sensor_get", NULL, slot);
 
    if (idx)
    {
@@ -8782,6 +9343,42 @@ float input_core_get_sensor_state(unsigned port, unsigned id)
 
    return input_get_sensor_state(port, id);
 }
+
+float input_core_get_sensor_state(unsigned port, unsigned id)
+{
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+   if (!runloop_console_port(0, &port))
+      return 0.0f;
+#endif
+   return input_core_get_sensor_state_inst(CORE_INSTANCE_MAIN_SLOT, port,
+         id);
+}
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+static float input_core_get_sensor_state_shadow(unsigned port, unsigned id)
+{
+   return input_core_get_sensor_state_inst(CORE_INSTANCE_SHADOW_SLOT, port,
+         id);
+}
+#endif
+
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+#define INPUT_CORE_GET_SENSOR_STATE_CONSOLE(k) \
+static float input_core_get_sensor_state_console##k(unsigned port, \
+      unsigned id) \
+{ \
+   if (!runloop_console_port(k, &port)) \
+      return 0.0f; \
+   return input_core_get_sensor_state_inst(CORE_INSTANCE_CONSOLE_SLOT(k), \
+         port, id); \
+}
+CORE_INSTANCE_FOR_CONSOLES(INPUT_CORE_GET_SENSOR_STATE_CONSOLE)
+#endif
+
+const retro_sensor_get_input_t
+input_core_get_sensor_state_slot[CORE_INSTANCE_SLOTS] =
+   CORE_INSTANCE_SLOT_TABLE(input_core_get_sensor_state,
+         input_core_get_sensor_state_shadow);
 /* ===== END input core sensor wrappers ===== */
 
 const char *joypad_driver_name(unsigned i)
@@ -9474,6 +10071,9 @@ const struct input_registry *input_driver_get_registry(void)
    return &input_registry;
 }
 
+static void input_plays_as_hold(void);
+static void input_plays_as_let_go(unsigned slot);
+
 /* Ports put back after a driver restart are a runtime matter. The
  * setting they are written to, input_joypad_index, is also what the
  * config file saves, and a saved exchange would outlive the session
@@ -9483,7 +10083,8 @@ const struct input_registry *input_driver_get_registry(void)
  *
  * input_ports_runtime is the setting as the last restore left it. If
  * the setting no longer matches, something else has written it since -
- * the menu, a reserved device - and what it holds is the user's again. */
+ * the menu, a reserved device - and what it holds is the user's again;
+ * but a reserved device placed over runtime moves is runtime too. */
 static unsigned input_ports_configured[MAX_USERS];
 static unsigned input_ports_runtime[MAX_USERS];
 static bool     input_ports_runtime_active;
@@ -9518,6 +10119,18 @@ void input_driver_registry_restart(void)
    input_driver_device_pool()->driver = 0;
    input_player_lights_tick           = 0;
    input_player_lights_told           = false;
+   /* pads can come back in other slots with no disconnect between:
+    * each takes its entry afresh, not by the slot it had, but for one
+    * known by where it is plugged in */
+   input_plays_as_hold();
+   for (i = 0; i < MAX_INPUT_DEVICES; i++)
+      input_plays_as_let_go(i);
+   /* runtime moves the setting no longer holds are over: the next
+    * video restart need not start the driver again for them */
+   if (     input_ports_runtime_active
+         && memcmp(settings->uints.input_joypad_index,
+               input_ports_runtime, sizeof(input_ports_runtime)))
+      input_ports_runtime_active = false;
 
    /* the lowest port on a pad: the ports sharing it follow that one */
    memset(port_of_slot, INPUT_REGISTRY_NO_PORT, sizeof(port_of_slot));
@@ -9552,6 +10165,12 @@ static void input_driver_registry_restore_ports(void)
          return;
       }
    }
+   /* and so are the controllers' own players */
+   if (input_config_plays_as_any_player())
+   {
+      input_registry_restart_cancel(&input_registry);
+      return;
+   }
 
    input_config_sanitize_joypad_indices();
 
@@ -9585,9 +10204,8 @@ static void input_driver_registry_restore_ports(void)
             " had.\n");
 }
 
-#ifdef HAVE_OPENXR
 /* For the headset's controllers, moved on by a pad that took their
- * slot: a runtime matter, as a restart's is. */
+ * slot, and for Plays As: a runtime matter, as a restart's is. */
 void input_driver_exchange_ports(unsigned a, unsigned b)
 {
    unsigned i;
@@ -9611,7 +10229,37 @@ void input_driver_exchange_ports(unsigned a, unsigned b)
          input_ports_configured, sizeof(input_ports_runtime)) != 0;
    input_driver_deadzones_refresh();
 }
-#endif
+
+bool input_driver_ports_runtime(void)
+{
+   return input_ports_runtime_active
+      && !memcmp(config_get_ptr()->uints.input_joypad_index,
+            input_ports_runtime, sizeof(input_ports_runtime));
+}
+
+void input_driver_ports_runtime_moved(void)
+{
+   memcpy(input_ports_runtime, config_get_ptr()->uints.input_joypad_index,
+         sizeof(input_ports_runtime));
+   input_ports_runtime_active = memcmp(input_ports_runtime,
+         input_ports_configured, sizeof(input_ports_runtime)) != 0;
+}
+
+void input_driver_ports_user_set(unsigned port)
+{
+   unsigned i;
+   const unsigned *index = config_get_ptr()->uints.input_joypad_index;
+
+   if (port >= MAX_USERS || !input_ports_runtime_active)
+      return;
+   /* a reload read over the moves: placing the controllers again is
+    * still owed */
+   for (i = 0; i < MAX_USERS; i++)
+      if (i != port && index[i] != input_ports_runtime[i])
+         return;
+   input_ports_configured[port] = index[port];
+   input_driver_ports_runtime_moved();
+}
 
 void input_driver_registry_connect(unsigned slot, const char *provider,
       const char *name, const char *phys, uint16_t vid, uint16_t pid)
@@ -9685,10 +10333,23 @@ static retro_atomic_int_t input_rumble_answer[MAX_USERS * 2];
 static void input_rumble_write(unsigned slot, int value, void *userdata)
 {
    settings_t *settings = (settings_t*)userdata;
-   unsigned port        = slot / 2;
-   bool ok              = input_driver_set_rumble(port,
-         settings->uints.input_joypad_index[port],
-         (enum retro_rumble_effect)(slot & 1), (uint16_t)value);
+   const unsigned *user = settings->uints.input_remap_port_map[slot / 2];
+   uint32_t written     = 0;
+   bool ok              = false;
+
+   /* every pad the core port is fed by, once: users can share a pad */
+   for (; *user < MAX_USERS; user++)
+   {
+      unsigned pad = settings->uints.input_joypad_index[*user];
+      if (pad < 32)
+      {
+         if (written & (1u << pad))
+            continue;
+         written |= 1u << pad;
+      }
+      ok = input_driver_set_rumble(*user, pad,
+            (enum retro_rumble_effect)(slot & 1), (uint16_t)value) || ok;
+   }
 
    retro_atomic_store_release_int(&input_rumble_answer[slot], ok ? 2 : 1);
 }
@@ -9702,21 +10363,23 @@ static void input_rumble_write(unsigned slot, int value, void *userdata)
  * input_driver_flush_rumble() writes the frame's last value once the
  * core has run.
  *
- * @param port      User number.
+ * @param port      Core port.
  * @param effect    Rumble effect.
  * @param strength  Strength of rumble effect.
  *
  * @return what the driver answered the last time this motor was
  * written; before the first write, whether a driver could take it.
  **/
-bool input_set_rumble_state(unsigned port,
-      enum retro_rumble_effect effect, uint16_t strength)
+static bool input_set_rumble_state_inst(unsigned inst_slot,
+      unsigned port, enum retro_rumble_effect effect, uint16_t strength)
 {
    const input_device_driver_t *primary_joypad;
    settings_t *settings     = config_get_ptr();
    uint16_t scaled_strength = strength;
    unsigned slot;
    int answer;
+
+   CORE_INSTANCE_PROBE("rumble", NULL, inst_slot);
 
    /* Both come from the core. */
    if (     port >= MAX_USERS
@@ -9748,6 +10411,43 @@ bool input_set_rumble_state(unsigned port,
 #endif
    return primary_joypad && primary_joypad->set_rumble;
 }
+
+bool input_set_rumble_state(unsigned port,
+      enum retro_rumble_effect effect, uint16_t strength)
+{
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+   if (!runloop_console_port(0, &port))
+      return false;
+#endif
+   return input_set_rumble_state_inst(CORE_INSTANCE_MAIN_SLOT, port, effect,
+         strength);
+}
+
+#ifdef CORE_INSTANCE_HAVE_SHADOW
+static bool input_set_rumble_state_shadow(unsigned port,
+      enum retro_rumble_effect effect, uint16_t strength)
+{
+   return input_set_rumble_state_inst(CORE_INSTANCE_SHADOW_SLOT, port,
+         effect, strength);
+}
+#endif
+
+#ifdef CORE_INSTANCE_HAVE_CONSOLES
+#define INPUT_SET_RUMBLE_STATE_CONSOLE(k) \
+static bool input_set_rumble_state_console##k(unsigned port, \
+      enum retro_rumble_effect effect, uint16_t strength) \
+{ \
+   if (!runloop_console_port(k, &port)) \
+      return false; \
+   return input_set_rumble_state_inst(CORE_INSTANCE_CONSOLE_SLOT(k), port, \
+         effect, strength); \
+}
+CORE_INSTANCE_FOR_CONSOLES(INPUT_SET_RUMBLE_STATE_CONSOLE)
+#endif
+
+const retro_set_rumble_state_t input_set_rumble_state_slot[CORE_INSTANCE_SLOTS] =
+   CORE_INSTANCE_SLOT_TABLE(input_set_rumble_state,
+         input_set_rumble_state_shadow);
 
 /* Write what the core's rumble calls left this frame: one driver call
  * for each motor it set, with the last strength. Main thread, with the
@@ -10044,12 +10744,15 @@ uint64_t input_driver_get_capabilities(void)
    return caps;
 }
 
+static uint32_t input_plays_as_mix(uint32_t h);
+
 /* The settings read when a controller is reported and given a port:
  * whether controllers are configured at all, where their profiles
- * are, how many ports there are, and which controller each port is
- * reserved for. A joypad driver reports its controllers when it
- * starts, so a change to any of these is applied by starting it
- * again. One number for the lot, to tell a change by. */
+ * are, how many ports there are, which controller each port is
+ * reserved for, and the controllers' own players. A joypad driver
+ * reports its controllers when it starts, so a change to any of these
+ * is applied by starting it again. One number for the lot, to tell a
+ * change by. */
 static uint32_t input_driver_detect_settings(const settings_t *settings)
 {
    unsigned i;
@@ -10068,7 +10771,7 @@ static uint32_t input_driver_detect_settings(const settings_t *settings)
       DETECT_MIX(0xff);
    }
 #undef DETECT_MIX
-   return h;
+   return input_plays_as_mix(h);
 }
 
 void input_driver_init_joypads(void)
@@ -10215,6 +10918,7 @@ bool input_driver_is_sdl3(void)
  * restarted; when the input or the joypad driver setting, or a
  * setting that decides which port a controller gets, has changed
  * since it started, since a restart is how such a change is applied;
+ * when a config reload has undone the ports' runtime moves;
  * when its data is the video driver's own; once, after the
  * controllers' configuration has been reset while running
  * (input_driver_restart_with_next_video_restart()); or with
@@ -10267,6 +10971,13 @@ void input_driver_keep_for_video_restart(bool restart,
             " driver.\n");
       return;
    }
+   /* A config reload read the configured ports over runtime moves
+    * (Plays As, the headset's, a restart's): only placing the
+    * controllers again puts them back. */
+   if (     input_ports_runtime_active
+         && memcmp(settings->uints.input_joypad_index,
+               input_ports_runtime, sizeof(input_ports_runtime)))
+      return;
    if (     !drv->survives_video(data)
          || !input_st->primary_joypad->survives_video
          || !input_st->primary_joypad->survives_video())
@@ -10360,6 +11071,8 @@ void input_driver_free_with_video(const void *video_data)
       return;
    }
 
+   /* the driver's contacts go with it */
+   input_touch_contact_count = 0;
    if (input_st->current_driver)
       if (input_st->current_driver->free)
          input_st->current_driver->free(input_st->current_data);
@@ -10724,6 +11437,7 @@ void input_autoconf_binds_none(unsigned port)
    row = input_autoconf_binds[port];
    if (row == input_binds_no_profile)
       return;
+   retro_atomic_fetch_add_int(&input_autoconf_label_lists[port].edits, 1);
    for (i = 0; i < RARCH_BIND_LIST_END; i++)
    {
       row[i].joykey  = NO_BTN;
@@ -10732,16 +11446,23 @@ void input_autoconf_binds_none(unsigned port)
    }
 }
 
+/* Plays As: moves on whenever an entry's controller or player, or a
+ * controller's name, may have */
+static unsigned input_plays_as_gen;
+
 /* Every connected controller is forgotten: its names and numbers, and
  * what its profile gave. They come back when the joypad driver next
  * starts and finds them again - so this is for a start, or for a reset
  * that is followed by one, and not for putting the settings back to
  * their defaults under a running driver. */
+static void input_config_retag_devices(input_driver_state_t *input_st);
+
 void input_config_forget_controllers(void)
 {
    unsigned i;
    input_driver_state_t *input_st = &input_driver_st;
 
+   input_plays_as_gen++;
    for (i = 0; i < MAX_USERS; i++)
    {
       /* Note: Don't use input_config_clear_device_name()
@@ -10754,11 +11475,14 @@ void input_config_forget_controllers(void)
       input_st->input_device_info[i].joypad_driver[0] = '\0';
       input_st->input_device_info[i].vid              = 0;
       input_st->input_device_info[i].pid              = 0;
+      input_st->input_device_info[i].ident            = 0;
+      input_st->input_device_info[i].tag[0]           = '\0';
       input_st->input_device_info[i].autoconfigured   = false;
       input_st->input_device_info[i].name_index       = 0;
 
       input_config_reset_autoconfig_binds(i);
    }
+   input_config_retag_devices(input_st);
 }
 
 void input_config_set_device(unsigned port, unsigned id)
@@ -10877,6 +11601,1877 @@ void input_config_follow_shared_ports(const uint8_t *leader)
          idx[i] = idx[leader[i]];
 }
 
+/* Plays As: a controller's own player, kept by the controller as a
+ * reservation names one, "vid:pid name". A connected controller takes
+ * the first entry naming it that no other connected controller has
+ * taken; one with none plays Auto. */
+#define INPUT_PLAYS_AS_HOTKEYS (RARCH_BIND_LIST_END - RARCH_FIRST_META_KEY)
+
+typedef struct
+{
+   char device[NAME_MAX_LENGTH]; /* "" for a free entry */
+   unsigned player;              /* 0 Auto, else 1 and up */
+   /* its own hotkey buttons and axes: NO_BTN and AXIS_NONE for none */
+   uint32_t hot_axis[INPUT_PLAYS_AS_HOTKEYS];
+   uint16_t hot_key[INPUT_PLAYS_AS_HOTKEYS];
+   bool own_hot;                 /* any of them */
+} input_plays_as_entry_t;
+
+static input_plays_as_entry_t input_plays_as[MAX_USERS];
+/* by slot: the entry its controller took, and one; 0 for none */
+static uint8_t input_plays_as_claim[MAX_INPUT_DEVICES];
+/* by slot: the player Auto gives its controller, set as it connects:
+ * 1 for the headset's that no reservation names, else 0 */
+static uint8_t input_plays_as_auto[MAX_INPUT_DEVICES];
+/* by slot: for an Auto controller placed to share with the user whose
+ * reservation names it, that user and one, kept while it stays
+ * connected; 0 for none */
+static uint8_t input_plays_as_shares[MAX_INPUT_DEVICES];
+/* the Max Users the controllers were last placed under */
+static unsigned input_plays_as_placed_max_users;
+/* by slot: its controller had a player in effect before the Player or
+ * Max Users change it is placed again for */
+static uint8_t input_plays_as_was[MAX_INPUT_DEVICES];
+/* as the config's last reload began: by entry, the controller it
+ * named ("" for none), and by slot, the claim */
+static char input_plays_as_read_device[MAX_USERS][NAME_MAX_LENGTH];
+static uint8_t input_plays_as_read_claim[MAX_INPUT_DEVICES];
+/* by entry: the slot its controller was unplugged from, and one; 0 for
+ * none. It stays that controller's for the session, as if it still held
+ * it, until a connect takes it. */
+static uint8_t input_plays_as_unplugged[MAX_USERS];
+
+/* @h with each entry's controller and player mixed in, as
+ * input_driver_detect_settings() mixes the reservations; an entry
+ * with no player places no one */
+static uint32_t input_plays_as_mix(uint32_t h)
+{
+   unsigned e;
+   const char *p;
+   /* summed: saving the main config lays the entries out anew */
+   uint32_t sum = 0;
+   uint32_t m   = 2166136261u;
+   for (e = 0; e < MAX_USERS; e++)
+   {
+      if (!input_plays_as[e].player)
+         continue;
+      for (p = input_plays_as[e].device; *p; p++)
+      {
+         m ^= (unsigned char)*p;
+         m *= 16777619u;
+      }
+      m   ^= input_plays_as[e].player;
+      sum += m * 16777619u;
+      m    = 2166136261u;
+   }
+   h ^= sum;
+   return h * 16777619u;
+}
+
+bool input_config_parse_vid_pid(const char *s, unsigned long *vid,
+      unsigned long *pid, const char **name)
+{
+   char *end;
+   unsigned long p;
+   const char *colon = strchr(s, ':');
+   unsigned long v   = strtoul(s, &end, 16);
+
+   if (!colon || end != colon)
+      return false;
+   p = strtoul(colon + 1, &end, 16);
+   if (end == colon + 1 || (*end != ' ' && *end != '\0'))
+      return false;
+   *vid = v;
+   *pid = p;
+   if (name)
+      *name = (*end == ' ') ? end + 1 : end;
+   return true;
+}
+
+/* Whether @entry names the controller called @name or @display with
+ * @vid and @pid: by vid:pid where it starts with one, by name where it
+ * starts with none. @zero_by_name: a 0000:0000, which every unnumbered
+ * controller has, names by the name after it (Plays As), not every
+ * such controller (a reservation). */
+static bool input_plays_as_names(const char *entry, bool zero_by_name,
+      const char *name, const char *display, uint16_t vid, uint16_t pid)
+{
+   unsigned long v;
+   unsigned long p;
+   const char *n = entry;
+
+   if (     input_config_parse_vid_pid(entry, &v, &p, &n)
+         && (v || p || !zero_by_name))
+      return v == vid && p == pid;
+   return (name && *name && string_is_equal(name, n))
+      || (display && *display && string_is_equal(display, n));
+}
+
+/* Whether entries @a and @b name one controller, as entries are matched
+ * to controllers: by vid:pid where both have one other than 0000:0000,
+ * by name where neither has. */
+static bool input_plays_as_same(const char *a, const char *b)
+{
+   unsigned long va = 0;
+   unsigned long pa = 0;
+   unsigned long vb = 0;
+   unsigned long pb = 0;
+   const char *na   = a;
+   const char *nb   = b;
+   bool ida         = input_config_parse_vid_pid(a, &va, &pa, &na)
+      && (va || pa);
+   bool idb         = input_config_parse_vid_pid(b, &vb, &pb, &nb)
+      && (vb || pb);
+
+   if (ida || idb)
+      return ida && idb && va == vb && pa == pb;
+   return string_is_equal(na, nb);
+}
+
+/* Whether @name is one of the headset's controllers. */
+static bool input_plays_as_headset(const char *name)
+{
+#ifdef HAVE_OPENXR
+   if (     string_is_equal(name, INPUT_OPENXR_JOYPAD_COMBINED)
+         || string_is_equal(name, INPUT_OPENXR_JOYPAD_LEFT)
+         || string_is_equal(name, INPUT_OPENXR_JOYPAD_RIGHT))
+      return true;
+#endif
+   (void)name;
+   return false;
+}
+
+/* The player the connected controller in @slot plays as on Auto. */
+static unsigned input_plays_as_auto_player(unsigned slot)
+{
+   return (     slot < MAX_INPUT_DEVICES
+            && *input_driver_st.input_device_info[slot].name)
+      ? input_plays_as_auto[slot] : 0;
+}
+
+int input_config_plays_as_entry(unsigned slot)
+{
+   if (     slot >= MAX_INPUT_DEVICES
+         || !input_plays_as_claim[slot]
+         || !*input_driver_st.input_device_info[slot].name)
+      return -1;
+   return input_plays_as_claim[slot] - 1;
+}
+
+/* by registry record: the entry its controller had when the joypad
+ * driver last restarted, and one; 0 for none */
+static uint8_t input_plays_as_held[INPUT_REGISTRY_RECORDS];
+
+/* The joypad driver restarts: a controller known by where it is
+ * plugged in keeps its entry for when it is reported there again. */
+static void input_plays_as_hold(void)
+{
+   unsigned i;
+   for (i = 0; i < INPUT_REGISTRY_RECORDS; i++)
+   {
+      const input_device_record_t *rec = &input_registry.records[i];
+      if (rec->present)
+         input_plays_as_held[i] = (*rec->phys
+               && rec->slot < MAX_INPUT_DEVICES)
+            ? input_plays_as_claim[rec->slot] : 0;
+      else if (!rec->expected)
+         input_plays_as_held[i] = 0;
+   }
+}
+
+/* Whether a restarted joypad driver may still be reporting its
+ * controllers again. */
+static bool input_plays_as_reporting(void)
+{
+   return input_registry.restarting
+         && cpu_features_get_time_usec() - input_registry_restart_time
+               <= INPUT_REGISTRY_RESTART_USEC;
+}
+
+/* Whether entry @e names the controller in @slot. */
+static bool input_plays_as_names_slot(unsigned e, unsigned slot)
+{
+   const input_device_info_t *d = &input_driver_st.input_device_info[slot];
+   return *d->name
+      && *input_plays_as[e].device
+      && input_plays_as_names(input_plays_as[e].device, true,
+            d->name, d->display_name, d->vid, d->pid);
+}
+
+/* The controller in @slot takes the first entry naming it that no
+ * other connected controller has taken, and none in @skip. One
+ * reported again while connected keeps the entry it holds. During a
+ * joypad driver restart, one reported again where it was plugged in
+ * takes back the entry it had, and those not reported yet keep
+ * theirs. */
+static void input_plays_as_take(unsigned slot, uint32_t skip)
+{
+   unsigned e, s;
+   int held                      = -1;
+   uint32_t taken                = 0;
+   unsigned had                  = input_plays_as_claim[slot];
+   bool reporting                = input_plays_as_reporting();
+   const input_device_info_t *d  = &input_driver_st.input_device_info[slot];
+
+   if (had && input_plays_as_names_slot(had - 1, slot))
+      return;
+   input_plays_as_gen++;
+   input_plays_as_claim[slot]    = 0;
+   if (!*d->name)
+      return;
+   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+   {
+      int t = input_config_plays_as_entry(s);
+      if (t >= 0)
+         taken |= 1U << t;
+   }
+   /* a restart's report is no connect */
+   for (e = 0; reporting && e < MAX_USERS; e++)
+      if (input_plays_as_unplugged[e])
+         taken |= 1U << e;
+   if (reporting)
+      for (s = 0; s < INPUT_REGISTRY_RECORDS; s++)
+      {
+         const input_device_record_t *rec = &input_registry.records[s];
+         unsigned h                       = input_plays_as_held[s];
+         if (!h || !rec->expected)
+            continue;
+         /* as the registry matches: by as much as it keeps */
+         if (     *d->phys
+               && !strncmp(rec->phys, d->phys, sizeof(rec->phys) - 1))
+            held = (int)h - 1;
+         else
+            taken |= 1U << (h - 1);
+      }
+   if (     held >= 0
+         && !(taken & (1U << held))
+         && *input_plays_as[held].device
+         && input_plays_as_names(input_plays_as[held].device, true,
+               d->name, d->display_name, d->vid, d->pid))
+   {
+      input_plays_as_claim[slot] = (uint8_t)(held + 1);
+      return;
+   }
+   for (e = 0; e < MAX_USERS; e++)
+      if (     *input_plays_as[e].device
+            && !((taken | skip) & (1U << e))
+            && input_plays_as_names(input_plays_as[e].device, true,
+                  d->name, d->display_name, d->vid, d->pid))
+      {
+         input_plays_as_claim[slot] = (uint8_t)(e + 1);
+         input_plays_as_unplugged[e] = 0;
+         return;
+      }
+}
+
+/* Every connected controller keeps its entry, the entries having
+ * changed under them, where that still names it, so two of a model
+ * keep theirs. One left with none takes one once the whole reload is
+ * in, from input_plays_as_hand_out(). */
+static void input_plays_as_reclaim(void)
+{
+   unsigned s;
+   uint8_t had[MAX_INPUT_DEVICES];
+   memcpy(had, input_plays_as_claim, sizeof(had));
+   input_plays_as_gen++;
+   memset(input_plays_as_claim, 0, sizeof(input_plays_as_claim));
+   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+      if (had[s] && input_plays_as_names_slot(had[s] - 1, s))
+         input_plays_as_claim[s] = had[s];
+}
+
+/* Entry @e free, and no controller's. */
+static void input_plays_as_drop(unsigned e)
+{
+   unsigned s;
+   input_plays_as_gen++;
+   input_plays_as[e].device[0] = '\0';
+   input_plays_as[e].player    = 0;
+   input_plays_as[e].own_hot   = false;
+   for (s = 0; s < INPUT_PLAYS_AS_HOTKEYS; s++)
+   {
+      input_plays_as[e].hot_key[s]  = NO_BTN;
+      input_plays_as[e].hot_axis[s] = AXIS_NONE;
+   }
+   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+      if (input_plays_as_claim[s] == e + 1)
+         input_plays_as_claim[s] = 0;
+   input_plays_as_unplugged[e] = 0;
+}
+
+/* Whether entry @t still has a hotkey of its own. */
+static void input_plays_as_hot_count(input_plays_as_entry_t *t)
+{
+   unsigned h;
+   t->own_hot = false;
+   for (h = 0; h < INPUT_PLAYS_AS_HOTKEYS; h++)
+      if (     t->hot_key[h]  != NO_BTN
+            || t->hot_axis[h] != AXIS_NONE)
+         t->own_hot = true;
+}
+
+/* Entry @e is let go once it holds nothing a controller would not
+ * have without it. */
+static void input_plays_as_tidy(unsigned e)
+{
+   /* the headset's cached players are looked up again */
+   input_plays_as_gen++;
+   if (!input_plays_as[e].own_hot && !input_plays_as[e].player)
+      input_plays_as_drop(e);
+}
+
+bool input_config_plays_as_active(void)
+{
+   unsigned e;
+   for (e = 0; e < MAX_USERS; e++)
+      if (input_plays_as[e].player)
+         return true;
+   /* a headset on Auto plays as player 1 */
+   for (e = 0; e < MAX_INPUT_DEVICES; e++)
+      if (input_plays_as_auto_player(e))
+         return true;
+   return false;
+}
+
+bool input_config_plays_as_any_player(void)
+{
+   unsigned e;
+   unsigned max_users = config_get_ptr()->uints.input_max_users;
+   for (e = 0; e < MAX_USERS; e++)
+      if (     input_plays_as[e].player
+            && input_plays_as[e].player <= max_users)
+         return true;
+   /* a headset on Auto plays as player 1 */
+   for (e = 0; e < MAX_INPUT_DEVICES; e++)
+      if (input_plays_as_auto_player(e))
+         return true;
+   return false;
+}
+
+unsigned input_config_plays_as_player(unsigned slot)
+{
+   int e = input_config_plays_as_entry(slot);
+   return (e >= 0) ? input_plays_as[e].player : 0;
+}
+
+unsigned input_config_plays_as_named(const char *name)
+{
+   unsigned e;
+   for (e = 0; e < MAX_USERS; e++)
+      if (     *input_plays_as[e].device
+            && input_plays_as_names(input_plays_as[e].device, true, name,
+               NULL, 0, 0))
+         break;
+   if (e < MAX_USERS && input_plays_as[e].player)
+      return input_plays_as[e].player;
+   /* Auto: the headset's play as player 1 */
+   return input_plays_as_headset(name) ? 1 : 0;
+}
+
+unsigned input_config_plays_as_generation(void)
+{
+   return input_plays_as_gen;
+}
+
+/* A free entry naming the controller in @slot, at its player, which
+ * the controller takes; -1 with none free. */
+static int input_plays_as_new(unsigned slot)
+{
+   int e;
+   unsigned player              = input_config_plays_as_player(slot);
+   const input_device_info_t *d = &input_driver_st.input_device_info[slot];
+
+   for (e = 0; e < MAX_USERS && *input_plays_as[e].device; e++) { }
+   if (e >= MAX_USERS)
+      return -1;
+   /* no config read yet leaves it zeroed: button 0 for every hotkey */
+   input_plays_as_drop((unsigned)e);
+   /* the headset's by the name OpenXR looks it up by, should a profile
+    * show another */
+   snprintf(input_plays_as[e].device, sizeof(input_plays_as[e].device),
+         "%04x:%04x %s", d->vid, d->pid,
+         (*d->display_name && !input_plays_as_headset(d->name))
+         ? d->display_name : d->name);
+   input_plays_as[e].player   = player;
+   input_plays_as_claim[slot] = (uint8_t)(e + 1);
+   return e;
+}
+
+bool input_config_plays_as_set(unsigned slot, unsigned player)
+{
+   int e;
+   unsigned was;
+
+   if (     slot >= MAX_INPUT_DEVICES
+         || !*input_driver_st.input_device_info[slot].name)
+      return false;
+   if ((e = input_config_plays_as_entry(slot)) < 0)
+   {
+      if (player == input_config_plays_as_player(slot))
+         return true;
+      if ((e = input_plays_as_new(slot)) < 0)
+         return false;
+   }
+   was                      = input_plays_as[e].player;
+   input_plays_as_was[slot] = (uint8_t)(was
+         && was <= config_get_ptr()->uints.input_max_users);
+   input_plays_as[e].player = player;
+   input_plays_as_tidy((unsigned)e);
+   return true;
+}
+
+void input_config_plays_as_hotkey(unsigned slot, unsigned id,
+      uint16_t *joykey, uint32_t *joyaxis)
+{
+   int e     = input_config_plays_as_entry(slot);
+   bool hot  = e >= 0 && id >= RARCH_FIRST_META_KEY
+      && id < RARCH_BIND_LIST_END;
+   *joykey   = hot ? input_plays_as[e].hot_key[id - RARCH_FIRST_META_KEY]
+      : NO_BTN;
+   *joyaxis  = hot ? input_plays_as[e].hot_axis[id - RARCH_FIRST_META_KEY]
+      : AXIS_NONE;
+}
+
+bool input_config_plays_as_set_hotkey(unsigned slot, unsigned id,
+      uint16_t joykey, uint32_t joyaxis)
+{
+   int e;
+
+   if (     slot >= MAX_INPUT_DEVICES
+         || id < RARCH_FIRST_META_KEY || id >= RARCH_BIND_LIST_END
+         || !*input_driver_st.input_device_info[slot].name)
+      return false;
+   if (     (e = input_config_plays_as_entry(slot)) < 0
+         && (e = input_plays_as_new(slot)) < 0)
+      return false;
+   input_plays_as[e].hot_key[id - RARCH_FIRST_META_KEY]  = joykey;
+   input_plays_as[e].hot_axis[id - RARCH_FIRST_META_KEY] = joyaxis;
+   input_plays_as_hot_count(&input_plays_as[e]);
+   input_plays_as_tidy((unsigned)e);
+   input_config_binds_changed();
+   return true;
+}
+
+void input_config_plays_as_clear_hotkey(unsigned id)
+{
+   unsigned e;
+
+   if (id < RARCH_FIRST_META_KEY || id >= RARCH_BIND_LIST_END)
+      return;
+   for (e = 0; e < MAX_USERS; e++)
+   {
+      if (!*input_plays_as[e].device)
+         continue;
+      input_plays_as[e].hot_key[id - RARCH_FIRST_META_KEY]  = NO_BTN;
+      input_plays_as[e].hot_axis[id - RARCH_FIRST_META_KEY] = AXIS_NONE;
+      input_plays_as_hot_count(&input_plays_as[e]);
+      input_plays_as_tidy(e);
+   }
+   input_config_binds_changed();
+}
+
+size_t input_config_plays_as_hotkey_string(unsigned id, char *s,
+      size_t len)
+{
+   unsigned slot, r;
+   size_t _len = 0;
+   bool show   = config_get_ptr()->bools.input_descriptor_label_show;
+
+   if (len)
+      *s = '\0';
+   for (slot = 0; slot < MAX_INPUT_DEVICES && _len + 1 < len; slot++)
+   {
+      char bind[64];
+      struct retro_keybind own;
+      const struct input_bind_label *label = NULL;
+      const char *name;
+
+      input_config_plays_as_hotkey(slot, id, &own.joykey, &own.joyaxis);
+      if (own.joykey == NO_BTN && own.joyaxis == AXIS_NONE)
+         continue;
+      if (!(name = input_config_get_device_display_name(slot)))
+         name = input_config_get_device_name(slot);
+      own.attr = RETRO_KEYBIND_ATTR(RETROK_UNKNOWN, NO_BTN, true);
+      /* named as its profile names that button, if it does */
+      for (r = 0; r < RARCH_FIRST_META_KEY && !label; r++)
+         if (own.joykey != NO_BTN
+               ? input_autoconf_binds[slot][r].joykey  == own.joykey
+               : input_autoconf_binds[slot][r].joyaxis == own.joyaxis)
+            label = input_autoconf_bind_names(slot, r);
+      if (own.joykey != NO_BTN)
+         input_config_get_bind_string_joykey(show, bind, "", &own, label,
+               sizeof(bind));
+      else
+         input_config_get_bind_string_joyaxis(show, bind, "", &own, label,
+               sizeof(bind));
+      _len = BIND_STR_CLAMP(_len + snprintf(s + _len, len - _len,
+            msg_hash_to_str(MSG_INPUT_PLAYS_AS_OWN_BIND), name, bind), len);
+   }
+   return _len;
+}
+
+/* The entry of the controller in @slot when it has a hotkey of its
+ * own, else -1. */
+static int input_plays_as_own(unsigned slot)
+{
+   int e = input_config_plays_as_entry(slot);
+   return (e >= 0 && input_plays_as[e].own_hot) ? e : -1;
+}
+
+/* Hotkey @i on the hotkeys' port: the set's bind, with the port's
+ * controller's own button and axis over it. Each hotkey has its own
+ * place, so two can be held at once. */
+static const struct retro_keybind *input_hotkey_bind_own(unsigned i)
+{
+   static struct retro_keybind own[INPUT_PLAYS_AS_HOTKEYS];
+   const input_plays_as_entry_t *e = &input_plays_as[input_hotkey_port_own];
+   struct retro_keybind *b         = &own[i - RARCH_FIRST_META_KEY];
+
+   *b = input_config_binds[0][i];
+   if (e->hot_key[i - RARCH_FIRST_META_KEY] != NO_BTN)
+      b->joykey  = e->hot_key[i - RARCH_FIRST_META_KEY];
+   if (e->hot_axis[i - RARCH_FIRST_META_KEY] != AXIS_NONE)
+      b->joyaxis = e->hot_axis[i - RARCH_FIRST_META_KEY];
+   return b;
+}
+
+const char *input_config_plays_as_entry_name(unsigned e)
+{
+   unsigned long vid, pid;
+   const char *name;
+   if (e >= MAX_USERS || !*input_plays_as[e].device)
+      return NULL;
+   /* "vid:pid name" shows its name */
+   if (     input_config_parse_vid_pid(input_plays_as[e].device,
+               &vid, &pid, &name)
+         && *name)
+      return name;
+   return input_plays_as[e].device;
+}
+
+unsigned input_config_plays_as_entry_player(unsigned e)
+{
+   return (e < MAX_USERS) ? input_plays_as[e].player : 0;
+}
+
+bool input_config_plays_as_entry_taken(unsigned e)
+{
+   unsigned s;
+   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+      if (input_config_plays_as_entry(s) == (int)e)
+         return true;
+   return false;
+}
+
+void input_config_plays_as_set_entry(unsigned e, unsigned player)
+{
+   if (e >= MAX_USERS || !*input_plays_as[e].device)
+      return;
+   input_plays_as[e].player = player;
+   input_plays_as_tidy(e);
+}
+
+static void input_plays_as_let_go(unsigned slot)
+{
+   input_plays_as_gen++;
+   input_plays_as_claim[slot]  = 0;
+   input_plays_as_auto[slot]   = 0;
+   input_plays_as_shares[slot] = 0;
+   input_plays_as_was[slot]    = 0;
+}
+
+void input_config_plays_as_release(unsigned slot)
+{
+   if (slot < MAX_INPUT_DEVICES)
+   {
+      if (input_plays_as_claim[slot])
+         input_plays_as_unplugged[input_plays_as_claim[slot] - 1] =
+            (uint8_t)(slot + 1);
+      input_plays_as_let_go(slot);
+   }
+}
+
+/* A hat direction as the config file names it, or 0. */
+static uint16_t input_config_parse_hat(const char *dir)
+{
+   if (     dir[0] == 'u'
+         && dir[1] == 'p'
+         && dir[2] == '\0'
+      )
+      return HAT_UP_MASK;
+   else if (
+            dir[0] == 'd'
+         && dir[1] == 'o'
+         && dir[2] == 'w'
+         && dir[3] == 'n'
+         && dir[4] == '\0'
+         )
+      return HAT_DOWN_MASK;
+   else if (
+            dir[0] == 'l'
+         && dir[1] == 'e'
+         && dir[2] == 'f'
+         && dir[3] == 't'
+         && dir[4] == '\0'
+         )
+      return HAT_LEFT_MASK;
+   else if (
+            dir[0] == 'r'
+         && dir[1] == 'i'
+         && dir[2] == 'g'
+         && dir[3] == 'h'
+         && dir[4] == 't'
+         && dir[5] == '\0'
+         )
+      return HAT_RIGHT_MASK;
+
+   return 0;
+}
+
+bool input_config_parse_joykey(const char *s, uint16_t *joykey)
+{
+   if (string_is_equal(s, "nul"))
+      *joykey = NO_BTN;
+   else if (*s == 'h')
+   {
+      char *dir;
+      uint16_t hat;
+      uint16_t way;
+      if (s[1] < '0' || s[1] > '9')
+         return false;
+      hat = (uint16_t)strtoul(s + 1, &dir, 0);
+      if (!(way = input_config_parse_hat(dir)))
+         return false;
+      *joykey = HAT_MAP(hat, way);
+   }
+   else
+      *joykey = (uint16_t)strtoull(s, NULL, 0);
+   return true;
+}
+
+bool input_config_parse_joyaxis(const char *s, uint32_t *joyaxis)
+{
+   if (string_is_equal(s, "nul"))
+      *joyaxis = AXIS_NONE;
+   else if ((*s == '+' || *s == '-') && s[1])
+   {
+      int axis = (int)strtol(s + 1, NULL, 0);
+      if (*s == '+')
+         *joyaxis = AXIS_POS(axis);
+      else
+         *joyaxis = AXIS_NEG(axis);
+   }
+   else
+      return false;
+   return true;
+}
+
+void input_config_format_joykey(char *s, size_t len, uint16_t joykey)
+{
+   size_t _len;
+   if (len == 0)
+      return;
+   if (joykey == NO_BTN)
+   {
+      strlcpy(s, "nul", len);
+      return;
+   }
+   if (!GET_HAT_DIR(joykey))
+   {
+      snprintf(s, len, "%u", (unsigned)joykey);
+      return;
+   }
+   _len = BIND_STR_CLAMP((size_t)snprintf(s, len, "h%u",
+            (unsigned)GET_HAT(joykey)), len);
+   switch (GET_HAT_DIR(joykey))
+   {
+      case HAT_UP_MASK:
+         strlcpy_lit(s + _len, "up", len - _len);
+         break;
+      case HAT_DOWN_MASK:
+         strlcpy_lit(s + _len, "down", len - _len);
+         break;
+      case HAT_LEFT_MASK:
+         strlcpy_lit(s + _len, "left", len - _len);
+         break;
+      case HAT_RIGHT_MASK:
+         strlcpy_lit(s + _len, "right", len - _len);
+         break;
+      default:
+         break;
+   }
+}
+
+void input_config_format_joyaxis(char *s, size_t len, uint32_t joyaxis)
+{
+   if (joyaxis == AXIS_NONE)
+      strlcpy(s, "nul", len);
+   else if (AXIS_NEG_GET(joyaxis) != AXIS_DIR_NONE)
+      snprintf(s, len, "-%lu", (unsigned long)AXIS_NEG_GET(joyaxis));
+   else
+      snprintf(s, len, "+%lu", (unsigned long)AXIS_POS_GET(joyaxis));
+}
+
+/* Entry @t's own hotkeys from a file's entry @n (from 1),
+ * input_plays_as_<hotkey>_btn_N and _axis_N, in the hotkeys' own form:
+ * "8", "h0up", "+1". */
+static void input_plays_as_hot_read(config_file_t *conf,
+      input_plays_as_entry_t *t, unsigned n)
+{
+   unsigned i;
+   char key[96];
+   char val[16];
+
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   {
+      unsigned h       = i - RARCH_FIRST_META_KEY;
+      const char *base = input_config_bind_map_get_base(i);
+      if (!base || !input_config_bind_map_get_valid(i))
+         continue;
+      snprintf(key, sizeof(key), "input_plays_as_%s_btn_%u", base, n);
+      if (config_get_array(conf, key, val, sizeof(val)))
+         input_config_parse_joykey(val, &t->hot_key[h]);
+      snprintf(key, sizeof(key), "input_plays_as_%s_axis_%u", base, n);
+      if (config_get_array(conf, key, val, sizeof(val)))
+         input_config_parse_joyaxis(val, &t->hot_axis[h]);
+   }
+   input_plays_as_hot_count(t);
+}
+
+/* Entry @t's own hotkeys written as a file's entry @n (from 1), each
+ * only where it has one: a key it no longer has is taken out. */
+static void input_plays_as_hot_write(config_file_t *conf,
+      const input_plays_as_entry_t *t, unsigned n)
+{
+   unsigned i;
+   char key[96];
+   char val[16];
+   /* an entry no config read has cleared is all zeroes: none */
+   bool own = t->own_hot;
+
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   {
+      uint16_t joykey  = own
+         ? t->hot_key[i - RARCH_FIRST_META_KEY]  : NO_BTN;
+      uint32_t joyaxis = own
+         ? t->hot_axis[i - RARCH_FIRST_META_KEY] : AXIS_NONE;
+      const char *base = input_config_bind_map_get_base(i);
+      if (!base || !input_config_bind_map_get_valid(i))
+         continue;
+      snprintf(key, sizeof(key), "input_plays_as_%s_btn_%u", base, n);
+      if (joykey == NO_BTN)
+         config_unset(conf, key);
+      else
+      {
+         input_config_format_joykey(val, sizeof(val), joykey);
+         config_set_string(conf, key, val);
+      }
+      snprintf(key, sizeof(key), "input_plays_as_%s_axis_%u", base, n);
+      if (joyaxis == AXIS_NONE)
+         config_unset(conf, key);
+      else
+      {
+         input_config_format_joyaxis(val, sizeof(val), joyaxis);
+         config_set_string(conf, key, val);
+      }
+   }
+}
+
+void input_plays_as_read(void *data)
+{
+   unsigned e;
+   char key[48];
+   uint8_t had[MAX_INPUT_DEVICES];
+   uint8_t gone[MAX_USERS];
+   config_file_t *conf = (config_file_t*)data;
+
+   memcpy(had, input_plays_as_claim, sizeof(had));
+   memcpy(input_plays_as_read_claim, had, sizeof(had));
+   memcpy(gone, input_plays_as_unplugged, sizeof(gone));
+   for (e = 0; e < MAX_USERS; e++)
+   {
+      strlcpy(input_plays_as_read_device[e], input_plays_as[e].device,
+            sizeof(input_plays_as_read_device[e]));
+      input_plays_as_drop(e);
+   }
+   /* for input_plays_as_reclaim() to keep those still named */
+   memcpy(input_plays_as_claim, had, sizeof(had));
+   for (e = 0; conf && e < MAX_USERS; e++)
+   {
+      unsigned player = 0;
+      snprintf(key, sizeof(key), "input_plays_as_device_%u", e + 1);
+      if (!config_get_array(conf, key, input_plays_as[e].device,
+               sizeof(input_plays_as[e].device)))
+         continue;
+      snprintf(key, sizeof(key), "input_plays_as_player_%u", e + 1);
+      if (config_get_uint(conf, key, &player) && player <= MAX_USERS)
+         input_plays_as[e].player = player;
+      input_plays_as_hot_read(conf, &input_plays_as[e], e + 1);
+   }
+   /* an unplugged controller keeps its entry while it is of its model */
+   for (e = 0; e < MAX_USERS; e++)
+      if (     gone[e]
+            && *input_plays_as[e].device
+            && input_plays_as_same(input_plays_as_read_device[e],
+                  input_plays_as[e].device))
+         input_plays_as_unplugged[e] = gone[e];
+   input_plays_as_reclaim();
+   input_plays_as_gen++;
+   /* the hotkeys read through these */
+   input_config_binds_changed();
+}
+
+/* @device's model in @t as a start hands it out, lowest slot first.
+ * @e: the holders' own entries in slot order at the held places, an
+ * entry no pad holds in its own, -1 for an Auto pad before the next
+ * holder (with none left, before the next unheld entry; else last).
+ * An unplugged pad in @gone is a holder at its slot: its entry stays
+ * its own. @slot: the pad, -1 for an unplugged one or an unheld entry.
+ * @gone, by entry: the slot of the unplugged pad that holds it there
+ * still, and one. @claim NULL: @t as read. Returns how many. */
+static unsigned input_plays_as_order(const input_plays_as_entry_t *t,
+      const uint8_t *claim, const uint8_t *gone, const char *device,
+      int *e, int *slot)
+{
+   unsigned i, s;
+   /* in slot order: each pad (-1 unplugged) and its entry (-1 none) */
+   int v[MAX_INPUT_DEVICES + MAX_USERS];
+   int h[MAX_INPUT_DEVICES + MAX_USERS];
+   unsigned n      = 0;
+   unsigned m      = 0;
+   unsigned k      = 0;
+   unsigned left   = 0;
+   uint32_t held   = 0;
+   /* one with no entry yet may still take its own back */
+   bool reporting  = input_plays_as_reporting();
+
+   for (s = 0; claim && s < MAX_INPUT_DEVICES; s++)
+   {
+      const input_device_info_t *d = &input_driver_st.input_device_info[s];
+      for (i = 0; gone && i < MAX_USERS; i++)
+         if (     gone[i] == s + 1
+               && input_plays_as_same(t[i].device, device))
+         {
+            held  |= 1U << i;
+            left++;
+            v[m]   = -1;
+            h[m++] = (int)i;
+         }
+      if (!*d->name)
+         continue;
+      if (claim[s])
+      {
+         if (!input_plays_as_same(t[claim[s] - 1].device, device))
+            continue;
+         held |= 1U << (claim[s] - 1);
+         left++;
+      }
+      else if (reporting || !input_plays_as_names(device, true, d->name,
+               d->display_name, d->vid, d->pid))
+         continue;
+      v[m]   = (int)s;
+      h[m++] = (int)claim[s] - 1;
+   }
+   for (i = 0; i < MAX_USERS; i++)
+   {
+      if (!*t[i].device || !input_plays_as_same(t[i].device, device))
+         continue;
+      if (!(held & (1U << i)))
+      {
+         for (; !left && k < m; k++)
+         {
+            e[n]      = -1;
+            slot[n++] = v[k];
+         }
+         e[n]      = (int)i;
+         slot[n++] = -1;
+         continue;
+      }
+      for (; h[k] < 0; k++)
+      {
+         e[n]      = -1;
+         slot[n++] = v[k];
+      }
+      e[n]      = h[k];
+      slot[n++] = v[k++];
+      left--;
+   }
+   for (; k < m; k++)
+   {
+      e[n]      = -1;
+      slot[n++] = v[k];
+   }
+   return n;
+}
+
+void input_plays_as_lay_out(void)
+{
+   unsigned i, j, k, n, r;
+   int e[MAX_USERS + MAX_INPUT_DEVICES];
+   int slot[MAX_USERS + MAX_INPUT_DEVICES];
+   uint8_t had[MAX_INPUT_DEVICES];
+   uint8_t claim[MAX_INPUT_DEVICES];
+   uint8_t gone[MAX_USERS];
+   /* by entry: where it went, and one */
+   uint8_t moved[MAX_USERS];
+   unsigned count            = 0;
+   unsigned room             = MAX_USERS;
+   /* sixteen entries are several KiB: off the stack */
+   input_plays_as_entry_t *t = (input_plays_as_entry_t*)
+      malloc(sizeof(input_plays_as));
+
+   if (!t)
+      return;
+   memcpy(t, input_plays_as, sizeof(input_plays_as));
+   memcpy(had, input_plays_as_claim, sizeof(had));
+   memcpy(gone, input_plays_as_unplugged, sizeof(gone));
+   memset(claim, 0, sizeof(claim));
+   memset(moved, 0, sizeof(moved));
+   for (i = 0; i < MAX_USERS; i++)
+      if (*t[i].device)
+         room--;
+   for (i = 0; i < MAX_USERS; i++)
+   {
+      if (!*t[i].device)
+         continue;
+      /* entry i's place takes the r-th of its model's in start order,
+       * after the Auto pads just before that one */
+      r = 0;
+      for (j = 0; j < i; j++)
+         if (*t[j].device && input_plays_as_same(t[j].device, t[i].device))
+            r++;
+      n = input_plays_as_order(t, had, gone, t[i].device, e, slot);
+      k = 0;
+      for (j = 0; j < n; j++)
+      {
+         if (e[j] >= 0)
+         {
+            if (k++ != r)
+               continue;
+            moved[e[j]]           = (uint8_t)(count + 1);
+            input_plays_as[count] = t[e[j]];
+         }
+         /* one another model's entries also name has one already */
+         else if (k == r && room && !claim[slot[j]])
+         {
+            room--;
+            input_plays_as_drop(count);
+            strlcpy(input_plays_as[count].device, t[i].device,
+                  sizeof(input_plays_as[count].device));
+         }
+         else
+            continue;
+         if (slot[j] >= 0)
+            claim[slot[j]] = (uint8_t)(count + 1);
+         count++;
+      }
+   }
+   for (i = count; i < MAX_USERS; i++)
+      input_plays_as_drop(i);
+   memcpy(input_plays_as_claim, claim, sizeof(claim));
+   /* and the unplugged controllers' */
+   memset(input_plays_as_unplugged, 0, sizeof(input_plays_as_unplugged));
+   for (i = 0; i < MAX_USERS; i++)
+      if (gone[i] && moved[i])
+         input_plays_as_unplugged[moved[i] - 1] = gone[i];
+   /* and those kept over a joypad driver restart */
+   for (i = 0; i < INPUT_REGISTRY_RECORDS; i++)
+      if (input_plays_as_held[i])
+         input_plays_as_held[i] = moved[input_plays_as_held[i] - 1];
+   free(t);
+   /* the headset's cached players are looked up again */
+   input_plays_as_gen++;
+}
+
+void input_plays_as_write(void *data)
+{
+   unsigned e;
+   char key[48];
+   uint8_t held[INPUT_REGISTRY_RECORDS];
+   input_plays_as_copy_t *was;
+   config_file_t *conf = (config_file_t*)data;
+
+   if (!conf)
+      return;
+   /* written laid out; the session's are put back, to be laid out only
+    * once the main config is saved */
+   memcpy(held, input_plays_as_held, sizeof(held));
+   was = input_plays_as_copy_new();
+   input_plays_as_lay_out();
+   for (e = 0; e < MAX_USERS; e++)
+   {
+      bool used = *input_plays_as[e].device != '\0';
+      snprintf(key, sizeof(key), "input_plays_as_device_%u", e + 1);
+      if (used)
+         config_set_string(conf, key, input_plays_as[e].device);
+      else
+         config_unset(conf, key);
+      snprintf(key, sizeof(key), "input_plays_as_player_%u", e + 1);
+      if (used)
+         config_set_uint(conf, key, input_plays_as[e].player);
+      else
+         config_unset(conf, key);
+      input_plays_as_hot_write(conf, &input_plays_as[e], e + 1);
+   }
+   if (was)
+   {
+      input_plays_as_copy_restore(was);
+      input_plays_as_copy_free(was);
+      memcpy(input_plays_as_held, held, sizeof(held));
+   }
+}
+
+/* Whether entry @t gives its controller anything: a player or a hotkey
+ * of its own. */
+static bool input_plays_as_used(const input_plays_as_entry_t *t)
+{
+   return *t->device && (t->player || t->own_hot);
+}
+
+/* The @k-th entry of @t naming the controller @device names; -1 for
+ * none. */
+static int input_plays_as_nth(const input_plays_as_entry_t *t,
+      const char *device, unsigned k)
+{
+   unsigned e;
+   for (e = 0; e < MAX_USERS; e++)
+      if (*t[e].device && input_plays_as_same(t[e].device, device) && !k--)
+         return (int)e;
+   return -1;
+}
+
+/* How many of the entries @e of @t, @n of them, are left up to the last
+ * that gives a controller anything. */
+static unsigned input_plays_as_cut(const input_plays_as_entry_t *t,
+      const int *e, unsigned n)
+{
+   while (n && (e[n - 1] < 0 || !input_plays_as_used(&t[e[n - 1]])))
+      n--;
+   return n;
+}
+
+/* In @own, by slot, the model (its first entry in @t, plus one) whose
+ * entries hold the Auto entry of an Auto pad two models name, with
+ * @claim: as in input_plays_as_lay_out(), the one whose entry the pad
+ * sits before comes first, but among the entries there are, where an
+ * override's land. */
+static void input_plays_as_owners(const input_plays_as_entry_t *t,
+      const uint8_t *claim, const uint8_t *gone, uint8_t *own)
+{
+   unsigned e, j, k, n;
+   int place[MAX_INPUT_DEVICES];
+
+   memset(own, 0, MAX_INPUT_DEVICES);
+   for (e = 0; e < MAX_USERS; e++)
+   {
+      int x[MAX_USERS + MAX_INPUT_DEVICES];
+      int slot[MAX_USERS + MAX_INPUT_DEVICES];
+      if (!*t[e].device || input_plays_as_nth(t, t[e].device, 0) != (int)e)
+         continue;
+      n = input_plays_as_cut(t, x,
+            input_plays_as_order(t, claim, gone, t[e].device, x, slot));
+      for (j = 0, k = 0; j < n; j++)
+      {
+         int i;
+         if (x[j] >= 0)
+         {
+            k++;
+            continue;
+         }
+         /* the model's k-th entry there is; else after them all */
+         if ((i = input_plays_as_nth(input_plays_as, t[e].device, k)) < 0)
+            i = MAX_USERS + input_plays_as_nth(t, t[e].device, k);
+         if (!own[slot[j]] || i < place[slot[j]])
+         {
+            place[slot[j]] = i;
+            own[slot[j]]   = (uint8_t)(e + 1);
+         }
+      }
+   }
+}
+
+/* @e and @slot, @n of them, as input_plays_as_order() gives them for
+ * the model whose first entry is @model - 1, without the Auto pads
+ * @own puts with another; returns how many are left. */
+static unsigned input_plays_as_unowned(int *e, int *slot, unsigned n,
+      const uint8_t *own, int model)
+{
+   unsigned i;
+   unsigned m = 0;
+   for (i = 0; i < n; i++)
+      if (e[i] >= 0 || !own[slot[i]] || own[slot[i]] == model)
+      {
+         e[m]      = e[i];
+         slot[m++] = slot[i];
+      }
+   return m;
+}
+
+void input_plays_as_merge(void *data)
+{
+   unsigned i, j, h, pass;
+   char key[48];
+   uint8_t had[MAX_INPUT_DEVICES];
+   uint8_t own[MAX_INPUT_DEVICES];
+   uint8_t done[MAX_USERS];
+   /* by file entry: the entry it goes in (-1 a new one, -2 none), and
+    * the slot whose controller it is for (-1 none) */
+   int at[MAX_USERS];
+   int to[MAX_USERS];
+   unsigned count               = 0;
+   config_file_t *conf          = (config_file_t*)data;
+   /* sixteen entries are several KiB: off the stack */
+   input_plays_as_entry_t *file = NULL;
+
+   if (!conf || !(file = (input_plays_as_entry_t*)
+            malloc(MAX_USERS * sizeof(*file))))
+      return;
+   for (i = 0; i < MAX_USERS; i++)
+   {
+      unsigned player           = 0;
+      input_plays_as_entry_t *t = &file[count];
+      snprintf(key, sizeof(key), "input_plays_as_device_%u", i + 1);
+      if (     !config_get_array(conf, key, t->device, sizeof(t->device))
+            || !*t->device)
+         continue;
+      snprintf(key, sizeof(key), "input_plays_as_player_%u", i + 1);
+      t->player = (config_get_uint(conf, key, &player)
+            && player <= MAX_USERS) ? player : 0;
+      for (h = 0; h < INPUT_PLAYS_AS_HOTKEYS; h++)
+      {
+         t->hot_key[h]  = NO_BTN;
+         t->hot_axis[h] = AXIS_NONE;
+      }
+      input_plays_as_hot_read(conf, t, i + 1);
+      count++;
+   }
+   if (!count)
+   {
+      free(file);
+      return;
+   }
+   memcpy(had, input_plays_as_claim, sizeof(had));
+   memset(done, 0, sizeof(done));
+   input_plays_as_owners(input_plays_as, had, input_plays_as_unplugged,
+         own);
+   /* the file's entries for a controller, in order, go one for one
+    * with its entries in the order a fresh start hands them out */
+   for (i = 0; i < count; i++)
+   {
+      unsigned n, k;
+      unsigned last = 0;
+      int e[MAX_USERS + MAX_INPUT_DEVICES];
+      int slot[MAX_USERS + MAX_INPUT_DEVICES];
+
+      if (done[i])
+         continue;
+      n = input_plays_as_order(input_plays_as, had,
+            input_plays_as_unplugged, file[i].device, e, slot);
+      /* an Auto pad two models name is saved with one only */
+      n = input_plays_as_unowned(e, slot, n, own,
+            input_plays_as_nth(input_plays_as, file[i].device, 0) + 1);
+      /* an Auto one with no hotkeys of its own after the last other is
+       * none */
+      for (j = i, k = 0; j < count; j++)
+      {
+         if (!input_plays_as_same(file[j].device, file[i].device))
+            continue;
+         k++;
+         if (file[j].player || file[j].own_hot)
+            last = k;
+      }
+      for (j = i, k = 0; j < count; j++)
+      {
+         if (     done[j]
+               || !input_plays_as_same(file[j].device, file[i].device))
+            continue;
+         done[j] = 1;
+         at[j]   = -2;
+         to[j]   = -1;
+         if (k < last)
+         {
+            at[j] = (k < n) ? e[k]    : -1;
+            to[j] = (k < n) ? slot[k] : -1;
+            if (at[j] >= 0)
+               input_plays_as[at[j]] = file[j];
+         }
+         k++;
+      }
+      for (k = last; k < n; k++)
+      {
+         if (e[k] >= 0)
+            input_plays_as_drop((unsigned)e[k]);
+         if (slot[k] >= 0)
+            had[slot[k]] = 0;
+      }
+   }
+   /* new ones once every controller has let its go, so what fits is
+    * not down to the file's order: those giving a controller something
+    * first, an Auto one only in the room they leave */
+   for (pass = 0; pass < 2; pass++)
+      for (j = 0; j < count; j++)
+      {
+         unsigned e;
+         bool used = file[j].player || file[j].own_hot;
+         if (at[j] != -1 || used == (pass != 0))
+            continue;
+         for (e = 0; e < MAX_USERS && *input_plays_as[e].device; e++) { }
+         if (e >= MAX_USERS)
+            break;
+         input_plays_as[e] = file[j];
+         at[j]             = (int)e;
+         /* one another model's entries also name has one already */
+         if (to[j] >= 0 && !had[to[j]])
+            had[to[j]] = (uint8_t)(e + 1);
+         else
+            to[j] = -1;
+      }
+   /* those no controller holds, connected or unplugged, in the file's
+    * order, as a start takes them */
+   memset(done, 0, sizeof(done));
+   for (i = 0; i < count; i++)
+   {
+      unsigned a, b;
+      unsigned n = 0;
+      int idx[MAX_USERS];
+      unsigned src[MAX_USERS];
+
+      if (done[i])
+         continue;
+      for (j = i; j < count; j++)
+      {
+         if (!input_plays_as_same(file[j].device, file[i].device))
+            continue;
+         done[j] = 1;
+         if (     at[j] >= 0 && to[j] < 0
+               && !input_plays_as_unplugged[at[j]])
+         {
+            idx[n]   = at[j];
+            src[n++] = j;
+         }
+      }
+      for (a = 1; a < n; a++)
+         for (b = a; b && idx[b - 1] > idx[b]; b--)
+         {
+            int x      = idx[b];
+            idx[b]     = idx[b - 1];
+            idx[b - 1] = x;
+         }
+      for (a = 0; a < n; a++)
+         input_plays_as[idx[a]] = file[src[a]];
+   }
+   free(file);
+   /* for input_plays_as_reclaim() to keep those still named */
+   memcpy(input_plays_as_claim, had, sizeof(had));
+   input_plays_as_reclaim();
+   input_plays_as_gen++;
+   /* the hotkeys read through these */
+   input_config_binds_changed();
+}
+
+void input_plays_as_hand_out(void)
+{
+   unsigned e, s;
+   /* by entry: one of its model was there as the reload began, so it is
+    * not new and may be an unplugged twin's */
+   uint32_t old = 0;
+
+   for (e = 0; e < MAX_USERS; e++)
+      if (     *input_plays_as[e].device
+            && *input_plays_as_read_device[e]
+            && input_plays_as_same(input_plays_as_read_device[e],
+                  input_plays_as[e].device))
+         old |= 1U << e;
+   /* the place an override gave a controller that held no entry, or
+    * another, on one of those */
+   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+      if (     input_plays_as_claim[s]
+            && input_plays_as_claim[s] != input_plays_as_read_claim[s]
+            && (old & (1U << (input_plays_as_claim[s] - 1))))
+         input_plays_as_claim[s] = 0;
+   for (s = 0; s < MAX_INPUT_DEVICES; s++)
+      if (!input_plays_as_claim[s])
+         input_plays_as_take(s, old);
+   input_plays_as_gen++;
+   /* the hotkeys read through these */
+   input_config_binds_changed();
+}
+
+/* @slot's player, as it plays now: Auto past Max Users, and the
+ * headset's Auto player 1. */
+static unsigned input_plays_as_now(unsigned slot, unsigned max_users)
+{
+   unsigned player = input_config_plays_as_player(slot);
+   return (player && player <= max_users)
+      ? player : input_plays_as_auto_player(slot);
+}
+
+/* Whether user @u's reservation names the controller @d, as the
+ * reservation reads its string. */
+static bool input_plays_as_res_names(const settings_t *settings,
+      unsigned u, const input_device_info_t *d)
+{
+   return settings->uints.input_device_reservation_type[u]
+            != INPUT_DEVICE_RESERVATION_NONE
+      && input_plays_as_names(settings->arrays.input_reserved_devices[u],
+            false, d->name, d->display_name, d->vid, d->pid);
+}
+
+/* Whether the controller in @slot plays as user @user's player: by its
+ * own player, which beats any reservation; playing Auto, by @user's
+ * reservation naming it. */
+static bool input_plays_as_plays(const settings_t *settings,
+      unsigned slot, unsigned user, unsigned max_users)
+{
+   unsigned player = input_plays_as_now(slot, max_users);
+   if (player)
+      return player == user + 1;
+   return input_plays_as_res_names(settings, user,
+         &input_driver_st.input_device_info[slot]);
+}
+
+/* Whether a reservation names the controller in @slot. */
+static bool input_plays_as_reserved(const settings_t *settings,
+      unsigned slot)
+{
+   unsigned u;
+   for (u = 0; u < MAX_USERS; u++)
+      if (input_plays_as_res_names(settings, u,
+               &input_driver_st.input_device_info[slot]))
+         return true;
+   return false;
+}
+
+/* The user whose reservation names the controller in @slot, chosen as
+ * the reservation code chooses, if that user's controller plays as its
+ * player by its own; else MAX_USERS. Placed second, either one shares. */
+static unsigned input_plays_as_reserved_held(const settings_t *settings,
+      unsigned slot, unsigned max_users)
+{
+   unsigned u;
+   const input_device_info_t *d = &input_driver_st.input_device_info[slot];
+   for (u = 0; u < MAX_USERS; u++)
+   {
+      unsigned held = settings->uints.input_joypad_index[u];
+      const input_device_info_t *h;
+      if (!input_plays_as_res_names(settings, u, d))
+         continue;
+      if (held == slot || held >= MAX_INPUT_DEVICES)
+         break;
+      h = &input_driver_st.input_device_info[held];
+      if (!*h->name)
+         break;
+      /* a twin it also names has this port: the reservation code looks
+       * further */
+      if (input_plays_as_res_names(settings, u, h))
+         continue;
+      if (input_plays_as_now(held, max_users) == u + 1)
+         return u;
+      break;
+   }
+   return MAX_USERS;
+}
+
+/* Whether the controller in @slot is one of the headset's. */
+static bool input_plays_as_headset_slot(unsigned slot)
+{
+#ifdef HAVE_OPENXR
+   if (     slot < MAX_INPUT_DEVICES
+         && string_is_equal(
+            input_driver_st.input_device_info[slot].joypad_driver,
+            INPUT_OPENXR_JOYPAD))
+      return true;
+#endif
+   (void)slot;
+   return false;
+}
+
+/* The lowest (@last: highest) user below @max_users, but @skip, whose
+ * slot is @slot or has no controller, and that no reservation keeps
+ * for another; MAX_USERS for none. */
+static unsigned input_plays_as_free(const settings_t *settings,
+      unsigned max_users, unsigned slot, unsigned skip, bool last)
+{
+   unsigned i;
+   for (i = 0; i < max_users; i++)
+   {
+      unsigned u = last ? max_users - 1 - i : i;
+      unsigned s = settings->uints.input_joypad_index[u];
+      if (     u != skip
+            && (s == slot || s >= MAX_INPUT_DEVICES
+               || !*input_driver_st.input_device_info[s].name)
+            && settings->uints.input_device_reservation_type[u]
+               != INPUT_DEVICE_RESERVATION_RESERVED)
+         return u;
+   }
+   return MAX_USERS;
+}
+
+/* User @user reads @slot, for this run. */
+static void input_plays_as_move(const settings_t *settings,
+      unsigned user, unsigned slot)
+{
+   if (user < MAX_USERS)
+      input_driver_exchange_ports(
+            settings->uints.input_joypad_index[user], slot);
+}
+
+bool input_config_plays_as_place(unsigned slot, bool connect)
+{
+   unsigned u, t, held, player;
+   bool was;
+   settings_t *settings = config_get_ptr();
+   unsigned max_users   = settings->uints.input_max_users;
+
+   if (slot >= MAX_INPUT_DEVICES)
+      return false;
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   input_plays_as_placed_max_users = max_users;
+   if (connect)
+      input_plays_as_take(slot, 0);
+   input_plays_as_gen++;
+   /* the headset's Auto is player 1's, unless a reservation names it */
+   input_plays_as_auto[slot]   = (uint8_t)(input_plays_as_headset_slot(slot)
+         && !input_plays_as_reserved(settings, slot));
+   input_plays_as_shares[slot] = 0;
+   was                         = input_plays_as_was[slot] != 0;
+   input_plays_as_was[slot]    = 0;
+
+   if (!(player = input_plays_as_now(slot, max_users)))
+   {
+      /* Auto: the first free port; the reservations' to give where
+       * any is set, but beside the player a reservation names */
+      if ((t = input_plays_as_reserved_held(settings, slot, max_users))
+            < MAX_USERS)
+      {
+         input_plays_as_move(settings,
+               input_plays_as_free(settings, max_users, slot, t, true),
+               slot);
+         input_plays_as_shares[slot] = (uint8_t)(t + 1);
+         return true;
+      }
+      for (u = 0; u < MAX_USERS; u++)
+         if (settings->uints.input_device_reservation_type[u]
+               != INPUT_DEVICE_RESERVATION_NONE)
+            return false;
+      /* none in effect: its port is left be, unless the change that
+       * ended Plays As was this one's */
+      if (!was && !input_config_plays_as_any_player())
+         return false;
+      input_plays_as_move(settings,
+            input_plays_as_free(settings, max_users, slot, MAX_USERS, false),
+            slot);
+      return true;
+   }
+
+   t    = player - 1;
+   /* the headset's controllers share their player whoever is there, or
+    * nobody, from the highest free port, and move no one */
+   if (input_plays_as_headset_slot(slot))
+   {
+      input_plays_as_move(settings,
+            input_plays_as_free(settings, max_users, slot, MAX_USERS, true),
+            slot);
+      return true;
+   }
+   held = settings->uints.input_joypad_index[t];
+   if (held == slot)
+      return true;
+   if (     held < MAX_INPUT_DEVICES
+         && *input_driver_st.input_device_info[held].name)
+   {
+      unsigned own = input_config_plays_as_player(held);
+      /* another of the player's: this one shares, from the highest
+       * free port; the headset's on Auto give way */
+      if (     input_plays_as_plays(settings, held, t, max_users)
+            && !(input_plays_as_auto_player(held)
+               && (!own || own > max_users)))
+      {
+         input_plays_as_move(settings,
+               input_plays_as_free(settings, max_users, slot, t, true),
+               slot);
+         return true;
+      }
+      /* one on Auto or another player: it moves to the first free
+       * port, the headset's to the highest */
+      input_plays_as_move(settings, t, slot);
+      input_plays_as_move(settings,
+            input_plays_as_free(settings, max_users, held, t,
+               input_plays_as_headset_slot(held)),
+            held);
+      return true;
+   }
+   input_plays_as_move(settings, t, slot);
+   return true;
+}
+
+void input_config_plays_as_max_users_changed(uint8_t *again)
+{
+   unsigned s;
+   unsigned before    = input_plays_as_placed_max_users;
+   unsigned max_users = config_get_ptr()->uints.input_max_users;
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   input_plays_as_placed_max_users = max_users;
+   for (s = 0; s < MAX_USERS; s++)
+   {
+      unsigned player = input_config_plays_as_player(s);
+      /* the headset's take the highest free port at once */
+      again[s] = *input_driver_st.input_device_info[s].name
+         && (     input_config_slot_user(s) >= MAX_USERS
+               || (player > before && player <= max_users)
+               || input_plays_as_headset_slot(s));
+      input_plays_as_was[s] = (uint8_t)(again[s] && player
+            && player <= before);
+   }
+}
+
+void input_config_plays_as_players(uint8_t *players)
+{
+   unsigned s;
+   unsigned max_users = config_get_ptr()->uints.input_max_users;
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   for (s = 0; s < MAX_USERS; s++)
+      players[s] = (uint8_t)input_plays_as_now(s, max_users);
+}
+
+void input_config_plays_as_reread(const uint8_t *before, uint8_t *again)
+{
+   unsigned s;
+   uint8_t now[MAX_USERS];
+   settings_t *settings = config_get_ptr();
+   unsigned max_users   = settings->uints.input_max_users;
+   bool any             = input_config_plays_as_any_player();
+   /* the reload read the configured ports over the moves: all of them
+    * are placed again */
+   bool undone          = input_ports_runtime_active
+      && memcmp(settings->uints.input_joypad_index,
+            input_ports_runtime, sizeof(input_ports_runtime)) != 0;
+   bool users;
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   /* Max Users changed with the reload: what an edit of it places too */
+   users = max_users != input_plays_as_placed_max_users;
+   input_config_plays_as_players(now);
+   for (s = 0; s < MAX_USERS; s++)
+      if (before[s] || now[s])
+         any = true;
+   /* the joypad driver reports them again: its connects place them */
+   if (input_plays_as_reporting())
+      any = false;
+   for (s = 0; s < MAX_USERS; s++)
+   {
+      again[s] = (uint8_t)(any
+            && *input_driver_st.input_device_info[s].name
+            && (undone || before[s] != now[s]
+               || (users && (input_config_slot_user(s) >= MAX_USERS
+                  || input_plays_as_headset_slot(s)))));
+      if (again[s])
+         input_plays_as_was[s] = before[s] != 0;
+   }
+}
+
+/* By user: for a controller playing as another user's player, that
+ * user and one; 0 for none. Made by the port map's rebuild, and never
+ * saved. */
+static uint8_t input_join_to[MAX_USERS];
+
+/* User @user's core port, through the controller it plays as: as
+ * input_remapping_user_port(), for the poll's own loops. */
+static INLINE unsigned input_user_port(const settings_t *settings,
+      unsigned user)
+{
+   if (input_join_to[user])
+      user = input_join_to[user] - 1u;
+   return settings->uints.input_remap_ports[user];
+}
+
+/* The player user @u's controller plays as when it is not @u's own:
+ * its player, or an Auto one's that it shares by a reservation; 0 for
+ * its own or none. */
+static unsigned input_join_of(const settings_t *settings, unsigned u,
+      unsigned max_users)
+{
+   unsigned slot   = settings->uints.input_joypad_index[u];
+   unsigned player = input_plays_as_now(slot, max_users);
+   if (     !player
+         && slot < MAX_INPUT_DEVICES
+         && *input_driver_st.input_device_info[slot].name
+         && input_plays_as_shares[slot] <= max_users)
+      player = input_plays_as_shares[slot];
+   return (player != u + 1) ? player : 0;
+}
+
+/* What the poll last made the join from. */
+static struct
+{
+   unsigned gen;
+   unsigned max_users;
+   unsigned slot[MAX_USERS];
+} input_join_from = { (unsigned)-1 };
+
+/* Whether anything the join is made from moved since the poll last made
+ * it: Plays As and the controllers' names (input_plays_as_gen), Max
+ * Users or a user's Device Index. Notes it as made. */
+static bool input_join_stale(const settings_t *settings)
+{
+   if (     input_join_from.gen       == input_plays_as_gen
+         && input_join_from.max_users == settings->uints.input_max_users
+         && !memcmp(input_join_from.slot,
+            settings->uints.input_joypad_index,
+            sizeof(input_join_from.slot)))
+      return false;
+   input_join_from.gen       = input_plays_as_gen;
+   input_join_from.max_users = settings->uints.input_max_users;
+   memcpy(input_join_from.slot, settings->uints.input_joypad_index,
+         sizeof(input_join_from.slot));
+   return true;
+}
+
+/* What input_join_to is to hold now, into @join. */
+static void input_join_make(const settings_t *settings, uint8_t *join)
+{
+   unsigned u;
+   unsigned max_users = settings->uints.input_max_users;
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   memset(join, 0, MAX_USERS);
+   for (u = 0; u < max_users; u++)
+      join[u] = (uint8_t)input_join_of(settings, u, max_users);
+}
+
+unsigned input_config_slot_user(unsigned slot)
+{
+   unsigned u;
+   const settings_t *settings = config_get_ptr();
+   unsigned max_users         = settings->uints.input_max_users;
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   for (u = 0; u < max_users; u++)
+      if (settings->uints.input_joypad_index[u] == slot)
+         return u;
+   return MAX_USERS;
+}
+
+/* As the poll will make it, not as it last did: the menu shows a
+ * change before any core runs. */
+unsigned input_config_user_player(unsigned user)
+{
+   unsigned join;
+   const settings_t *settings = config_get_ptr();
+   unsigned max_users         = settings->uints.input_max_users;
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   if (user >= max_users)
+      return user;
+   join = input_join_of(settings, user, max_users);
+   return join ? join - 1 : user;
+}
+
+enum input_plays_as_where input_config_plays_as_where(unsigned slot,
+      unsigned *player, unsigned *port)
+{
+   unsigned user;
+
+   *player = 0;
+   *port   = 0;
+   if (     slot >= MAX_INPUT_DEVICES
+         || !*input_driver_st.input_device_info[slot].name)
+      return INPUT_PLAYS_AS_GONE;
+   if ((user = input_config_slot_user(slot)) >= MAX_USERS)
+      return INPUT_PLAYS_AS_NO_PORT;
+   *port   = user + 1;
+   *player = input_config_user_player(user) + 1;
+   if (input_config_plays_as_player(slot)
+         > config_get_ptr()->uints.input_max_users)
+      return INPUT_PLAYS_AS_ABOVE_MAX_USERS;
+   return (*player != *port) ? INPUT_PLAYS_AS_SHARING
+      : INPUT_PLAYS_AS_OWN_PORT;
+}
+
+unsigned input_remapping_join_user(unsigned user)
+{
+   return (user < MAX_USERS && input_join_to[user])
+      ? input_join_to[user] - 1u : MAX_USERS;
+}
+
+struct input_plays_as_copy
+{
+   input_plays_as_entry_t entries[MAX_USERS];
+   uint8_t claim[MAX_INPUT_DEVICES];
+   uint8_t unplugged[MAX_USERS];
+};
+
+input_plays_as_copy_t *input_plays_as_copy_new(void)
+{
+   input_plays_as_copy_t *copy =
+      (input_plays_as_copy_t*)malloc(sizeof(*copy));
+   if (copy)
+   {
+      memcpy(copy->entries, input_plays_as, sizeof(copy->entries));
+      memcpy(copy->claim, input_plays_as_claim, sizeof(copy->claim));
+      memcpy(copy->unplugged, input_plays_as_unplugged,
+            sizeof(copy->unplugged));
+   }
+   return copy;
+}
+
+void input_plays_as_copy_restore(const input_plays_as_copy_t *copy)
+{
+   input_plays_as_gen++;
+   memcpy(input_plays_as, copy->entries, sizeof(input_plays_as));
+   memcpy(input_plays_as_claim, copy->claim, sizeof(input_plays_as_claim));
+   memcpy(input_plays_as_unplugged, copy->unplugged,
+         sizeof(input_plays_as_unplugged));
+}
+
+void input_plays_as_copy_free(input_plays_as_copy_t *copy)
+{
+   free(copy);
+}
+
+/* In @e, the entries of @t of the controller @device names, as
+ * input_plays_as_order() gives them with @claim and @gone (NULL: as a
+ * start reads them), but for Auto pads @own puts with another model, up
+ * to the last that gives a controller anything; returns how many. */
+static unsigned input_plays_as_given(const input_plays_as_entry_t *t,
+      const uint8_t *claim, const uint8_t *gone, const uint8_t *own,
+      const char *device, int *e)
+{
+   int slot[MAX_USERS + MAX_INPUT_DEVICES];
+   unsigned n = input_plays_as_order(t, claim, gone, device, e, slot);
+   if (own)
+      n = input_plays_as_unowned(e, slot, n, own,
+            input_plays_as_nth(t, device, 0) + 1);
+   return input_plays_as_cut(t, e, n);
+}
+
+/* Whether the session's entries @live, with @claim, @gone and @own,
+ * give the controller @device names the players and own hotkeys the
+ * entries there are give it at a start, in the same order; an Auto one
+ * with no hotkeys of its own is the same as none. */
+static bool input_plays_as_unchanged(const input_plays_as_entry_t *live,
+      const uint8_t *claim, const uint8_t *gone, const uint8_t *own,
+      const char *device)
+{
+   unsigned k, h;
+   int x[MAX_USERS + MAX_INPUT_DEVICES];
+   int y[MAX_USERS + MAX_INPUT_DEVICES];
+   unsigned n = input_plays_as_given(live, claim, gone, own, device, x);
+
+   if (n != input_plays_as_given(input_plays_as, NULL, NULL, NULL, device,
+            y))
+      return false;
+   for (k = 0; k < n; k++)
+   {
+      const input_plays_as_entry_t *a = (x[k] < 0) ? NULL : &live[x[k]];
+      const input_plays_as_entry_t *b = (y[k] < 0) ? NULL
+         : &input_plays_as[y[k]];
+      bool used                       = a && input_plays_as_used(a);
+      if (used != (b && input_plays_as_used(b)))
+         return false;
+      if (!used)
+         continue;
+      if (     a->player  != b->player
+            || a->own_hot != b->own_hot)
+         return false;
+      if (a->own_hot)
+         for (h = 0; h < INPUT_PLAYS_AS_HOTKEYS; h++)
+            if (     a->hot_key[h]  != b->hot_key[h]
+                  || a->hot_axis[h] != b->hot_axis[h])
+               return false;
+   }
+   return true;
+}
+
+/* @device at @player as a file's entry after @n, with @t's own
+ * hotkeys, or none where @t is NULL; only counted with @conf NULL.
+ * Returns the number it took, or @n with all sixteen taken. */
+static unsigned input_plays_as_put(config_file_t *conf, unsigned n,
+      const char *device, unsigned player, const input_plays_as_entry_t *t)
+{
+   char key[48];
+   if (n >= MAX_USERS)
+      return n;
+   if (!conf)
+      return n + 1;
+   snprintf(key, sizeof(key), "input_plays_as_device_%u", n + 1);
+   config_set_string(conf, key, device);
+   snprintf(key, sizeof(key), "input_plays_as_player_%u", n + 1);
+   config_set_uint(conf, key, player);
+   if (t)
+      input_plays_as_hot_write(conf, t, n + 1);
+   return n + 1;
+}
+
+/* Each controller whose entries changed, all of them, in the order a
+ * start hands them out, so that a load gives each its own; Auto where
+ * the entries there are give it something and the session's nothing.
+ * One on Auto before another of its model only in @room. Written into
+ * @conf, or with it NULL only counted; returns how many. */
+static unsigned input_plays_as_changed(config_file_t *conf,
+      const input_plays_as_copy_t *copy, unsigned room)
+{
+   unsigned e, k;
+   uint8_t own[MAX_INPUT_DEVICES];
+   unsigned n                         = 0;
+   const input_plays_as_entry_t *live = copy->entries;
+
+   input_plays_as_owners(copy->entries, copy->claim, copy->unplugged, own);
+   for (e = 0; e < MAX_USERS; e++)
+   {
+      int x[MAX_USERS + MAX_INPUT_DEVICES];
+      unsigned m;
+      if (     !*live[e].device
+            || input_plays_as_nth(live, live[e].device, 0) != (int)e
+            || input_plays_as_unchanged(live, copy->claim,
+               copy->unplugged, own, live[e].device))
+         continue;
+      if (!(m = input_plays_as_given(live, copy->claim, copy->unplugged,
+                  own, live[e].device, x)))
+         n = input_plays_as_put(conf, n, live[e].device, 0, NULL);
+      for (k = 0; k < m; k++)
+      {
+         const input_plays_as_entry_t *t = (x[k] < 0) ? NULL : &live[x[k]];
+         if (!t && !room)
+            continue;
+         if (!t)
+            room--;
+         n = input_plays_as_put(conf, n, t ? t->device : live[e].device,
+               t ? t->player : 0, t);
+      }
+   }
+   for (e = 0; e < MAX_USERS; e++)
+      if (     *input_plays_as[e].device
+            && input_plays_as_nth(input_plays_as,
+               input_plays_as[e].device, 0) == (int)e
+            && input_plays_as_nth(live, input_plays_as[e].device, 0) < 0
+            && !input_plays_as_unchanged(live, copy->claim,
+               copy->unplugged, own, input_plays_as[e].device))
+         n = input_plays_as_put(conf, n, input_plays_as[e].device, 0, NULL);
+   return n;
+}
+
+void input_plays_as_write_changed(void *data,
+      const input_plays_as_copy_t *copy)
+{
+   config_file_t *conf = (config_file_t*)data;
+
+   if (!conf || !copy)
+      return;
+   /* the room the others leave, counted first */
+   input_plays_as_changed(conf, copy,
+         MAX_USERS - input_plays_as_changed(NULL, copy, 0));
+}
+
 /* Adds an index to devices with the same name,
  * so they can be uniquely identified in the
  * frontend */
@@ -10932,6 +13527,8 @@ static void input_config_reindex_device_names(input_driver_state_t *input_st)
          }
       }
    }
+
+   input_config_retag_devices(input_st);
 }
 
 const char *input_config_get_device_name(unsigned port)
@@ -10998,6 +13595,136 @@ unsigned input_config_get_device_name_index(unsigned port)
    return input_st->input_device_info[port].name_index;
 }
 
+uint32_t input_config_get_device_ident(unsigned port)
+{
+   input_driver_state_t *input_st = &input_driver_st;
+   return input_st->input_device_info[port].ident;
+}
+
+const char *input_config_get_device_ident_tag(unsigned port)
+{
+   input_driver_state_t *input_st = &input_driver_st;
+   return input_st->input_device_info[port].tag;
+}
+
+/* Pads whose tags clash are numbered by identity, not connect order:
+ * the hash, then the port path (a serial-less pad's identity), then
+ * the slot. */
+static bool input_device_ident_before(const input_device_info_t *a,
+      unsigned slot_a, const input_device_info_t *b, unsigned slot_b)
+{
+   int cmp;
+   if (a->ident != b->ident)
+      return a->ident < b->ident;
+   cmp = strcmp(a->phys, b->phys);
+   if (cmp)
+      return cmp < 0;
+   return slot_a < slot_b;
+}
+
+uint32_t input_devices_tagged = 0;
+
+/* The longest shown_tag, " [" + a full tag + " #16]", fits: the tag
+ * is copied in unchecked by input_config_retag_devices. */
+typedef char input_shown_tag_fits[
+      (2 + sizeof(((input_device_info_t*)0)->tag) - 1 + sizeof(" #16]")
+       <= sizeof(((input_device_info_t*)0)->shown_tag)) ? 1 : -1];
+
+/* Each connected controller's shown_tag, from the names shown and the
+ * tags: run as a name, display name, port path or identity changes,
+ * never as a row is drawn. */
+static void input_config_retag_devices(input_driver_state_t *input_st)
+{
+   unsigned port;
+   uint32_t tagged = 0;
+
+   for (port = 0; port < MAX_INPUT_DEVICES; port++)
+   {
+      unsigned i;
+      const char *shown;
+      input_device_info_t *d = &input_st->input_device_info[port];
+      unsigned same          = 0;
+      unsigned before        = 0;
+      unsigned clash         = 0;
+      unsigned clash_before  = 0;
+
+      d->shown_tag[0] = '\0';
+      if (!*d->name)
+         continue;
+      /* the name the menus show: a profile can give two names one */
+      shown = *d->display_name ? d->display_name : d->name;
+      for (i = 0; i < MAX_INPUT_DEVICES; i++)
+      {
+         const input_device_info_t *o = &input_st->input_device_info[i];
+         if (     i == port
+               || !*o->name
+               || !string_is_equal(
+                     *o->display_name ? o->display_name : o->name, shown))
+            continue;
+         same++;
+         if (i < port)
+            before++;
+         if (*d->tag && string_is_equal(o->tag, d->tag))
+         {
+            clash++;
+            if (input_device_ident_before(o, i, d, port))
+               clash_before++;
+         }
+      }
+      if (!same)
+         continue;
+      if (!*d->tag)
+         snprintf(d->shown_tag, sizeof(d->shown_tag), " (#%u)", before + 1);
+      else
+      {
+         /* The tag goes in by hand, not through snprintf()'s %s: GCC at
+          * -O0 takes d->tag and d->shown_tag for overlapping (GCC bug
+          * 114644). input_shown_tag_fits keeps it within shown_tag. */
+         char  *s    = d->shown_tag;
+         size_t _len = strlen(d->tag);
+         s[0]        = ' ';
+         s[1]        = '[';
+         memcpy(s + 2, d->tag, _len);
+         s          += 2 + _len;
+         if (clash)
+            snprintf(s, sizeof(d->shown_tag) - (size_t)(s - d->shown_tag),
+                  " #%u]", clash_before + 1);
+         else
+         {
+            s[0] = ']';
+            s[1] = '\0';
+         }
+      }
+      tagged |= 1u << port;
+   }
+#ifdef HAVE_MENU
+   /* the menu's rows and frame look for presses only while names are
+    * shared: told as that starts or ends */
+   if (!input_devices_tagged != !tagged)
+   {
+      input_devices_tagged = tagged;
+      menu_driver_pads_alike_changed();
+      return;
+   }
+#endif
+   input_devices_tagged = tagged;
+}
+
+size_t input_config_get_device_tag(unsigned port, bool slot_shown,
+      char *s, size_t len)
+{
+   const char *tag;
+   if (len)
+      *s = '\0';
+   if (port >= MAX_INPUT_DEVICES)
+      return 0;
+   tag = input_driver_st.input_device_info[port].shown_tag;
+   /* " (#2)": a place among those of the name, the slot's number aside */
+   if (!*tag || (slot_shown && tag[1] == '('))
+      return 0;
+   return strlcpy(s, tag, len);
+}
+
 /* TODO/FIXME: This is required by linuxraw_joypad.c
  * and parport_joypad.c. These input drivers should
  * be refactored such that this dubious low-level
@@ -11022,6 +13749,7 @@ void input_config_set_device_name(unsigned port, const char *name)
 
    strlcpy(input_st->input_device_info[port].name, name,
          sizeof(input_st->input_device_info[port].name));
+   input_plays_as_gen++;
    /* another controller: what its triggers rest at is learned anew */
    if (port < MAX_USERS)
    {
@@ -11113,8 +13841,15 @@ void input_config_set_device_display_name(unsigned port, const char *name)
 {
    input_driver_state_t *input_st = &input_driver_st;
    if (name && *name)
-      strlcpy(input_st->input_device_info[port].display_name, name,
-            sizeof(input_st->input_device_info[port].display_name));
+   {
+      input_device_info_t *device = &input_st->input_device_info[port];
+      if (!string_is_equal(device->display_name, name))
+      {
+         strlcpy(device->display_name, name, sizeof(device->display_name));
+         input_plays_as_gen++;
+      }
+      input_config_retag_devices(input_st);
+   }
 }
 
 void input_config_set_device_config_name(unsigned port, const char *name)
@@ -11141,12 +13876,27 @@ void input_config_set_device_phys(unsigned port, const char *phys)
             sizeof(input_st->input_device_info[port].phys));
    else
       input_st->input_device_info[port].phys[0] = '\0';
+   input_config_retag_devices(input_st);
+}
+
+void input_config_set_device_ident(unsigned port, uint32_t ident,
+      const char *tag)
+{
+   input_driver_state_t *input_st          = &input_driver_st;
+   input_st->input_device_info[port].ident = ident;
+   strlcpy(input_st->input_device_info[port].tag, tag ? tag : "",
+         sizeof(input_st->input_device_info[port].tag));
+   input_config_retag_devices(input_st);
 }
 
 void input_config_set_device_vid(unsigned port, uint16_t vid)
 {
-   input_driver_state_t *input_st        = &input_driver_st;
-   input_st->input_device_info[port].vid = vid;
+   input_driver_state_t *input_st = &input_driver_st;
+   if (input_st->input_device_info[port].vid != vid)
+   {
+      input_st->input_device_info[port].vid = vid;
+      input_plays_as_gen++;
+   }
 }
 
 void input_config_set_device_pid(unsigned port, uint16_t pid)
@@ -11171,13 +13921,19 @@ void input_config_clear_device_name(unsigned port)
 {
    input_driver_state_t *input_st = &input_driver_st;
    input_st->input_device_info[port].name[0] = '\0';
+   input_plays_as_gen++;
    input_config_reindex_device_names(input_st);
 }
 
 void input_config_clear_device_display_name(unsigned port)
 {
    input_driver_state_t *input_st = &input_driver_st;
-   input_st->input_device_info[port].display_name[0] = '\0';
+   if (*input_st->input_device_info[port].display_name)
+   {
+      input_st->input_device_info[port].display_name[0] = '\0';
+      input_plays_as_gen++;
+   }
+   input_config_retag_devices(input_st);
 }
 
 void input_config_clear_device_config_name(unsigned port)
@@ -11238,10 +13994,9 @@ void input_config_set_mouse_device(unsigned idx, const char *device,
    info->hidden = hidden;
 }
 
-const char *input_config_get_mouse_device(unsigned idx)
+const input_mouse_info_t *input_config_get_mouse_info(void)
 {
-   return (idx < MAX_INPUT_DEVICES)
-      ? input_driver_st.input_mouse_info[idx].device : "";
+   return input_driver_st.input_mouse_info;
 }
 
 bool input_config_mouse_offered(unsigned idx)
@@ -11269,12 +14024,6 @@ uint16_t input_config_get_mouse_pid(unsigned idx)
 {
    return (idx < MAX_INPUT_DEVICES)
       ? input_driver_st.input_mouse_info[idx].pid : 0;
-}
-
-bool input_config_get_mouse_hidden(unsigned idx)
-{
-   return (idx < MAX_INPUT_DEVICES)
-      && input_driver_st.input_mouse_info[idx].hidden;
 }
 
 void input_config_clear_keyboard_display_names(void)
@@ -11360,11 +14109,15 @@ void input_keyboard_mapping_bits(unsigned mode, unsigned key)
 void config_read_keybinds_conf(void *data)
 {
    unsigned i;
-   config_file_t            *conf = (config_file_t*)data;
-   bool key_store[RETROK_LAST]    = {0};
+   uint32_t named;
+   bool names                  = false;
+   config_file_t *conf         = (config_file_t*)data;
+   bool key_store[RETROK_LAST] = {0};
 
    if (!conf)
       return;
+
+   named = input_config_users_named(conf, &names);
 
    for (i = 0; i < MAX_USERS; i++)
    {
@@ -11372,60 +14125,37 @@ void config_read_keybinds_conf(void *data)
 
       for (j = 0; input_config_bind_map_get_valid(j); j++)
       {
-         char str[NAME_MAX_LENGTH];
-         char prefix[16];
-         const struct input_bind_map *keybind =
-            (const struct input_bind_map*)INPUT_CONFIG_BIND_MAP_GET(j);
+         char key[64];
+         size_t _len = 0;
+         const struct input_bind_map *map = INPUT_CONFIG_BIND_MAP_GET(j);
          /* worked on aside, and written if the file changes it: a
           * user the file says nothing about keeps the shared row */
-         struct retro_keybind now        = input_config_binds[i][j];
-         struct retro_keybind *bind      = &now;
-         bool meta                       = false;
-         const char *btn                 = NULL;
-         struct config_entry_list *entry = NULL;
+         struct retro_keybind now = input_config_binds[i][j];
 
-         if (!bind || !RETRO_KEYBIND_VALID(bind) || !keybind || !keybind->valid)
+         /* The hotkeys are the first user's */
+         if (!RETRO_KEYBIND_VALID(&now) || !map->base || (map->meta && i))
             continue;
-
-         meta                       = keybind->meta;
-         btn                        = keybind->base;
-
-         prefix[0]                  = '\0';
-         input_config_get_prefix(prefix, sizeof(prefix), i, meta);
-
-         if (!*prefix || !btn)
-            continue;
-
-         fill_pathname_join_delim(str, prefix, btn,  '_', sizeof(str));
 
          /* Clear old mapping bit unless just recently set */
-         if (!key_store[RETRO_KEYBIND_KEY(bind)])
-            input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(bind));
+         if (!key_store[RETRO_KEYBIND_KEY(&now)])
+            input_keyboard_mapping_bits(0, RETRO_KEYBIND_KEY(&now));
 
-         entry                      = config_get_entry(conf, str);
-         if (entry && entry->value && *entry->value)
-            RETRO_KEYBIND_SET_KEY(bind,
-                  input_config_translate_str_to_rk(
-                     entry->value, strlen(entry->value)));
+         if (     (named & ((uint32_t)1 << i))
+               && (_len = input_config_bind_key(key, sizeof(key), i, j)))
+         {
+            struct input_bind_label got = { NULL, NULL };
+            input_config_read_bind(conf, key, _len, sizeof(key), &now,
+                  names ? &got : NULL);
+            if (got.joykey || got.joyaxis)
+               input_config_bind_names_take(i, j, &got);
+            if (memcmp(&now, &input_config_binds[i][j], sizeof(now)))
+               *input_config_bind_edit(i, j) = now;
+         }
 
          /* Store new mapping bit and remember it for a while
           * so that next clear leaves the new key alone */
-         input_keyboard_mapping_bits(1, RETRO_KEYBIND_KEY(bind));
-         key_store[RETRO_KEYBIND_KEY(bind)]       = true;
-
-         {
-            /* the names the file gives it, if it gives any */
-            struct input_bind_label got = { NULL, NULL };
-            input_config_parse_joy_button  (str, conf, prefix, btn, bind,
-                  &got);
-            input_config_parse_joy_axis    (str, conf, prefix, btn, bind,
-                  &got);
-            input_config_bind_names_take(i, j, &got);
-         }
-         input_config_parse_mouse_button(str, conf, prefix, btn, bind);
-
-         if (memcmp(&now, &input_config_binds[i][j], sizeof(now)))
-            *input_config_bind_edit(i, j) = now;
+         input_keyboard_mapping_bits(1, RETRO_KEYBIND_KEY(&now));
+         key_store[RETRO_KEYBIND_KEY(&now)] = true;
       }
    }
    /* binds read from a file are binds changed */
@@ -11543,7 +14273,14 @@ void input_driver_init_command(input_driver_state_t *input_st,
          {
             for (i = 0; i < sizeof(raw); i++)
                snprintf(token + 2 * i, 3, "%02x", raw[i]);
+            /* still owed on exit where the save below is refused
+             * (overrides active, no config path) */
             settings->flags |= SETTINGS_FLG_MODIFIED;
+#ifdef HAVE_CONFIGFILE
+            /* now, or a later launch makes another */
+            if (!path_is_empty(RARCH_PATH_CONFIG))
+               config_save_file(path_get(RARCH_PATH_CONFIG));
+#endif
          }
          crypto_memzero(raw, sizeof(raw));
       }
@@ -11632,6 +14369,8 @@ void input_game_focus_free(void)
 }
 
 #ifdef HAVE_OVERLAY
+static bool overlay_editor_suspended;
+
 static void input_overlay_enable_(bool enable)
 {
    settings_t *settings           = config_get_ptr();
@@ -11647,7 +14386,7 @@ static void input_overlay_enable_(bool enable)
    if (!ol)
       return;
 
-   if (enable)
+   if (enable && !overlay_editor_suspended)
    {
       /* Set video interface */
       if (     !video_driver_get_overlay_interface(&ol->iface, &ol->iface_data)
@@ -11821,6 +14560,8 @@ static bool input_overlay_want_hidden(void)
 {
    settings_t *settings = config_get_ptr();
    bool hide            = false;
+   if (overlay_editor_suspended)
+      return true;
 
 #ifdef HAVE_MENU
    if (settings->bools.input_overlay_hide_in_menu)
@@ -11833,33 +14574,51 @@ static bool input_overlay_want_hidden(void)
    return hide;
 }
 
-void input_driver_menu_combo_source_gate(input_bits_t *bits)
+void input_overlay_editor_suspend(bool suspend)
 {
-   unsigned i;
+   if (suspend == overlay_editor_suspended)
+      return;
+   overlay_editor_suspended = suspend;
+   if (suspend)
+   {
+      /* Polling and viewport publication both consume overlay_ptr.
+       * Park the pack with its textures kept, as for hiding in the menu. */
+      if (input_driver_st.overlay_ptr)
+         input_overlay_move_to_cache();
+   }
+   else if (!(runloop_state_get_ptr()->flags & RUNLOOP_FLAG_SHUTDOWN_INITIATED)
+         && config_get_ptr()->bools.input_overlay_enable && !input_overlay_want_hidden())
+      input_overlay_init();
+}
+
+/* The RetroPad buttons of @bits that only the overlay holds, when the
+ * overlay has a menu button of its own: those do not count towards the
+ * menu's combination. Read in place, a word at a time. */
+uint16_t input_overlay_menu_combo_only(const input_bits_t *bits)
+{
    size_t d;
    input_driver_state_t *input_st = &input_driver_st;
    input_overlay_t *ol            = input_st->overlay_ptr;
-   uint16_t only                  = 0;
+   uint16_t only;
 
    if (!ol || !ol->active)
-      return;
+      return 0;
    /* the buttons the overlay alone holds */
-   for (i = 0; i < 16; i++)
-      if (     BIT256_GET_PTR(bits, i)
-            && BIT256_GET(INPUT_OVERLAY_ST(ol)->buttons, i)
-            && !(input_st->system_buttons_not_overlay & (1u << i)))
-         only |= (uint16_t)(1u << i);
+   only = (uint16_t)(bits->data[0]
+         & INPUT_OVERLAY_ST(ol)->buttons.data[0]
+         & ~(uint32_t)input_st->system_buttons_not_overlay);
    if (!only)
-      return;
+      return 0;
    /* (looked for only now, with such a button held) */
    for (d = 0; d < ol->active->size; d++)
       if (BIT256_GET(ol->active->descs[d].button_mask, RARCH_MENU_TOGGLE))
-         break;
-   if (d == ol->active->size)
-      return;
-   for (i = 0; i < 16; i++)
-      if (only & (1u << i))
-         BIT256_CLEAR_PTR(bits, i);
+         return only;
+   return 0;
+}
+
+void input_driver_menu_combo_source_gate(input_bits_t *bits)
+{
+   bits->data[0] &= ~(uint32_t)input_overlay_menu_combo_only(bits);
 }
 
 void input_overlay_check_mouse_cursor(void)
@@ -11877,54 +14636,64 @@ void input_overlay_check_mouse_cursor(void)
 }
 
 static void input_overlay_loaded_move_images(input_overlay_t *ol,
-      struct string_list *image_list, struct string_list *anim_list)
+      struct overlay_loaded_image *image_list)
 {
    size_t i;
+#ifdef HAVE_RPNG
+   size_t image_count = ol->num_images;
+   bool animated = false;
+#endif
 
    ol->images = (struct texture_image**)malloc(ol->num_images * sizeof(struct texture_image *));
 
    if (!ol->images)
    {
       for (i = 0; i < ol->num_images; i++)
-         image_texture_free((struct texture_image*)image_list->elems[i].attr.p);
+         image_texture_free(image_list[i].image);
       ol->num_images = 0;
       RARCH_ERR("[Overlay] Couldn't allocate images array.\n");
    }
 
    for (i = 0; i < ol->num_images; i++)
-      ol->images[i] = (struct texture_image*)image_list->elems[i].attr.p;
+   {
+      ol->images[i] = image_list[i].image;
+#ifdef HAVE_RPNG
+      if (image_list[i].anim.data)
+         animated = true;
+#endif
+   }
 
 #ifdef HAVE_RPNG
    /* The animated images' file bytes, and a stream over each: the
     * pack owns both from here, and frees them with the images. A
     * pack with no animation allocates nothing. */
-   if (anim_list && anim_list->size >= ol->num_images)
    {
-      size_t animated = 0;
-      for (i = 0; i < ol->num_images; i++)
-         if (anim_list->elems[i].attr.p)
-            animated++;
-      if (     animated
-            && (ol->anim_data    = (void**)calloc(ol->num_images, sizeof(void*)))
-            && (ol->anim_len     = (size_t*)calloc(ol->num_images, sizeof(size_t)))
-            && (ol->anim_stream  = (void**)calloc(ol->num_images, sizeof(void*)))
-            && (ol->anim_player  = (void**)calloc(ol->num_images, sizeof(void*)))
-            && (ol->anim_resend  = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame  = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame_pressed = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame_cur     = (uint8_t*)calloc(ol->num_images, sizeof(uint8_t)))
-            && (ol->anim_2frame_pix     = (uint32_t**)calloc(ol->num_images, sizeof(uint32_t*))))
+      if (ol->images && !animated)
+         return;
+      if (     ol->images
+            && (ol->anim_data = (void**)calloc(ol->num_images,
+                  3 * sizeof(void*) + sizeof(uint32_t*) + 4 * sizeof(uint8_t))))
       {
+         /* Keep the pointer arrays together before the byte arrays. */
+         size_t n = ol->num_images;
+         ol->anim_stream         = ol->anim_data + n;
+         ol->anim_player         = ol->anim_stream + n;
+         ol->anim_2frame_pix     = (uint32_t**)(ol->anim_player + n);
+         ol->anim_resend         = (uint8_t*)(ol->anim_2frame_pix + n);
+         ol->anim_2frame         = ol->anim_resend + n;
+         ol->anim_2frame_pressed = ol->anim_2frame + n;
+         ol->anim_2frame_cur     = ol->anim_2frame_pressed + n;
+
          for (i = 0; i < ol->num_images; i++)
          {
             overlay_anim_src_t *src =
-               (overlay_anim_src_t*)anim_list->elems[i].attr.p;
-            if (!src)
+               &image_list[i].anim;
+            if (!src->data)
                continue;
             ol->anim_data[i]   = src->data;
-            ol->anim_len[i]    = src->len;
+            src->data          = NULL;
             ol->anim_stream[i] = rpng_apng_stream_open(
-                  (const uint8_t*)src->data, src->len);
+                  (const uint8_t*)ol->anim_data[i], src->len);
             if (ol->anim_stream[i])
             {
                rpng_apng_stream_t *st = (rpng_apng_stream_t*)ol->anim_stream[i];
@@ -11937,7 +14706,10 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
                /* A two-frame APNG is an unpressed/pressed pair. Both
                 * frames are composed here, once: the second depends
                 * on the first, so composing on demand would decode
-                * both on every press. Anything that goes wrong leaves
+                * both on every press. Where every frame replaces the
+                * canvas the stream decodes each straight into its
+                * place in the stack. A pair needs neither the stream
+                * nor the file again; anything that goes wrong leaves
                 * it an ordinary looping animation. */
                if (     num_frames == 2
                      && w == ol->images[i]->width
@@ -11946,39 +14718,87 @@ static void input_overlay_loaded_move_images(input_overlay_t *ol,
                   size_t frame_len = (size_t)w * h;
                   uint32_t *pix    = (uint32_t*)malloc((size_t)w
                         * INPUT_OVERLAY_2FRAME_ROWS(h) * sizeof(uint32_t));
+                  /* stacked: the frame, its last row, the next
+                   * frame's first row, the next frame */
+                  uint32_t *next   = pix ? pix + frame_len + 2 * w : NULL;
                   const uint32_t *frame;
                   int duration_ms  = 0;
 
+                  if (pix)
+                     rpng_apng_stream_set_output_stride(st, pix, w);
                   if (     pix
                         && (frame = rpng_apng_stream_next(st, &duration_ms)))
                   {
-                     /* stacked: the frame, its last row, the next
-                      * frame's first row, the next frame */
-                     memcpy(pix, frame, frame_len * sizeof(uint32_t));
-                     memcpy(pix + frame_len, frame + frame_len - w,
-                           w * sizeof(uint32_t));
+                     if (frame != pix)
+                        memcpy(pix, frame, frame_len * sizeof(uint32_t));
+                     rpng_apng_stream_set_output_stride(st, next, w);
                      if ((frame = rpng_apng_stream_next(st, &duration_ms)))
                      {
-                        memcpy(pix + frame_len + w, frame,
+                        if (frame != next)
+                           memcpy(next, frame, frame_len * sizeof(uint32_t));
+                        /* the shared rows, from within the stack */
+                        memmove(pix + frame_len, pix + frame_len - w,
                               w * sizeof(uint32_t));
-                        memcpy(pix + frame_len + 2 * w, frame,
-                              frame_len * sizeof(uint32_t));
+                        memmove(pix + frame_len + w, next,
+                              w * sizeof(uint32_t));
                         ol->anim_2frame_pix[i] = pix;
                         ol->anim_2frame[i]     = INPUT_OVERLAY_2FRAME_PAIR;
                         pix                    = NULL;
                      }
                   }
                   free(pix);
-                  rpng_apng_stream_rewind(st);
+                  if (ol->anim_2frame[i])
+                  {
+                     rpng_apng_stream_close(st);
+                     free(ol->anim_data[i]);
+                     ol->anim_stream[i] = NULL;
+                     ol->anim_data[i]   = NULL;
+                  }
+                  else
+                  {
+                     rpng_apng_stream_set_output_stride(st, NULL, 0);
+                     rpng_apng_stream_rewind(st);
+                  }
                }
+               ol->flags |= ol->anim_2frame[i]
+                     ? INPUT_OVERLAY_HAS_PAIRS : INPUT_OVERLAY_HAS_LOOPS;
             }
          }
+         return;
       }
    }
-   if (anim_list)
-      for (i = 0; i < anim_list->size; i++)
-         free(anim_list->elems[i].attr.p);
+
+   /* Allocation failed before the file bytes could transfer. */
+   for (i = 0; i < image_count; i++)
+   {
+      free(image_list[i].anim.data);
+   }
 #endif
+}
+
+/* A second save or reset can supersede an in-flight load of the same
+ * path. A load started before that reload cannot install its textures. */
+static uintptr_t input_overlay_load_generation;
+
+static void input_overlay_discard_load(overlay_task_data_t *data)
+{
+   size_t i;
+   if (data->image_list)
+   {
+      for (i = 0; i < data->image_count; i++)
+      {
+         image_texture_free(data->image_list[i].image);
+         free(data->image_list[i].anim.data);
+      }
+      free(data->image_list);
+      data->image_list = NULL;
+   }
+   for (i = 0; i < data->size; i++)
+      input_overlay_free_overlay(&data->overlays[i]);
+   free(data->overlays);
+   free(data->overlay_path);
+   config_file_free(data->editable_conf);
+   free(data);
 }
 
 /* task_data = overlay_task_data_t* */
@@ -11987,6 +14807,7 @@ static void input_overlay_loaded(retro_task_t *task,
 {
 #ifdef HAVE_MENU
    uint16_t overlay_types;
+   bool is_osk;
 #endif
    overlay_task_data_t  *data     = (overlay_task_data_t*)task_data;
    input_overlay_t      *ol       = NULL;
@@ -11994,63 +14815,28 @@ static void input_overlay_loaded(retro_task_t *task,
    bool enable_overlay            = !input_overlay_want_hidden()
          && config_get_ptr()->bools.input_overlay_enable;
 
-   if (err)
-      return;
-
-   /* NULL-check task_data: the task producer (task_overlay_handler
-    * in tasks/task_overlay.c) can legitimately fail its data
-    * alloc under OOM and pass NULL here; data->overlays below
-    * would NULL-deref.  Nothing useful to do with a NULL payload
-    * so bail cleanly. */
    if (!data)
       return;
-
-   ol              = (input_overlay_t*)calloc(1, sizeof(*ol));
-   /* NULL-check the ol calloc: the field writes below NULL-deref
-    * on OOM.  Task_data ownership transferred to us by the
-    * retro_task framework via task_set_data - we must tear it
-    * down cleanly.  image_list entries each have a heap
-    * texture_image* in elems[i].attr.p that move_images would
-    * normally transfer into ol->images; since ol doesn't exist,
-    * free each texture explicitly before string_list_free
-    * (string_list_free only frees the list struct and its
-    * entries' .data strings, not their .attr.p attachments). */
-   if (!ol)
+   if (err || (uintptr_t)user_data != input_overlay_load_generation
+         || !(ol = (input_overlay_t*)calloc(1, sizeof(*ol))))
    {
-      if (data->image_list)
-      {
-         size_t i;
-         for (i = 0; i < data->image_list->size; i++)
-            image_texture_free((struct texture_image*)data->image_list->elems[i].attr.p);
-         string_list_free(data->image_list);
-      }
-      if (data->anim_list)
-      {
-         size_t i;
-         for (i = 0; i < data->anim_list->size; i++)
-         {
-            overlay_anim_src_t *src =
-               (overlay_anim_src_t*)data->anim_list->elems[i].attr.p;
-            if (src)
-               free(src->data);
-            free(src);
-         }
-         string_list_free(data->anim_list);
-      }
-      free(data);
+      input_overlay_discard_load(data);
       return;
    }
    ol->overlays    = data->overlays;
    ol->size        = data->size;
    ol->active      = data->active;
    ol->path        = data->overlay_path;
-   ol->num_images  = data->image_list->size;
+   ol->editable_conf = data->editable_conf;
+   ol->num_images  = data->image_count;
    ol->next_index  = (unsigned)((ol->index + 1) % ol->size);
    ol->flags      |= INPUT_OVERLAY_ALIVE;
    if (data->flags & OVERLAY_LOADER_IS_OSK)
       ol->flags   |= INPUT_OVERLAY_IS_OSK;
    if (data->flags & OVERLAY_LOADER_HAS_LEDS)
       ol->flags   |= INPUT_OVERLAY_HAS_LEDS;
+   if (data->flags & OVERLAY_LOADER_NO_ANIM)
+      ol->flags   |= INPUT_OVERLAY_NO_ANIM;
 
    /* One block for the sent alphas and the pass's scratch, sized for
     * the page with the most images. Without it every alpha is set
@@ -12069,13 +14855,13 @@ static void input_overlay_loaded(retro_task_t *task,
    }
 #ifdef HAVE_MENU
    overlay_types   = data->overlay_types;
+   is_osk          = (ol->flags & INPUT_OVERLAY_IS_OSK) != 0;
 #endif
 
    if (ol->num_images > 0)
-      input_overlay_loaded_move_images(ol, data->image_list, data->anim_list);
-   string_list_free(data->image_list);
-   if (data->anim_list)
-      string_list_free(data->anim_list);
+      input_overlay_loaded_move_images(ol, data->image_list);
+   free(data->image_list);
+   data->image_list = NULL;
 
    free(data);
 
@@ -12120,7 +14906,7 @@ static void input_overlay_loaded(retro_task_t *task,
 
 #ifdef HAVE_MENU
    /* Update menu entries if this is the main overlay */
-   if (!(ol->flags & INPUT_OVERLAY_IS_OSK))
+   if (!is_osk)
    {
       struct menu_state *menu_st = menu_state_get_ptr();
 
@@ -12188,11 +14974,16 @@ static const char *input_overlay_path(bool want_osk)
    core_info_get_current_core(&core_info);
    if (core_info)
    {
-      if (core_info->databases_list && core_info->databases_list->size == 1)
+      size_t name_len;
+      const char *name = core_info_first_database(core_info, true, &name_len);
+      if (name)
       {
-         fill_pathname_join_special_ext(system_overlay_path,
-               overlay_directory, SYSTEM_OVERLAY_DIR, core_info->databases_list->elems[0].data, ".cfg",
+         size_t used = fill_pathname_join_special_ext(system_overlay_path,
+               overlay_directory, SYSTEM_OVERLAY_DIR, "", "",
                sizeof(system_overlay_path));
+         core_info_copy_token(system_overlay_path + used,
+               sizeof(system_overlay_path) - used, name, name_len);
+         strlcat(system_overlay_path, ".cfg", sizeof(system_overlay_path));
          if (path_is_valid(system_overlay_path))
             return system_overlay_path;
       }
@@ -12234,8 +15025,13 @@ void input_overlay_init(void)
          && *settings->paths.path_osk_overlay;
    const char *path_overlay       = input_overlay_path(want_osk);
    bool want_hidden               = input_overlay_want_hidden();
+   /* A pack loaded under the other animation setting is reloaded */
+   uint16_t no_anim               =
+         settings->bools.input_overlay_allow_animated_images
+         ? 0 : INPUT_OVERLAY_NO_ANIM;
    bool overlay_shown             = ol
          && (ol->flags & INPUT_OVERLAY_ENABLE)
+         && (ol->flags & INPUT_OVERLAY_NO_ANIM) == no_anim
          && string_is_equal(path_overlay, ol->path);
    /* A cached pack is reusable only while it still has something to
     * upload from: the pixels are released once they are on the GPU,
@@ -12243,6 +15039,7 @@ void input_overlay_init(void)
     * from its path instead. */
    bool overlay_cached            = ol_cache
          && (ol_cache->flags & INPUT_OVERLAY_ALIVE)
+         && (ol_cache->flags & INPUT_OVERLAY_NO_ANIM) == no_anim
          && string_is_equal(path_overlay, ol_cache->path)
          && input_overlay_has_source(ol_cache);
    bool overlay_hidden            = !ol && overlay_cached;
@@ -12272,10 +15069,19 @@ void input_overlay_init(void)
    else
       input_overlay_deinit();
 
-   /* Start task */
-   task_push_overlay_load_default(
-         input_overlay_loaded, path_overlay, want_osk, NULL);
+   task_push_overlay_load_default(input_overlay_loaded, path_overlay,
+            (want_osk ? OVERLAY_LOADER_IS_OSK : 0)
+          | (no_anim  ? OVERLAY_LOADER_NO_ANIM : 0),
+            (void*)input_overlay_load_generation);
 }
+
+void input_overlay_reload_preset(void)
+{
+   input_overlay_deinit();
+   input_overlay_load_generation++;
+   input_overlay_init();
+}
+
 #endif
 
 void input_pad_connect(unsigned port, input_device_driver_t *driver)
@@ -12358,6 +15164,11 @@ static unsigned input_pad_buttons_other_sources(
       held |= (unsigned)(input_st->remote_st_ptr.buttons[0] & 0xffff);
 #endif
 
+#if defined(HAVE_MENU) && defined(HAVE_CORE_SIGNATURES)
+   if (held && menu_core_warning_user_only())
+      held = 0;
+#endif
+
    input_st->system_buttons_not_overlay |= (uint16_t)held;
 
 #ifdef HAVE_OVERLAY
@@ -12368,6 +15179,115 @@ static unsigned input_pad_buttons_other_sources(
    return held;
 }
 
+/* User @user's controller, read with another user's binds. */
+static void input_user_joypad_info(rarch_joypad_info_t *info,
+      unsigned user, float axis_threshold)
+{
+   info->axis_threshold = axis_threshold;
+   info->joy_idx        = config_get_ptr()->uints.input_joypad_index[user];
+   if (info->joy_idx >= MAX_USERS)
+      info->joy_idx     = 0;
+   info->auto_binds     = input_autoconf_binds[info->joy_idx];
+}
+
+/* A hotkey's button and axis on a controller sharing the hotkeys' core
+ * port, by user: its own, then its profile's, never the set's. Made
+ * when a bind changes. */
+typedef struct
+{
+   unsigned gen;                      /* the change count + 1 it was made at */
+   const struct retro_keybind *autob; /* the sharer's profile it was made for */
+   uint32_t has_pad[(RARCH_BIND_LIST_END + 31) / 32];
+   uint32_t axis[RARCH_BIND_LIST_END - RARCH_FIRST_META_KEY];
+   uint16_t key[RARCH_BIND_LIST_END - RARCH_FIRST_META_KEY];
+} input_share_hot_t;
+
+static input_share_hot_t input_share_hot[MAX_USERS];
+
+INPUT_NOINLINE static void input_share_hot_make(unsigned user,
+      const struct retro_keybind *autob, unsigned gen)
+{
+   unsigned i;
+   input_share_hot_t *t = &input_share_hot[user];
+   unsigned idx         = config_get_ptr()->uints.input_joypad_index[user];
+
+   if (idx >= MAX_USERS)
+      idx = 0;
+   memset(t->has_pad, 0, sizeof(t->has_pad));
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   {
+      uint16_t key  = NO_BTN;
+      uint32_t axis = AXIS_NONE;
+      uint16_t own_key;
+      uint32_t own_axis;
+      if (RETRO_KEYBIND_VALID(&input_config_binds[0][i]))
+      {
+         key  = autob[i].joykey;
+         axis = autob[i].joyaxis;
+      }
+      /* the sharer's own first */
+      input_config_plays_as_hotkey(idx, i, &own_key, &own_axis);
+      if (own_key != NO_BTN)
+         key  = own_key;
+      if (own_axis != AXIS_NONE)
+         axis = own_axis;
+      t->key[i - RARCH_FIRST_META_KEY]  = key;
+      t->axis[i - RARCH_FIRST_META_KEY] = axis;
+      if (key != NO_BTN || axis != AXIS_NONE)
+         t->has_pad[i >> 5] |= (1u << (i & 31));
+   }
+   t->autob = autob;
+   t->gen   = gen;
+}
+
+/* User @user's, read by its profile @autob. */
+static INLINE const input_share_hot_t *input_share_hot_get(unsigned user,
+      const struct retro_keybind *autob)
+{
+   input_share_hot_t *t = &input_share_hot[user];
+   if (!t->gen || t->autob != autob)
+   {
+      unsigned gen = input_config_binds_generation() + 1;
+      input_share_hot_make(user, autob, gen);
+      if (input_config_binds_generation() + 1 != gen)
+         t->gen = 0;
+   }
+   return t;
+}
+
+/* Hotkey @id on user @user's controller (@info): its button or axis. */
+static bool input_hotkey_share_pad(const input_device_driver_t *joypad,
+      rarch_joypad_info_t *info, unsigned user, unsigned id)
+{
+   const input_share_hot_t *t = input_share_hot_get(user,
+         info->auto_binds);
+   uint16_t key               = t->key[id - RARCH_FIRST_META_KEY];
+   uint32_t axis              = t->axis[id - RARCH_FIRST_META_KEY];
+
+   if (!joypad)
+      return false;
+   if (key != NO_BTN && joypad->button(info->joy_idx, key))
+      return true;
+   return axis != AXIS_NONE
+      && ((float)abs(joypad->axis(info->joy_idx, axis)) * INV_0x8000)
+         > info->axis_threshold;
+}
+
+/* Hotkey @id on user @user's controller (@info): its button and axis
+ * there; Hotkey Enable also on hotkey port @port's keys and mouse. The
+ * other keys and mouse buttons are the hotkey port's alone. */
+static bool input_hotkey_share_read(input_driver_state_t *input_st,
+      const input_device_driver_t *joypad, rarch_joypad_info_t *info,
+      const retro_keybind_set *binds, bool kb_blocked, unsigned port,
+      unsigned user, unsigned id)
+{
+   return input_hotkey_share_pad(joypad, info, user, id)
+      || (id == RARCH_ENABLE_HOTKEY
+         && input_state_wrap(input_st->current_driver,
+            input_st->current_data, NULL, info, binds, kb_blocked,
+            port, RETRO_DEVICE_JOYPAD, 0, id) != 0);
+}
+
 /* By bind: what something could be holding this frame. A bind is in it
  * if its key is down, if a mouse button or a pad may be behind it, or
  * if the overlay holds it; a bind that is not is held by nothing, and
@@ -12376,7 +15296,8 @@ static unsigned input_pad_buttons_other_sources(
  * frontend's to know (a driver that does not give it its keys) or a
  * command interface is open, whose presses are not kept as bits. */
 static void input_hotkeys_maybe_held(input_driver_state_t *input_st,
-      unsigned port, const rarch_joypad_info_t *joypad_info, uint32_t *maybe)
+      unsigned port, const rarch_joypad_info_t *joypad_info, uint32_t share,
+      uint32_t *maybe)
 {
    unsigned w;
    const unsigned words          = (RARCH_BIND_LIST_END + 31) / 32;
@@ -12419,6 +15340,17 @@ static void input_hotkeys_maybe_held(input_driver_state_t *input_st,
       if (input_st->overlay_ptr)
          maybe[w] |= INPUT_OVERLAY_ST(input_st->overlay_ptr)->buttons.data[w];
 #endif
+   }
+   /* what the controllers sharing the port have behind them */
+   for (; share; share &= share - 1)
+   {
+      rarch_joypad_info_t info;
+      const input_share_hot_t *t;
+      unsigned user = (unsigned)compat_ctz(share);
+      input_user_joypad_info(&info, user, 0.0f);
+      t             = input_share_hot_get(user, info.auto_binds);
+      for (w = 0; w < words; w++)
+         maybe[w] |= t->has_pad[w];
    }
    maybe[RARCH_MENU_TOGGLE >> 5] |= (1u << (RARCH_MENU_TOGGLE & 31));
 #ifdef HAVE_OPENXR
@@ -12473,12 +15405,35 @@ typedef struct
    const input_device_driver_t *joypad;
    rarch_joypad_info_t *joypad_info;
    unsigned port;
+   unsigned user;             /* a sharer's controller; MAX_USERS: the port's */
    uint8_t mode;              /* 0: none blocked, 1: all, 2: one by one */
    int8_t  enable_blocked;    /* the enabler's own answer; -1 not asked yet */
    bool    libretro_hotkey_set;
    bool    keyboard_hotkey_set;
    bool    is_menu;
 } input_hotkey_block_t;
+
+/* Hotkeys use the driver's global key report. A direct keyboard read
+ * may instead belong to the port's assigned keyboard (Raw Input), so
+ * using it to identify a hotkey's source can block a key already held
+ * in the global report when only the controller has Hotkey Enable. */
+static bool input_hotkey_key_pressed(input_hotkey_block_t *b, unsigned i,
+      bool keyboard_mapping_blocked)
+{
+   input_driver_t *input = b->input_st->current_driver;
+   if (keyboard_mapping_blocked)
+      return false;
+   if (input && input->keys_down && b->port < MAX_USERS)
+   {
+      const input_port_keys_t *k = input_port_keys_get(input,
+            b->input_st->current_data, b->port);
+      return (k->key_down[i >> 5] & (1u << (i & 31))) != 0;
+   }
+   return input_state_wrap(input, b->input_st->current_data,
+         b->joypad, b->joypad_info, b->binds, false, b->port,
+         RETRO_DEVICE_KEYBOARD, 0,
+         input_hotkey_set.key[i - RARCH_FIRST_META_KEY]) != 0;
+}
 
 /* Called for a hotkey already known to be down. Only independent
  * sources need another read; shared inputs cannot cancel the chord. */
@@ -12513,9 +15468,7 @@ static bool input_hotkey_uses_enable(input_hotkey_block_t *b,
                * INV_0x8000 > b->joypad_info->axis_threshold)
       return false;
    if (!keyboard_mapping_blocked && key != RETROK_UNKNOWN && !shared_key
-         && input_state_wrap(b->input_st->current_driver,
-               b->input_st->current_data, b->joypad, b->joypad_info,
-               b->binds, false, b->port, RETRO_DEVICE_KEYBOARD, 0, key))
+         && input_hotkey_key_pressed(b, i, keyboard_mapping_blocked))
       return false;
    if (has_mouse && !shared_mouse
          && input_state_wrap(b->input_st->current_driver,
@@ -12523,6 +15476,48 @@ static bool input_hotkey_uses_enable(input_hotkey_block_t *b,
                b->binds, false, b->port, RETRO_DEVICE_MOUSE, 0, mbutton))
       return false;
    return true;
+}
+
+/* As input_hotkey_uses_enable(), for hotkey @i pressed only on the
+ * sharers in @pressed: by each one's own button and axis. */
+static bool input_share_uses_enable(const input_hotkey_block_t *b,
+      uint32_t pressed, unsigned i)
+{
+   const unsigned h = i - RARCH_FIRST_META_KEY;
+   const unsigned e = RARCH_ENABLE_HOTKEY - RARCH_FIRST_META_KEY;
+   for (; pressed; pressed &= pressed - 1)
+   {
+      rarch_joypad_info_t info;
+      const input_share_hot_t *t;
+      bool shared_pad, shared_axis;
+      unsigned user = (unsigned)compat_ctz(pressed);
+      input_user_joypad_info(&info, user, b->joypad_info->axis_threshold);
+      t           = input_share_hot_get(user, info.auto_binds);
+      shared_pad  = t->key[h]  != NO_BTN    && t->key[h]  == t->key[e];
+      shared_axis = t->axis[h] != AXIS_NONE && t->axis[h] == t->axis[e];
+      if (!shared_pad && !shared_axis)
+         return false;
+      if (     b->joypad && t->key[h] != NO_BTN && !shared_pad
+            && b->joypad->button(info.joy_idx, t->key[h]))
+         return false;
+      if (     b->joypad && t->axis[h] != AXIS_NONE && !shared_axis
+            && (float)abs(b->joypad->axis(info.joy_idx, t->axis[h]))
+                  * INV_0x8000 > info.axis_threshold)
+         return false;
+   }
+   return true;
+}
+
+/* Hotkey @i, read on @b's controller. */
+static bool input_hotkey_block_pad(const input_hotkey_block_t *b,
+      bool kb_blocked, unsigned i)
+{
+   if (b->user < MAX_USERS)
+      return input_hotkey_share_read(b->input_st, b->joypad,
+            b->joypad_info, b->binds, kb_blocked, b->port, b->user, i);
+   return input_state_wrap(b->input_st->current_driver,
+         b->input_st->current_data, b->joypad, b->joypad_info, b->binds,
+         kb_blocked, b->port, RETRO_DEVICE_JOYPAD, 0, i) != 0;
 }
 
 /* Whether hotkey @i is blocked, for one that is pressed.
@@ -12539,10 +15534,6 @@ static bool input_hotkey_uses_enable(input_hotkey_block_t *b,
 static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
 {
    bool blocked                             = false;
-   const retro_keybind_set *binds           = b->binds;
-   const input_device_driver_t *joypad      = b->joypad;
-   rarch_joypad_info_t *joypad_info         = b->joypad_info;
-   unsigned port                            = b->port;
 
    if (b->mode)
    {
@@ -12563,15 +15554,8 @@ static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
          if (INPUT_HOT_BIT(input_hotkey_set.own_pad, i))
          {
             /* Allow blocking if keyboard hotkey is pressed */
-            if (input_state_wrap(
-                  b->input_st->current_driver,
-                  b->input_st->current_data,
-                  joypad,
-                  joypad_info,
-                  binds,
-                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
-                  port, RETRO_DEVICE_KEYBOARD, 0,
-                  input_hotkey_set.key[i - RARCH_FIRST_META_KEY]))
+            if (input_hotkey_key_pressed(b, i,
+                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED)))
             {
                keyboard_hotkey_pressed = true;
 
@@ -12580,15 +15564,8 @@ static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
             }
 
             /* Deny blocking if joypad hotkey is pressed */
-            if (input_state_wrap(
-                  b->input_st->current_driver,
-                  b->input_st->current_data,
-                  joypad,
-                  joypad_info,
-                  binds,
-                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
-                  port, RETRO_DEVICE_JOYPAD, 0,
-                  i))
+            if (input_hotkey_block_pad(b,
+                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED), i))
             {
                libretro_hotkey_pressed = true;
 
@@ -12605,15 +15582,8 @@ static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
          if (input_hotkey_set.key[i - RARCH_FIRST_META_KEY] != RETROK_UNKNOWN)
          {
             /* Deny blocking if keyboard hotkey is pressed */
-            if (input_state_wrap(
-                  b->input_st->current_driver,
-                  b->input_st->current_data,
-                  joypad,
-                  joypad_info,
-                  binds,
-                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
-                  port, RETRO_DEVICE_KEYBOARD, 0,
-                  input_hotkey_set.key[i - RARCH_FIRST_META_KEY]))
+            if (input_hotkey_key_pressed(b, i,
+                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED)))
             {
                keyboard_hotkey_pressed = true;
 
@@ -12623,15 +15593,8 @@ static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
             }
 
             /* Allow blocking if joypad hotkey is pressed */
-            if (input_state_wrap(
-                  b->input_st->current_driver,
-                  b->input_st->current_data,
-                  joypad,
-                  joypad_info,
-                  binds,
-                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
-                  port, RETRO_DEVICE_JOYPAD, 0,
-                  i))
+            if (input_hotkey_block_pad(b,
+                  !!(b->input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED), i))
             {
                /* Only block if keyboard is not pressed */
                if (!keyboard_hotkey_pressed)
@@ -12653,15 +15616,7 @@ static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
             enabler_open = !b->enable_blocked;
          }
          if (     enabler_open
-               && input_state_wrap(
-                  b->input_st->current_driver,
-                  b->input_st->current_data,
-                  joypad,
-                  joypad_info,
-                  binds,
-                  true,
-                  port, RETRO_DEVICE_JOYPAD, 0,
-                  i))
+               && input_hotkey_block_pad(b, true, i))
             blocked = false;
       }
    }
@@ -12673,6 +15628,107 @@ static bool input_hotkey_blocked(input_hotkey_block_t *b, unsigned i)
       blocked = false;
 
    return blocked;
+}
+
+/* Of the users in @share, those whose controller holds hotkey @id
+ * (Hotkey Enable: or hotkey port @port's keys or mouse do). */
+static uint32_t input_hotkey_shared_held(input_driver_state_t *input_st,
+      const input_device_driver_t *joypad, const retro_keybind_set *binds,
+      float axis_threshold, unsigned port, uint32_t share, unsigned id,
+      bool kb_blocked)
+{
+   uint32_t held = 0;
+   for (; share; share &= share - 1)
+   {
+      rarch_joypad_info_t info;
+      unsigned user = (unsigned)compat_ctz(share);
+      input_user_joypad_info(&info, user, axis_threshold);
+      if (input_hotkey_share_read(input_st, joypad, &info, binds,
+               kb_blocked, port, user, id))
+         held |= 1U << user;
+   }
+   return held;
+}
+
+/* Of the users in @share, those holding Hotkey Enable on their own
+ * controller, not on the keyboard. */
+static uint32_t input_hotkey_shared_pad_enabled(
+      const input_device_driver_t *joypad, float axis_threshold,
+      uint32_t share)
+{
+   uint32_t held = 0;
+   for (; share; share &= share - 1)
+   {
+      rarch_joypad_info_t info;
+      unsigned user = (unsigned)compat_ctz(share);
+      input_user_joypad_info(&info, user, axis_threshold);
+      if (input_hotkey_share_pad(joypad, &info, user, RARCH_ENABLE_HOTKEY))
+         held |= 1U << user;
+   }
+   return held;
+}
+
+/* Of @users, those whose own RetroPad holds nothing. */
+static uint32_t input_users_pad_idle(input_driver_state_t *input_st,
+      const input_device_driver_t *joypad, const retro_keybind_set *binds,
+      float axis_threshold, uint32_t users, bool kb_blocked)
+{
+   uint32_t idle = users;
+   for (; users; users &= users - 1)
+   {
+      rarch_joypad_info_t info;
+      unsigned user = (unsigned)compat_ctz(users);
+      input_user_joypad_info(&info, user, axis_threshold);
+      if (input_state_wrap(input_st->current_driver,
+               input_st->current_data, joypad, &info, binds, kb_blocked,
+               user, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK)
+            & 0xffff)
+         idle &= ~(1U << user);
+   }
+   return idle;
+}
+
+/* Of the users in @share, those whose controller has a Hotkey Enable
+ * of its own: its bind or its profile's. */
+static uint32_t input_share_enablers(uint32_t share)
+{
+   uint32_t has = 0;
+   for (; share; share &= share - 1)
+   {
+      rarch_joypad_info_t info;
+      const input_share_hot_t *t;
+      unsigned user = (unsigned)compat_ctz(share);
+      input_user_joypad_info(&info, user, 0.0f);
+      t             = input_share_hot_get(user, info.auto_binds);
+      if (     t->key[RARCH_ENABLE_HOTKEY - RARCH_FIRST_META_KEY]  != NO_BTN
+            || t->axis[RARCH_ENABLE_HOTKEY - RARCH_FIRST_META_KEY] != AXIS_NONE)
+         has |= 1U << user;
+   }
+   return has;
+}
+
+/* Whether hotkey @i, pressed on the controllers in @pressed, gets past
+ * any of their own Hotkey Enables: @open holds those it does not block;
+ * the rest, which have one (@enablers), go by it and the keyboard's. */
+static bool input_hotkey_shared_passes(const input_hotkey_block_t *blk,
+      uint32_t pressed, uint32_t open, uint32_t enablers, unsigned i)
+{
+   for (; pressed; pressed &= pressed - 1)
+   {
+      rarch_joypad_info_t info;
+      input_hotkey_block_t b = *blk;
+      unsigned user          = (unsigned)compat_ctz(pressed);
+      input_user_joypad_info(&info, user, blk->joypad_info->axis_threshold);
+      b.joypad_info          = &info;
+      b.user                 = user;
+      b.enable_blocked       = -1;
+      b.libretro_hotkey_set  = ((enablers >> user) & 1) != 0;
+      b.mode                 = ((open >> user) & 1) ? 0
+         : (b.libretro_hotkey_set && b.keyboard_hotkey_set) ? 1 : 2;
+      if (!input_hotkey_blocked(&b, i))
+         return true;
+   }
+   return false;
 }
 
 /**
@@ -12788,6 +15844,7 @@ void input_binds_kept_invalidate(void)
    {
       input_port_pads[port].gen     = 0;
       input_port_hotkeys[port].gen  = 0;
+      input_share_hot[port].gen     = 0;
    }
 }
 
@@ -12854,7 +15911,7 @@ INPUT_NOINLINE static void input_hotkey_set_make(unsigned port)
  * entry reaches is down while the entry's sources are; a command is
  * given once, when they go down, after the frame's input has been
  * gone through. With no entry there is one test a frame. */
-#define INPUT_ENTRIES_MAX 16
+#define INPUT_ENTRIES_MAX INPUT_ENTRY_ROWS
 
 enum
 {
@@ -12886,6 +15943,7 @@ static struct
    uint8_t  count;
    uint8_t  key_count;
    uint8_t  command_count;
+   uint8_t slots[INPUT_ENTRIES_MAX]; /* one-based entry index per menu row */
 } input_entries;
 
 /* The commands an entry can reach: ones that have no hotkey and need
@@ -12939,6 +15997,7 @@ void input_entries_clear(void)
    input_entry_capture.number  = 0;
    input_entries.work          = 0;
    input_entries.count         = 0;
+   memset(input_entries.slots, 0, sizeof(input_entries.slots));
    input_entries.key_count     = 0;
    input_entries.command_count = 0;
    input_entries.on            = 0;
@@ -12951,8 +16010,8 @@ unsigned input_entries_count(void)
 }
 
 /* One word of an entry, between @s and @end with the spaces at its
- * ends left off, copied into @out. */
-static bool input_entry_word(const char *s, const char *end,
+ * ends left off, copied into @out. Return the length or zero on failure. */
+static size_t input_entry_word(const char *s, const char *end,
       char *out, size_t len)
 {
    size_t n;
@@ -12962,10 +16021,10 @@ static bool input_entry_word(const char *s, const char *end,
       end--;
    n = (size_t)(end - s);
    if (!n || n >= len)
-      return false;
+      return 0;
    memcpy(out, s, n);
    out[n] = '\0';
-   return true;
+   return n;
 }
 
 /* " held 2s" or " pressed 80%" between @s and @end: its number, in
@@ -13005,6 +16064,83 @@ static unsigned input_entry_amount(const char *s, const char *end,
    return n;
 }
 
+/* Targets are single identifiers. Borrow the trimmed span and keep
+ * the configuration parser's 63-byte word limit. */
+static bool input_entry_parse_target(input_entry_t *e, const char *word)
+{
+   const char *end;
+   size_t n;
+   unsigned i;
+   while (*word == ' ' || *word == '\t')
+      word++;
+   end = word;
+   while (*end && *end != ' ' && *end != '\t')
+      end++;
+   n = (size_t)(end - word);
+   if (!n || n >= 64)
+      return false;
+   if (*end)
+   {
+      const char *tail = end;
+      while (*tail == ' ' || *tail == '\t')
+         tail++;
+      if (*tail)
+         return false;
+   }
+
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   {
+      const struct input_bind_map *bind = &input_config_bind_map[i];
+      if (bind->base_size == n + 1
+            && !memcmp(bind->base, word, n))
+      {
+         /* The enabler is held to reach the other hotkeys. */
+         if (i == RARCH_ENABLE_HOTKEY)
+            return false;
+         e->kind   = INPUT_ENTRY_HOTKEY;
+         e->target = (uint16_t)i;
+         return true;
+      }
+   }
+   if (n >= 6 && !memcmp(word, "macro_", 6))
+   {
+      /* a macro by its number, for the first user or the one after @ */
+      unsigned number = 0, user = 1;
+      const char *d   = word + 6;
+      if (*d < '0' || *d > '9')
+         return false;
+      for (; *d >= '0' && *d <= '9'; d++)
+         if ((number = number * 10 + (unsigned)(*d - '0')) > 255)
+            return false;
+      if (*d == '@')
+      {
+         user = 0;
+         d++;
+         if (*d < '0' || *d > '9')
+            return false;
+         for (; *d >= '0' && *d <= '9'; d++)
+            if ((user = user * 10 + (unsigned)(*d - '0')) > MAX_USERS)
+               return false;
+      }
+      if (d != end || !number || !user)
+         return false;
+      e->kind   = INPUT_ENTRY_MACRO;
+      e->target = (uint16_t)(number | ((user - 1) << 8));
+      return true;
+   }
+   for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
+   {
+      const char *name = input_entry_commands[i].name;
+      if (!strncmp(name, word, n) && !name[n])
+      {
+         e->kind   = INPUT_ENTRY_COMMAND;
+         e->target = input_entry_commands[i].cmd;
+         return true;
+      }
+   }
+   return false;
+}
+
 /* An entry read from how the configuration writes it, "sources :
  * target", into @out. False if it does not read as one. */
 static bool input_entry_parse(unsigned number, const char *spec,
@@ -13024,8 +16160,6 @@ static bool input_entry_parse(unsigned number, const char *spec,
 
    e.pad    = 0;
    e.key    = RETROK_UNKNOWN;
-   e.target = 0;
-   e.kind   = 0;
    e.number = (uint8_t)number;
    e.hold   = 0;
    e.depth  = 0;
@@ -13069,13 +16203,14 @@ static bool input_entry_parse(unsigned number, const char *spec,
    {
       const char *plus = (const char*)memchr(s, '+', (size_t)(colon_src - s));
       const char *end  = plus ? plus : colon_src;
+      size_t word_len  = input_entry_word(s, end, word, sizeof(word));
 
-      if (!input_entry_word(s, end, word, sizeof(word)))
+      if (!word_len)
          return false;
       if (!strncmp(word, "key_", 4))
       {
          enum retro_key key = input_config_translate_str_to_rk(
-               word + 4, strlen(word + 4));
+               word + 4, word_len - 4);
          /* one key to an entry, and one there is */
          if (key == RETROK_UNKNOWN || key >= RETROK_LAST
                || e.key != RETROK_UNKNOWN)
@@ -13099,62 +16234,8 @@ static bool input_entry_parse(unsigned number, const char *spec,
    if (!e.pad && e.key == RETROK_UNKNOWN)
       return false;
 
-   /* what it is: a hotkey by its bind's name, or a command */
-   if (!input_entry_word(colon + 1, colon + 1 + strlen(colon + 1),
-            word, sizeof(word)))
+   if (!input_entry_parse_target(&e, colon + 1))
       return false;
-   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
-   {
-      const char *base = input_config_bind_map_get_base(i);
-      if (base && !strcmp(base, word))
-      {
-         e.kind   = INPUT_ENTRY_HOTKEY;
-         e.target = (uint16_t)i;
-         break;
-      }
-   }
-   /* the enabler is held to reach the others: it is not reached */
-   if (e.kind == INPUT_ENTRY_HOTKEY && e.target == RARCH_ENABLE_HOTKEY)
-      return false;
-   if (!e.kind && !strncmp(word, "macro_", 6))
-   {
-      /* a macro by its number, for the first user or the one after @ */
-      unsigned number = 0, user = 1;
-      const char *d   = word + 6;
-      if (*d < '0' || *d > '9')
-         return false;
-      for (; *d >= '0' && *d <= '9'; d++)
-         if ((number = number * 10 + (unsigned)(*d - '0')) > 255)
-            return false;
-      if (*d == '@')
-      {
-         user = 0;
-         d++;
-         if (*d < '0' || *d > '9')
-            return false;
-         for (; *d >= '0' && *d <= '9'; d++)
-            if ((user = user * 10 + (unsigned)(*d - '0')) > MAX_USERS)
-               return false;
-      }
-      if (*d || !number || !user)
-         return false;
-      e.kind   = INPUT_ENTRY_MACRO;
-      e.target = (uint16_t)(number | ((user - 1) << 8));
-   }
-   if (!e.kind)
-   {
-      for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
-      {
-         if (strcmp(input_entry_commands[i].name, word))
-            continue;
-         e.kind   = INPUT_ENTRY_COMMAND;
-         e.target = input_entry_commands[i].cmd;
-         break;
-      }
-   }
-   if (!e.kind)
-      return false;
-
    *out = e;
    return true;
 }
@@ -13171,7 +16252,7 @@ static uint32_t input_macros_unread;
 /* The keys the entries name, for the driver, made again from the
  * entries; and every entry counted as up, so that one whose sources
  * are down when the entries change is given when they next go down. */
-static void input_entries_changed(void)
+INPUT_NOINLINE static void input_entries_changed(void)
 {
    unsigned i;
    input_entries.key_count = 0;
@@ -13187,30 +16268,62 @@ static void input_entries_changed(void)
    input_entries_work_update();
 }
 
-/* Entry @number is what @spec says: the one of that number if there is
- * one, a new one if there is room. False, and nothing changed, if
- * @spec does not read as an entry or there is no room. */
-bool input_entry_add(unsigned number, const char *spec)
+/* Menu rows use numbers 1 through 16. Higher configuration numbers
+ * remain valid and uncommon enough to scan for. */
+INPUT_NOINLINE static unsigned input_entry_find_other(unsigned number)
 {
    unsigned i;
-   input_entry_t e;
-
-   if (!number || number > 255 || !input_entry_parse(number, spec, &e))
-      return false;
    for (i = 0; i < input_entries.count; i++)
       if (input_entries.entry[i].number == number)
          break;
+   return i;
+}
+
+static INLINE unsigned input_entry_index(unsigned number)
+{
+   if (number - 1 < INPUT_ENTRIES_MAX)
+   {
+      unsigned slot = input_entries.slots[number - 1];
+      return slot ? slot - 1 : input_entries.count;
+   }
+   return input_entry_find_other(number);
+}
+
+static INLINE input_entry_t *input_entry_find(unsigned number)
+{
+   unsigned i = input_entry_index(number);
+   return i < input_entries.count ? &input_entries.entry[i] : NULL;
+}
+
+INPUT_NOINLINE static bool input_entry_store(const input_entry_t *entry)
+{
+   unsigned number = entry->number;
+   unsigned i      = input_entry_index(number);
    if (i == input_entries.count)
    {
       if (input_entries.count >= INPUT_ENTRIES_MAX)
          return false;
       input_entries.count++;
+      if (number - 1 < INPUT_ENTRIES_MAX)
+         input_entries.slots[number - 1] = (uint8_t)(i + 1);
    }
-   input_entries.entry[i] = e;
+   input_entries.entry[i] = *entry;
    if (number < 32)
       input_entries_unread &= ~((uint32_t)1 << number);
    input_entries_changed();
    return true;
+}
+
+/* Entry @number is what @spec says: the one of that number if there is
+ * one, a new one if there is room. False, and nothing changed, if
+ * @spec does not read as an entry or there is no room. */
+bool input_entry_add(unsigned number, const char *spec)
+{
+   input_entry_t e;
+
+   if (!number || number > 255 || !input_entry_parse(number, spec, &e))
+      return false;
+   return input_entry_store(&e);
 }
 
 static void input_entry_capture_end(const char *msg)
@@ -13278,7 +16391,8 @@ unsigned input_entry_capture_seconds_left(void)
 }
 
 /* A frame of it, with the RetroPad's buttons the frame's input holds. */
-INPUT_NOINLINE static void input_entry_capture_frame(input_bits_t *bits)
+INPUT_NOINLINE static void input_entry_capture_frame(input_bits_t *bits,
+      retro_time_t now_us)
 {
    unsigned held = bits->data[0] & 0xffff;
    unsigned i;
@@ -13291,8 +16405,7 @@ INPUT_NOINLINE static void input_entry_capture_frame(input_bits_t *bits)
       if (!held)
       {
          input_entry_capture.released = true;
-         input_entry_capture.deadline = cpu_features_get_time_usec()
-            + INPUT_ENTRY_CAPTURE_USEC;
+         input_entry_capture.deadline = now_us + INPUT_ENTRY_CAPTURE_USEC;
       }
       return;
    }
@@ -13303,7 +16416,7 @@ INPUT_NOINLINE static void input_entry_capture_frame(input_bits_t *bits)
    }
    if (!input_entry_capture.seen)
    {
-      if (cpu_features_get_time_usec() >= input_entry_capture.deadline)
+      if (now_us >= input_entry_capture.deadline)
          input_entry_capture_end("Nothing was pressed: the combination is as it was.");
       return;
    }
@@ -13336,15 +16449,20 @@ bool input_entry_remove(unsigned number)
       && (input_entries_unread & ((uint32_t)1 << number)) != 0;
    if (number < 32)
       input_entries_unread &= ~((uint32_t)1 << number);
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         break;
+   i = input_entry_index(number);
    if (i == input_entries.count)
       return unread;
    if (input_entry_capture.number == number)
       input_entry_capture_end(NULL);
+   if (number - 1 < INPUT_ENTRIES_MAX)
+      input_entries.slots[number - 1] = 0;
    for (; i + 1 < input_entries.count; i++)
+   {
+      unsigned moved = input_entries.entry[i + 1].number;
       input_entries.entry[i] = input_entries.entry[i + 1];
+      if (moved - 1 < INPUT_ENTRIES_MAX)
+         input_entries.slots[moved - 1] = (uint8_t)(i + 1);
+   }
    input_entries.count--;
    input_entries_changed();
    return true;
@@ -13356,14 +16474,61 @@ static size_t input_entry_pad_names(unsigned pad, char *s, size_t len)
 {
    unsigned i;
    size_t at = 0;
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+   if (!len)
+      return 0;
+   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND && pad && at < len - 1; i++, pad >>= 1)
    {
       const char *base;
-      if (!(pad & (1u << i)) || !(base = input_config_bind_map_get_base(i)))
+      if (!(pad & 1) || !(base = input_config_bind_map_get_base(i)))
          continue;
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%s%s",
-            at ? "+" : "", base);
+      if (at)
+         s[at++] = '+';
+      while (*base && at < len - 1)
+         s[at++] = *base++;
    }
+   s[at] = '\0';
+   return at;
+}
+
+/* Append a target name, reserving the last byte for the terminator. */
+static size_t input_entry_append_target(char *s, size_t at, size_t limit,
+      const char *name)
+{
+   if (at && at < limit)
+      s[at++] = '|';
+   while (at < limit && *name)
+      s[at++] = *name++;
+   return at;
+}
+
+/* Append a byte-sized number, counting even the digits that do not
+ * fit. The caller reserves and writes the terminator. */
+static size_t input_entry_append_byte(char *s, size_t at, size_t limit,
+      unsigned value)
+{
+   unsigned digits = 1 + (value >= 10) + (value >= 100);
+   size_t end = at + digits;
+   do
+   {
+      if (--end < limit)
+         s[end] = (char)('0' + value % 10);
+      value /= 10;
+   } while (end > at);
+   return at + digits;
+}
+
+/* Return the full length like snprintf, even for a short menu buffer. */
+static size_t input_entry_format_macro(char *s, size_t len, unsigned target)
+{
+   size_t at = strlcpy(s, "macro_", len);
+   at = input_entry_append_byte(s, at, len - 1, target & 0xff);
+   if (target >> 8)
+   {
+      if (at < len - 1)
+         s[at] = '@';
+      at = input_entry_append_byte(s, at + 1, len - 1, (target >> 8) + 1);
+   }
+   s[at < len ? at : len - 1] = '\0';
    return at;
 }
 
@@ -13376,22 +16541,24 @@ size_t input_entry_targets(char *s, size_t len)
    size_t at = 0;
    if (!len)
       return 0;
-   s[0] = '\0';
-   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END && at < len - 1; i++)
    {
-      const char *base = input_config_bind_map_get_base(i);
-      if (i == RARCH_ENABLE_HOTKEY || !base || !*base)
-         continue;
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%s%s",
-            at ? "|" : "", base);
+      const char *base = input_config_bind_map[i].base;
+      if (i != RARCH_ENABLE_HOTKEY && base && *base)
+         at = input_entry_append_target(s, at, len - 1, base);
    }
-   for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%s%s",
-            at ? "|" : "", input_entry_commands[i].name);
-   for (i = 0; i < input_macros.count; i++)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%smacro_%u",
-            at ? "|" : "", (unsigned)input_macros.macro[i].number);
-   return at < len ? at : len - 1;
+   for (i = 0; i < ARRAY_SIZE(input_entry_commands) && at < len - 1; i++)
+      at = input_entry_append_target(s, at, len - 1, input_entry_commands[i].name);
+   for (i = 0; i < input_macros.count && at < len - 1; i++)
+   {
+      if (at)
+         s[at++] = '|';
+      at += input_entry_format_macro(s + at, len - at, input_macros.macro[i].number);
+      if (at >= len)
+         return len - 1;
+   }
+   s[at] = '\0';
+   return at;
 }
 
 /* What a target is called in the menu: a hotkey by its name there, a
@@ -13406,8 +16573,8 @@ size_t input_entry_target_desc(const char *target, char *s, size_t len)
       return 0;
    for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
    {
-      const char *base = input_config_bind_map_get_base(i);
-      if (base && !strcmp(base, target))
+      const char *base = input_config_bind_map[i].base;
+      if (base && *base == *target && !strcmp(base, target))
          return strlcpy(s, input_config_bind_map_get_desc(i), len);
    }
    for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
@@ -13423,97 +16590,94 @@ size_t input_entry_target_desc(const char *target, char *s, size_t len)
 bool input_entry_set_from_pad(unsigned number, unsigned pad,
       const char *target)
 {
-   char spec[256];
-   size_t at;
-   if (!pad || !target || !*target)
+   input_entry_t e = {0};
+   if (!number || number > 255 || !(uint16_t)pad || !target)
       return false;
-   at = input_entry_pad_names(pad, spec, sizeof(spec));
-   snprintf(spec + at, sizeof(spec) - at, " : %s", target);
-   return input_entry_add(number, spec);
+   e.pad    = (uint16_t)pad;
+   e.key    = RETROK_UNKNOWN;
+   e.number = (uint8_t)number;
+   return input_entry_parse_target(&e, target) && input_entry_store(&e);
 }
 
-/* What entry @number is, changed to @target, its sources and time
- * held kept. */
+/* Validate before replacing the target. Leave the sources, hold time
+ * and button depth untouched on both success and failure. */
 bool input_entry_set_target(unsigned number, const char *target)
 {
-   char spec[256];
-   char *colon;
-   if (!target || !*target || !input_entry_spec(number, spec, sizeof(spec)))
+   input_entry_t *entry = input_entry_find(number);
+   input_entry_t e;
+   if (!entry || !target)
       return false;
-   if (!(colon = strstr(spec, " : ")))
+   e = *entry;
+   if (!input_entry_parse_target(&e, target))
       return false;
-   snprintf(colon, sizeof(spec) - (size_t)(colon - spec), " : %s", target);
-   return input_entry_add(number, spec);
+   *entry = e;
+   if (number < 32)
+      input_entries_unread &= ~((uint32_t)1 << number);
+   input_entries_changed();
+   return true;
 }
 
 /* How long entry @number's sources must be held first, in tenths of a
  * second: 0 for at once. */
 unsigned input_entry_hold(unsigned number)
 {
-   unsigned i;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         return input_entries.entry[i].hold;
-   return 0;
+   const input_entry_t *entry = input_entry_find(number);
+   return entry ? entry->hold : 0;
 }
 
 /* ... and set: up to 25 seconds. False if there is no such entry. */
 bool input_entry_set_hold(unsigned number, unsigned tenths)
 {
-   unsigned i;
-   if (tenths > 250)
+   input_entry_t *entry;
+   if (tenths > 250 || !(entry = input_entry_find(number)))
       return false;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-      {
-         input_entries.entry[i].hold = (uint8_t)tenths;
-         if (number < 32)
-            input_entries_unread &= ~((uint32_t)1 << number);
-         input_entries_changed();
-         return true;
-      }
-   return false;
+   entry->hold = (uint8_t)tenths;
+   if (number < 32)
+      input_entries_unread &= ~((uint32_t)1 << number);
+   input_entries_changed();
+   return true;
 }
 
 /* How far in entry @number's buttons must be pushed, in percent: 0 for
  * any press. */
 unsigned input_entry_depth(unsigned number)
 {
-   unsigned i;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         return input_entries.entry[i].depth;
-   return 0;
+   const input_entry_t *entry = input_entry_find(number);
+   return entry ? entry->depth : 0;
 }
 
 /* ... and set. False if there is no such entry. */
 bool input_entry_set_depth(unsigned number, unsigned percent)
 {
-   unsigned i;
-   if (percent > 100)
+   input_entry_t *entry;
+   if (percent > 100 || !(entry = input_entry_find(number)))
       return false;
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-      {
-         input_entries.entry[i].depth = (uint8_t)percent;
-         if (number < 32)
-            input_entries_unread &= ~((uint32_t)1 << number);
-         input_entries_changed();
-         return true;
-      }
-   return false;
+   entry->depth = (uint8_t)percent;
+   if (number < 32)
+      input_entries_unread &= ~((uint32_t)1 << number);
+   input_entries_changed();
+   return true;
 }
 
-/* What entry @number is, as the configuration names it, in @s; its
- * length, 0 for none. */
+static size_t input_entry_format_target(const input_entry_t *e,
+      char *s, size_t len)
+{
+   unsigned i;
+   if (e->kind == INPUT_ENTRY_HOTKEY)
+      return strlcpy(s, input_config_bind_map_get_base(e->target), len);
+   if (e->kind == INPUT_ENTRY_MACRO)
+      return input_entry_format_macro(s, len, e->target);
+   for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
+      if (input_entry_commands[i].cmd == e->target)
+         return strlcpy(s, input_entry_commands[i].name, len);
+   *s = '\0';
+   return 0;
+}
+
 size_t input_entry_target(unsigned number, char *s, size_t len)
 {
-   char spec[256];
-   const char *colon;
-   if (!len || !input_entry_spec(number, spec, sizeof(spec))
-         || !(colon = strstr(spec, " : ")))
-      return 0;
-   return strlcpy(s, colon + 3, len);
+   const input_entry_t *e = input_entry_find(number);
+   return e && len ? input_entry_format_target(e, s, len) : 0;
 }
 
 /* Entry @number as the configuration writes it, in @s; its length, 0
@@ -13521,55 +16685,45 @@ size_t input_entry_target(unsigned number, char *s, size_t len)
  * same entry. */
 size_t input_entry_spec(unsigned number, char *s, size_t len)
 {
-   unsigned i;
-   size_t at = 0;
-   const input_entry_t *e = NULL;
-
-   for (i = 0; i < input_entries.count; i++)
-      if (input_entries.entry[i].number == number)
-         e = &input_entries.entry[i];
+   size_t at;
+   const input_entry_t *e = input_entry_find(number);
    if (!e || !len)
       return 0;
-   s[0] = '\0';
-
    at = input_entry_pad_names(e->pad, s, len);
    if (e->key != RETROK_UNKNOWN)
    {
-      char key[64];
-      key[0] = '\0';
-      input_keymaps_translate_rk_to_str((enum retro_key)e->key, key, sizeof(key));
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, "%skey_%s",
-            at ? "+" : "", key);
+      at += strlcpy(s + at, at ? "+key_" : "key_", len - at);
+      if (at < len)
+         at += strlcpy(s + at,
+               input_keymaps_get_key_name((enum retro_key)e->key), len - at);
    }
-   if (e->hold)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-            (e->hold % 10) ? " held %u.%us" : " held %us",
-            (unsigned)(e->hold / 10), (unsigned)(e->hold % 10));
-   if (e->depth)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-            " pressed %u%%", (unsigned)e->depth);
+   if (e->hold && at < len)
+   {
+      at += strlcpy(s + at, " held ", len - at);
+      at = input_entry_append_byte(s, at, len - 1, e->hold / 10);
+      if (e->hold % 10)
+      {
+         if (at < len - 1)
+            s[at] = '.';
+         at = input_entry_append_byte(s, at + 1, len - 1, e->hold % 10);
+      }
+      if (at < len - 1)
+         s[at++] = 's';
+      s[at < len ? at : len - 1] = '\0';
+   }
+   if (e->depth && at < len)
+   {
+      at += strlcpy(s + at, " pressed ", len - at);
+      at = input_entry_append_byte(s, at, len - 1, e->depth);
+      if (at < len - 1)
+         s[at++] = '%';
+      s[at < len ? at : len - 1] = '\0';
+   }
 
-   if (e->kind == INPUT_ENTRY_HOTKEY)
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, " : %s",
-            input_config_bind_map_get_base(e->target));
-   else if (e->kind == INPUT_ENTRY_MACRO)
-   {
-      if (e->target >> 8)
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-               " : macro_%u@%u", (unsigned)(e->target & 0xff),
-               (unsigned)(e->target >> 8) + 1);
-      else
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0,
-               " : macro_%u", (unsigned)(e->target & 0xff));
-   }
-   else
-   {
-      const char *name = "";
-      for (i = 0; i < ARRAY_SIZE(input_entry_commands); i++)
-         if (input_entry_commands[i].cmd == e->target)
-            name = input_entry_commands[i].name;
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, " : %s", name);
-   }
+   if (at < len)
+      at += strlcpy(s + at, " : ", len - at);
+   if (at < len)
+      at += input_entry_format_target(e, s + at, len - at);
    return at < len ? at : len - 1;
 }
 
@@ -13579,6 +16733,7 @@ void input_macros_clear(void)
    for (user = 0; user < MAX_USERS; user++)
       if (input_macros.users & (1u << user))
          input_macro_stop(user);
+   memset(input_macros.slots, 0, sizeof(input_macros.slots));
    input_macros.count     = 0;
    input_macros.pool_used = 0;
 }
@@ -13593,28 +16748,26 @@ unsigned input_macros_count(void)
  * none, and the frames it lasts: "down 2, down+right 2, - 1, a 4".
  * False, and nothing added, if it does not read as one, is longer than
  * a macro may be, or there is no room left for its steps. */
-static bool input_macro_parse(const char *spec,
-      input_macro_step_t *step, unsigned *count)
+INPUT_NOINLINE static bool input_macro_parse(const char *spec,
+      input_macro_step_t *step, unsigned capacity, unsigned *count)
 {
-   char word[64];
    unsigned i;
-   unsigned steps      = 0;
-   const char *s       = spec;
-   const char *end_all = spec ? spec + strlen(spec) : NULL;
+   unsigned steps = 0;
+   const char *s = spec;
 
-   if (!spec)
+   if (!s || !*s)
       return false;
 
-   while (s < end_all)
+   for (;;)
    {
-      const char *comma = (const char*)memchr(s, ',', (size_t)(end_all - s));
-      const char *end   = comma ? comma : end_all;
+      const char *comma = s + strcspn(s, ",");
+      const char *end   = comma;
       const char *sp;
       const char *b;
       unsigned frames   = 0;
       unsigned buttons  = 0;
 
-      if (steps == INPUT_MACRO_STEPS_MAX)
+      if (steps == capacity)
          return false;
       /* the frames: the last word of the step */
       while (end > s && (end[-1] == ' ' || end[-1] == '\t'))
@@ -13635,14 +16788,22 @@ static bool input_macro_parse(const char *spec,
       {
          const char *plus = (const char*)memchr(b, '+', (size_t)(sp - b));
          const char *bend = plus ? plus : sp;
-         if (!input_entry_word(b, bend, word, sizeof(word)))
+         const char *name = b;
+         const char *last = bend;
+         size_t n;
+         while (name < last && (*name == ' ' || *name == '\t'))
+            name++;
+         while (last > name && (last[-1] == ' ' || last[-1] == '\t'))
+            last--;
+         n = (size_t)(last - name);
+         if (!n || n >= 64)
             return false;
-         if (strcmp(word, "-"))
+         if (n != 1 || *name != '-')
          {
             for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
             {
                const char *base = input_config_bind_map_get_base(i);
-               if (base && !strcmp(base, word))
+               if (base && *base == *name && !strncmp(base, name, n) && !base[n])
                   break;
             }
             if (i == RARCH_FIRST_CUSTOM_BIND)
@@ -13657,12 +16818,12 @@ static bool input_macro_parse(const char *spec,
       step[steps].frames  = (uint16_t)frames;
       steps++;
       /* a comma is between two steps: not after the last */
-      if (comma && comma + 1 == end_all)
+      if (!*comma)
+         break;
+      s = comma + 1;
+      if (!*s)
          return false;
-      s = comma ? comma + 1 : end_all;
    }
-   if (!steps)
-      return false;
    *count = steps;
    return true;
 }
@@ -13678,9 +16839,7 @@ bool input_macro_remove(unsigned number)
 
    if (number < 32)
       input_macros_unread &= ~((uint32_t)1 << number);
-   for (m = 0; m < input_macros.count; m++)
-      if (input_macros.macro[m].number == number)
-         break;
+   m = input_macro_index(number);
    if (m == input_macros.count)
       return unread;
    for (user = 0; user < MAX_USERS; user++)
@@ -13691,8 +16850,13 @@ bool input_macro_remove(unsigned number)
    memmove(&input_macros.pool[first], &input_macros.pool[first + count],
          (input_macros.pool_used - first - count) * sizeof(input_macros.pool[0]));
    input_macros.pool_used = (uint16_t)(input_macros.pool_used - count);
+   if (number - 1 < INPUT_MACROS_MAX)
+      input_macros.slots[number - 1] = 0;
    for (i = m; i + 1 < input_macros.count; i++)
    {
+      unsigned moved = input_macros.macro[i + 1].number;
+      if (moved - 1 < INPUT_MACROS_MAX)
+         input_macros.slots[moved - 1] = (uint8_t)(i + 1);
       input_macros.macro[i]       = input_macros.macro[i + 1];
       input_macros.macro[i].first = (uint16_t)(input_macros.macro[i].first - count);
    }
@@ -13700,38 +16864,37 @@ bool input_macro_remove(unsigned number)
    return true;
 }
 
-static bool input_macro_keep(unsigned number,
-      const input_macro_step_t *step, unsigned steps)
+/* Publish only complete, validated steps at the end of the pool. */
+INPUT_NOINLINE static void input_macro_keep(unsigned number, unsigned steps)
 {
-   if (     input_macros.count >= INPUT_MACROS_MAX
-         || input_macros.pool_used + steps > INPUT_MACRO_POOL)
-      return false;
-   memcpy(&input_macros.pool[input_macros.pool_used], step,
-         steps * sizeof(step[0]));
    input_macros.macro[input_macros.count].first  = input_macros.pool_used;
    input_macros.macro[input_macros.count].count  = (uint8_t)steps;
    input_macros.macro[input_macros.count].number = (uint8_t)number;
    input_macros.pool_used                        = (uint16_t)(input_macros.pool_used + steps);
    input_macros.count++;
+   if (number - 1 < INPUT_MACROS_MAX)
+      input_macros.slots[number - 1] = input_macros.count;
    if (number < 32)
       input_macros_unread &= ~((uint32_t)1 << number);
-   return true;
 }
 
 /* A new macro, @number: false if there is one of that number already,
  * @spec does not read as a macro, or there is no room. */
-bool input_macro_add(unsigned number, const char *spec)
+INPUT_NOINLINE bool input_macro_add(unsigned number, const char *spec)
 {
-   unsigned i, steps;
-   input_macro_step_t step[INPUT_MACRO_STEPS_MAX];
-
-   if (!number || number > 255)
+   unsigned steps;
+   unsigned room = INPUT_MACRO_POOL - input_macros.pool_used;
+   if (!number || number > 255 || !room
+         || input_macros.count >= INPUT_MACROS_MAX
+         || input_macro_index(number) != input_macros.count)
       return false;
-   for (i = 0; i < input_macros.count; i++)
-      if (input_macros.macro[i].number == number)
-         return false;
-   return input_macro_parse(spec, step, &steps)
-       && input_macro_keep(number, step, steps);
+   if (room > INPUT_MACRO_STEPS_MAX)
+      room = INPUT_MACRO_STEPS_MAX;
+   if (!input_macro_parse(spec, input_macros.pool + input_macros.pool_used,
+            room, &steps))
+      return false;
+   input_macro_keep(number, steps);
+   return true;
 }
 
 /* Macro @number is what @spec says, whether or not there was one of
@@ -13740,51 +16903,97 @@ bool input_macro_add(unsigned number, const char *spec)
 bool input_macro_set(unsigned number, const char *spec)
 {
    unsigned i, steps;
-   unsigned old_steps = 0;
+   unsigned old_steps;
    input_macro_step_t step[INPUT_MACRO_STEPS_MAX];
 
-   if (!number || number > 255 || !input_macro_parse(spec, step, &steps))
+   if (!number || number > 255)
       return false;
-   for (i = 0; i < input_macros.count; i++)
-      if (input_macros.macro[i].number == number)
-         old_steps = input_macros.macro[i].count;
-   if (     input_macros.pool_used - old_steps + steps > INPUT_MACRO_POOL
-         || (!old_steps && input_macros.count >= INPUT_MACROS_MAX))
+   i = input_macro_index(number);
+   if (i == input_macros.count)
+      return input_macro_add(number, spec);
+
+   /* A replacement may need the old steps' space. Validate it before
+    * moving any live steps or stopping playback. */
+   old_steps = input_macros.macro[i].count;
+   if (!input_macro_parse(spec, step, INPUT_MACRO_STEPS_MAX, &steps)
+         || input_macros.pool_used - old_steps + steps > INPUT_MACRO_POOL)
       return false;
-   if (old_steps)
-      input_macro_remove(number);
-   return input_macro_keep(number, step, steps);
+   input_macro_remove(number);
+   memcpy(input_macros.pool + input_macros.pool_used, step,
+         steps * sizeof(step[0]));
+   input_macro_keep(number, steps);
+   return true;
 }
 
 /* Macro @number as the configuration writes it, in @s; its length, 0
  * if there is no such macro. What input_macro_add() reads back as the
  * same macro. */
-size_t input_macro_spec(unsigned number, char *s, size_t len)
+INPUT_NOINLINE size_t input_macro_spec(unsigned number, char *s, size_t len)
 {
    unsigned m, i;
    size_t at = 0;
 
-   for (m = 0; m < input_macros.count; m++)
-      if (input_macros.macro[m].number == number)
-         break;
+   m = input_macro_index(number);
    if (m == input_macros.count || !len)
       return 0;
-   s[0] = '\0';
-   for (i = 0; i < input_macros.macro[m].count; i++)
+   /* Reserve the terminator. A truncated row keeps the leading digits
+    * of its final frame count, just as the configuration text does. */
+   len--;
+   for (i = 0; i < input_macros.macro[m].count && at < len; i++)
    {
       const input_macro_step_t *st =
          &input_macros.pool[input_macros.macro[m].first + i];
+      unsigned frames = st->frames;
+      unsigned digits, j;
       if (i)
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0, ", ");
+      {
+         s[at++] = ',';
+         if (at == len)
+            break;
+         s[at++] = ' ';
+         if (at == len)
+            break;
+      }
       if (st->buttons)
-         at += input_entry_pad_names(st->buttons, s + at, at < len ? len - at : 0);
+         at += input_entry_pad_names(st->buttons, s + at, len - at + 1);
       else
-         at += (size_t)snprintf(s + at, at < len ? len - at : 0, "-");
-      at += (size_t)snprintf(s + at, at < len ? len - at : 0, " %u",
-            (unsigned)st->frames);
+         s[at++] = '-';
+      if (at == len)
+         break;
+      s[at++] = ' ';
+      digits = 1 + (frames >= 10) + (frames >= 100)
+            + (frames >= 1000) + (frames >= 10000);
+      if (digits > len - at)
+      {
+         do
+         {
+            frames /= 10;
+            digits--;
+         } while (digits > len - at);
+      }
+      for (j = digits; j; j--)
+      {
+         s[at + j - 1] = (char)('0' + frames % 10);
+         frames /= 10;
+      }
+      at += digits;
    }
-   return at < len ? at : len - 1;
+   s[at] = '\0';
+   return at;
 }
+
+/* Keep the keys inline so the menu can borrow them without a table
+ * of pointers. Both prefixes have the same length. */
+#define INPUT_ROW_KEYS(prefix) { \
+   prefix "1",  prefix "2",  prefix "3",  prefix "4", \
+   prefix "5",  prefix "6",  prefix "7",  prefix "8", \
+   prefix "9",  prefix "10", prefix "11", prefix "12", \
+   prefix "13", prefix "14", prefix "15", prefix "16" }
+const char input_entry_keys[2][INPUT_ENTRY_ROWS][sizeof("input_combo_16")] = {
+   INPUT_ROW_KEYS("input_combo_"),
+   INPUT_ROW_KEYS("input_macro_")
+};
+#undef INPUT_ROW_KEYS
 
 /* The entries and macros there are, written into the configuration as
  * it reads them back; and the line of any that there is not, taken
@@ -13792,7 +17001,6 @@ size_t input_macro_spec(unsigned number, char *s, size_t len)
 void input_entries_write(void *data)
 {
    unsigned i;
-   char key[32];
    char spec[512];
    config_file_t *conf = (config_file_t*)data;
 
@@ -13800,7 +17008,7 @@ void input_entries_write(void *data)
       return;
    for (i = 1; i <= INPUT_ENTRIES_MAX; i++)
    {
-      snprintf(key, sizeof(key), "input_combo_%u", i);
+      const char *key = input_entry_keys[0][i - 1];
       if (input_entry_spec(i, spec, sizeof(spec)))
          config_set_string(conf, key, spec);
       else if (!(input_entries_unread & ((uint32_t)1 << i)))
@@ -13808,7 +17016,7 @@ void input_entries_write(void *data)
    }
    for (i = 1; i <= INPUT_MACROS_MAX; i++)
    {
-      snprintf(key, sizeof(key), "input_macro_%u", i);
+      const char *key = input_entry_keys[1][i - 1];
       if (input_macro_spec(i, spec, sizeof(spec)))
          config_set_string(conf, key, spec);
       else if (!(input_macros_unread & ((uint32_t)1 << i)))
@@ -13832,10 +17040,9 @@ void input_entries_read(void *data)
       return;
    for (i = 1; i <= INPUT_MACROS_MAX; i++)
    {
-      char key[32];
-      struct config_entry_list *entry;
-      snprintf(key, sizeof(key), "input_macro_%u", i);
-      entry = config_get_entry(conf, key);
+      const char *key = input_entry_keys[1][i - 1];
+      struct config_entry_list *entry = config_get_entry_len(conf, key,
+            sizeof("input_macro_1") - 1 + (i >= 10));
       if (!entry || !entry->value || !*entry->value)
          continue;
       if (!input_macro_add(i, entry->value))
@@ -13848,10 +17055,9 @@ void input_entries_read(void *data)
    }
    for (i = 1; i <= INPUT_ENTRIES_MAX; i++)
    {
-      char key[32];
-      struct config_entry_list *entry;
-      snprintf(key, sizeof(key), "input_combo_%u", i);
-      entry = config_get_entry(conf, key);
+      const char *key = input_entry_keys[0][i - 1];
+      struct config_entry_list *entry = config_get_entry_len(conf, key,
+            sizeof("input_combo_1") - 1 + (i >= 10));
       if (!entry || !entry->value || !*entry->value)
          continue;
       if (!input_entry_add(i, entry->value))
@@ -13863,6 +17069,11 @@ void input_entries_read(void *data)
    }
 }
 
+/* This frame's Hotkey Enable is held on a sharer only: the hotkeys'
+ * block is lifted for its own pad, and an entry with a key is still
+ * held back, as with nobody sharing. Made by the hotkey pass. */
+static bool input_hotkey_share_only;
+
 /* The entries gone through, once a frame, after the ports have been:
  * with what is held of the RetroPad as the hotkeys' combinations have
  * always had it - the buttons delivered this frame - and the keys of
@@ -13871,7 +17082,7 @@ INPUT_NOINLINE static void input_entries_frame(
       input_driver_state_t *input_st,
       const input_device_driver_t *joypad,
       unsigned port, bool device_merge,
-      input_bits_t *p_new_state)
+      input_bits_t *p_new_state, retro_time_t now_us)
 {
    unsigned i;
    unsigned n               = 0;
@@ -13959,7 +17170,8 @@ INPUT_NOINLINE static void input_entries_frame(
          continue;
       /* held back with the hotkeys: by the enabler of its kind of
        * source not being held ... */
-      if (     no_enabler
+      if (     (   no_enabler
+                || (e->key != RETROK_UNKNOWN && input_hotkey_share_only))
             && (   (e->pad && pad_enabler)
                 || (e->key != RETROK_UNKNOWN && key_enabler)))
          continue;
@@ -13967,10 +17179,9 @@ INPUT_NOINLINE static void input_entries_frame(
        * is not down until they have been for its time */
       if (e->hold)
       {
-         retro_time_t now = cpu_features_get_time_usec();
          if (!input_entries.since[i])
-            input_entries.since[i] = now ? now : 1;
-         if (now - input_entries.since[i]
+            input_entries.since[i] = now_us ? now_us : 1;
+         if (now_us - input_entries.since[i]
                < (retro_time_t)e->hold * 100000)
          {
             timed |= (uint16_t)(1u << i);
@@ -14027,32 +17238,48 @@ enum
    ENABLER_TAP_PLAY
 };
 
-static struct
+typedef struct
 {
    retro_time_t since;
+   uint16_t     frames;   /* held; then left to play */
+   uint8_t      state;
+} input_enabler_tap_user_t;
+
+static struct
+{
+   input_enabler_tap_user_t user[MAX_USERS]; /* each taps its own */
+   retro_bits_t solo;     /* hotkeys only sharers fired */
    unsigned     gen;      /* binds generation + 1 the mask was made at */
-   uint16_t     mask;
+   uint32_t     down;     /* users holding their own enabler, by bit */
+   uint32_t     hot;      /* users whose tap a hotkey swallows */
+   uint32_t     busy;     /* users not idle */
+   uint32_t     pass;     /* users whose hold is the game's */
+   uint32_t     read;     /* users whose enabler the hotkey pass read */
+   uint32_t     idle;     /* of those, the idle ones */
+   uint16_t     mask;     /* the hotkey port's */
    uint16_t     withhold;
    uint16_t     force;
-   uint16_t     frames;   /* held; then left to play */
+   uint16_t     idle_mask; /* the idle ones' */
    uint8_t      port;     /* core port */
-   uint8_t      state;
-   bool         down;
+   uint8_t      hotkey_port;
 } input_enabler_tap;
 
-static void input_keys_pressed(
+static INPUT_FORCEINLINE void input_keys_pressed(
       unsigned port,
       unsigned hotkey_port,
       bool is_menu,
       unsigned libretro_device,
       unsigned input_hotkey_block_delay,
+      const uint8_t *direct,
       input_bits_t *p_new_state,
       const retro_keybind_set *binds,
       const input_device_driver_t *joypad,
       rarch_joypad_info_t *joypad_info,
+      uint32_t share,
       bool input_hotkey_device_merge)
 {
    uint32_t maybe_held[(RARCH_BIND_LIST_END + 31) / 32];
+   uint32_t sources = 0;
    unsigned hot_word;
    unsigned i;
    int32_t ret                    = 0;
@@ -14061,6 +17288,14 @@ static void input_keys_pressed(
    uint16_t held_now              = 0;
    input_hotkey_block_t blk;
    bool enable_hotkey_pressed     = false;
+   bool own_enabled               = false;
+   /* of @share, those holding Hotkey Enable (and on their own pad),
+    * those it lets through, and those with one of their own */
+   uint32_t share_enabled         = 0;
+   uint32_t share_pad             = 0;
+   uint32_t share_open            = 0;
+   uint32_t share_enablers        = 0;
+   uint8_t block_mode;
    bool any_pressed               = false;
    /* what the tables say of this port's hotkeys, as of the last
     * change to a bind (input_port_hotkeys_t) */
@@ -14084,10 +17319,19 @@ static void input_keys_pressed(
    {
       bool kb_blocked = !!(input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED);
 
-   if (     (port == hotkey_port)
-         && (hk->flags & INPUT_HK_ENABLER))
+   if (share && port == hotkey_port)
    {
-      if (input_state_wrap(
+      share_enablers   = input_share_enablers(share);
+      /* Device Merge: a sharer with none waits for the keyboard's */
+      if (     input_hotkey_device_merge
+            && (hk->flags & INPUT_HK_KEY_ENABLER))
+         share_enablers = share;
+   }
+   if (     (port == hotkey_port)
+         && ((hk->flags & INPUT_HK_ENABLER) || share_enablers))
+   {
+      own_enabled      = (hk->flags & INPUT_HK_ENABLER)
+         && input_state_wrap(
             input_st->current_driver,
             input_st->current_data,
             joypad,
@@ -14095,17 +17339,34 @@ static void input_keys_pressed(
             binds,
             kb_blocked,
             port, RETRO_DEVICE_JOYPAD, 0,
-            RARCH_ENABLE_HOTKEY))
+            RARCH_ENABLE_HOTKEY) != 0;
+      if (share)
+         share_enabled = input_hotkey_shared_held(input_st, joypad, binds,
+               joypad_info->axis_threshold, port, share,
+               RARCH_ENABLE_HOTKEY, kb_blocked);
+      input_enabler_tap.read = ((hk->flags & INPUT_HK_ENABLER)
+            ? 1U << port : 0) | share;
+      input_hotkey_share_only = share_enabled && !own_enabled
+         && (hk->flags & INPUT_HK_ENABLER);
+      if (own_enabled || share_enabled)
       {
          enable_hotkey_pressed = true;
-         input_enabler_tap.down = true;
+         if (own_enabled)
+            input_enabler_tap.down |= 1U << port;
+         if (share_enabled)
+         {
+            share_pad = input_hotkey_shared_pad_enabled(
+                  joypad, joypad_info->axis_threshold, share_enabled);
+            input_enabler_tap.down |= share_pad;
+         }
          if (input_st->input_hotkey_block_counter < input_hotkey_block_delay)
             input_st->input_hotkey_block_counter++;
          /* held past the tap delay, it is the game's button */
-         else if (input_enabler_tap.state != ENABLER_TAP_PASS)
+         else if (   !input_enabler_tap.down
+                  || (input_enabler_tap.down & ~input_enabler_tap.pass))
             input_st->flags |= INP_FLAG_BLOCK_LIBRETRO_INPUT;
       }
-      else
+      else if (hk->flags & INPUT_HK_ENABLER)
          input_st->flags |= INP_FLAG_BLOCK_HOTKEY;
    }
 
@@ -14128,15 +17389,34 @@ static void input_keys_pressed(
     * asking for them again here was a call a port, every frame. */
    if (     !(input_st->flags & INP_FLAG_BLOCK_LIBRETRO_INPUT)
          && !(!is_menu && !libretro_device))
-      ret = input_state_wrap(
-            input_st->current_driver,
-            input_st->current_data,
-            joypad,
-            joypad_info,
-            binds,
-            kb_blocked,
-            port, RETRO_DEVICE_JOYPAD, 0,
-            RETRO_DEVICE_ID_JOYPAD_MASK);
+   {
+      input_driver_t *input = input_st->current_driver;
+      if (input && input->keys_down)
+         ret = input_port_button_mask(input, input_st->current_data,
+               joypad, joypad_info, kb_blocked, port, is_menu ? &sources : NULL);
+      else
+      {
+         ret = input_state_wrap_slow(input, input_st->current_data,
+               joypad, joypad_info, binds, kb_blocked, port,
+               RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+         sources = (uint16_t)ret;
+      }
+   }
+
+#ifdef HAVE_MENU
+   if (is_menu)
+   {
+      struct menu_state *menu = menu_state_get_ptr();
+      uint32_t pressed = sources & ~menu->legend_held[port];
+      menu->legend_held[port] = sources;
+      if (pressed)
+      {
+         menu->legend_port = port;
+         menu->legend_keyboard = (pressed >> 16) != 0;
+         menu->legend_pointer = false;
+      }
+   }
+#endif
 
    /* what a controller or a key holds is not the overlay's alone */
    input_st->system_buttons_not_overlay |= (uint16_t)ret;
@@ -14200,6 +17480,23 @@ static void input_keys_pressed(
                      !!(input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
                      port, RETRO_DEVICE_JOYPAD, 0, i);
 
+         /* Bypass only from an idle pad: with another pad's Hotkey
+          * Enable held, the hotkey user's buttons were not read for
+          * any_pressed. */
+         if (bit_pressed && share_enabled && !own_enabled)
+            bit_pressed = input_users_pad_idle(input_st, joypad, binds,
+                  joypad_info->axis_threshold, 1U << port, kb_blocked) != 0;
+         /* a sharer's only where it has no Hotkey Enable of its own */
+         if (     !bit_pressed
+               && (share & ~share_enablers)
+               && (hk->flags & INPUT_HK_MENU_VALID))
+            bit_pressed = input_users_pad_idle(input_st, joypad, binds,
+                  joypad_info->axis_threshold,
+                  input_hotkey_shared_held(input_st, joypad, binds,
+                     joypad_info->axis_threshold, port,
+                     share & ~share_enablers, i, kb_blocked),
+                  kb_blocked) != 0;
+
          if (     bit_pressed
                || (i == RARCH_MENU_TOGGLE && input_st->platform_menu_button)
                || input_keys_pressed_other_sources(input_st, i, p_new_state))
@@ -14262,17 +17559,29 @@ static void input_keys_pressed(
    blk.joypad              = joypad;
    blk.joypad_info         = joypad_info;
    blk.port                = port;
+   blk.user                = MAX_USERS;
    blk.enable_blocked      = -1;
    blk.libretro_hotkey_set = libretro_hotkey_set;
    blk.keyboard_hotkey_set = keyboard_hotkey_set;
    blk.is_menu             = is_menu;
+   block_mode              = (libretro_hotkey_set && keyboard_hotkey_set) ? 1 : 2;
    blk.mode                = !(input_st->flags & INP_FLAG_BLOCK_HOTKEY) ? 0
-      : (libretro_hotkey_set && keyboard_hotkey_set) ? 1 : 2;
+      : block_mode;
+   /* each controller's hotkeys go by its own Hotkey Enable: a sharer's
+    * are let through while it holds its own, or where it has none (but
+    * see Device Merge) */
+   if (     !blk.mode && enable_hotkey_pressed && !own_enabled
+         && (hk->flags & INPUT_HK_ENABLER))
+      blk.mode             = block_mode;
+   share_open              = share_enabled | (share & ~share_enablers);
+   /* no enabler of its own: nothing blocks the port's, Game Focus too */
+   if (!libretro_hotkey_set && !keyboard_hotkey_set)
+      blk.mode             = 0;
 
    /* Which hotkeys anything could be holding: all that is gone through
     * below. The rest have nothing to do here - but for the menu toggle,
     * which acts on being let go and is always among them. */
-   input_hotkeys_maybe_held(input_st, port, joypad_info, maybe_held);
+   input_hotkeys_maybe_held(input_st, port, joypad_info, share, maybe_held);
 
    /* Only the hotkeys in it are gone through, lowest first as before:
     * a word of it at a time, a set bit at a time. Going through all
@@ -14292,6 +17601,7 @@ static void input_keys_pressed(
       {
          bool other_pressed;
          bool bit_pressed;
+         uint32_t shared_pressed;
 
          i = (hot_word << 5) + (unsigned)compat_ctz(hot);
 
@@ -14306,8 +17616,14 @@ static void input_keys_pressed(
                      kb_blocked,
                      port, RETRO_DEVICE_JOYPAD, 0,
                      i);
+         shared_pressed = (share && INPUT_HOT_BIT(input_hotkey_set.valid, i))
+               ? input_hotkey_shared_held(input_st, joypad, binds,
+                     joypad_info->axis_threshold, port, share, i,
+                     kb_blocked)
+               : 0;
 
          if (     bit_pressed
+               || shared_pressed
                || other_pressed
                || (i == RARCH_MENU_TOGGLE && input_st->platform_menu_button))
          {
@@ -14319,7 +17635,12 @@ static void input_keys_pressed(
              * pressed: F held through a change to fullscreen changed
              * it back. Not the enabler, which is held to reach the
              * others. */
-            if (input_st->flags & INP_FLAG_WAIT_INPUT_RELEASE)
+            /* A captured controller button must not block a new quit
+             * press. The runloop's per-control hold still suppresses
+             * a quit key held across a menu/window transition. Bind
+             * capture keeps its blanket wait until it has finished. */
+            if ((input_st->flags & INP_FLAG_WAIT_INPUT_RELEASE)
+                  && (i != RARCH_QUIT_KEY || kb_blocked))
             {
 #ifdef HAVE_MENU
                /* kept in the hold's own byte, which the wait is armed
@@ -14331,10 +17652,15 @@ static void input_keys_pressed(
                continue;
             }
 
-            if (libretro_hotkey_set || keyboard_hotkey_set)
+            if (libretro_hotkey_set || keyboard_hotkey_set || share_enablers)
             {
                /* Do not block "other source" (input overlay) presses */
-               if (!other_pressed && input_hotkey_blocked(&blk, i))
+               if (     !other_pressed
+                     && !BIT_GET(direct, i)
+                     && (   (shared_pressed && !bit_pressed)
+                         || input_hotkey_blocked(&blk, i))
+                     && !input_hotkey_shared_passes(&blk, shared_pressed,
+                           share_open, share_enablers, i))
                   continue;
             }
 
@@ -14353,7 +17679,9 @@ static void input_keys_pressed(
                if ((input_st->flags & (INP_FLAG_MENU_PRESS_PENDING
                         | INP_FLAG_MENU_PRESS_CANCEL)) != INP_FLAG_MENU_PRESS_PENDING
                      || other_pressed
-                     || !input_hotkey_uses_enable(&blk, i, kb_blocked))
+                     || !((shared_pressed && !bit_pressed)
+                        ? input_share_uses_enable(&blk, shared_pressed, i)
+                        : input_hotkey_uses_enable(&blk, i, kb_blocked)))
                   input_st->flags |= INP_FLAG_MENU_PRESS_CANCEL;
 
                /* Game Focus toggle is always allowed, so it must clear menu cancel */
@@ -14362,6 +17690,18 @@ static void input_keys_pressed(
             }
 
             BIT256_SET_PTR(p_new_state, i);
+
+            /* for Tap Delay: whose tap it swallows */
+            if (i != RARCH_ENABLE_HOTKEY)
+            {
+               uint32_t fired = shared_pressed & share_open;
+               input_enabler_tap.hot |= fired;
+               /* the keyboard's Enable opened it: its tap too */
+               if (fired & share_enablers & ~share_pad)
+                  input_enabler_tap.hot |= 1U << port;
+               if (shared_pressed && !bit_pressed && !other_pressed)
+                  BIT256_SET(input_enabler_tap.solo, i);
+            }
          }
          else
          {
@@ -14393,24 +17733,36 @@ static void input_keys_pressed(
          && !input_st->wait_release_mask[port])
       input_st->flags &= ~INP_FLAG_WAIT_INPUT_RELEASE;
 
-   if (input_st->flags & INP_FLAG_BLOCK_HOTKEY && !enable_hotkey_pressed)
+   if (     ((input_st->flags & INP_FLAG_BLOCK_HOTKEY) || share_enablers)
+         && !enable_hotkey_pressed)
       input_st->input_hotkey_block_counter = 0;
 
    } /* kb_blocked scope */
 }
 
-void input_driver_set_shader_uses_sensors(bool uses)
+void input_driver_shader_sensors_ref(void)
 {
-   retro_atomic_store_release_int(
-         &input_driver_st.shader_uses_sensors, uses ? 1 : 0);
+   retro_atomic_inc_int(&input_driver_st.shader_sensor_readers);
 }
 
-/* The newest the poll has published. Never waits. One reader. */
-void input_driver_read_sensor_snapshot(float *gyro3,
-      float *accel3, float *rest3)
+void input_driver_shader_sensors_unref(void)
 {
-   input_sensor_snap_take(&input_driver_st.sensor_snap,
-         gyro3, accel3, rest3);
+   retro_atomic_dec_int(&input_driver_st.shader_sensor_readers);
+}
+
+void input_driver_shader_sensors_sync(unsigned *counted, unsigned n)
+{
+   if (*counted != n)
+      (void)retro_atomic_fetch_add_int(&input_driver_st.shader_sensor_readers,
+            (int)n - (int)*counted);
+   *counted = n;
+}
+
+/* What the poll has published, one per frame. Never waits. One reader. */
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame)
+{
+   return input_sensor_snap_borrow_frame(&input_driver_st.sensor_snap,
+         frame);
 }
 
 #ifdef HAVE_THREADS
@@ -14426,6 +17778,9 @@ static void input_key_lane_poll(void);
           | (1U << RETRO_DEVICE_ID_JOYPAD_RIGHT)))
 /* in first_press_pending: no press, every unmapped user gets its own port */
 #define INPUT_FIRST_PRESS_GIVE_UP (1U << 31)
+/* in first_press_pending: a controller began or stopped playing as
+ * another user's player; the core is told its controllers again */
+#define INPUT_FIRST_PRESS_ANNOUNCE (1U << 30)
 static bool input_first_press_blocked(void);
 
 #ifdef HAVE_BSV_MOVIE
@@ -14473,7 +17828,7 @@ bool input_driver_netplay_bsv_take_checkpoint(void)
    return true;
 }
 
-bool input_driver_netplay_bsv_next_frame(const void *state, size_t size,
+bool input_driver_netplay_bsv_next_frame(uint8_t **state, size_t *size,
       bool forced)
 {
    bool success;
@@ -14535,6 +17890,14 @@ bool input_config_get_nowinkey_enable(void)
 }
 #endif
 
+#ifdef HAVE_VIDEO_WINDOWS
+bool input_config_get_video_windows_enable(void)
+{
+   settings_t *settings = config_get_ptr();
+   return settings && settings->bools.video_windows_enable;
+}
+#endif
+
 #if defined(_WIN32) && defined(HAVE_WINRAWINPUT)
 bool input_config_get_keyboard_background(void)
 {
@@ -14555,11 +17918,13 @@ bool input_config_get_winraw_player_lights(void)
 }
 #endif
 
+#ifdef HAVE_SDL3
 bool input_config_get_sdl3_system_keyboard(void)
 {
    settings_t *settings = config_get_ptr();
    return settings && settings->bools.input_sdl3_system_keyboard;
 }
+#endif
 
 /* Sensors are allowed; and they are, until the settings say not. */
 bool input_config_get_sensors_enable(void)
@@ -14955,6 +18320,20 @@ const char *input_driver_keyboard_line_view(size_t *cursor)
    return line->buffer;
 }
 
+unsigned input_driver_keyboard_line_state(void)
+{
+   const input_keyboard_line_t *line = &input_driver_st.keyboard_line;
+   return (line->select_all ? INPUT_KEYBOARD_LINE_SELECTED : 0)
+        | (line->rtl        ? INPUT_KEYBOARD_LINE_RTL      : 0);
+}
+
+void input_driver_keyboard_line_changed(void)
+{
+   input_keyboard_line_t *line = &input_driver_st.keyboard_line;
+   line->rtl = line->buffer
+      && input_keyboard_text_rtl(line->buffer, line->size);
+}
+
 bool input_driver_keyboard_line_selected(void)
 {
    return input_driver_st.keyboard_line.select_all;
@@ -14977,6 +18356,29 @@ void input_driver_keyboard_line_append(const char *utf8, size_t len)
 /* What the open line is for, kept for the platform keyboards. */
 static char input_text_entry_label_buf[256];
 static enum input_text_type input_text_entry_type_val;
+
+#if defined(HAVE_COCOATOUCH) || defined(ANDROID)
+/* Seed a newly opened line directly in the storage the platform borrows.
+ * Set fixed before presenting the keyboard, which may call back into us. */
+bool input_keyboard_line_init_native(struct input_keyboard_line *line,
+      const char *initial_text)
+{
+   size_t len;
+   char *buffer = (char*)malloc(INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
+   if (!buffer)
+      return false;
+
+   len = strlcpy(buffer, initial_text ? initial_text : "",
+         INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
+   line->buffer   = buffer;
+   line->capacity = INPUT_NATIVE_KEYBOARD_BUFFER_SIZE - 1;
+   line->size     = len > line->capacity ? line->capacity : len;
+   line->ptr      = line->size;
+   line->rtl      = len && input_keyboard_text_rtl(initial_text, len);
+   line->fixed    = true;
+   return true;
+}
+#endif
 
 /* A line of text is opened for @cb, after any line that was open is let
  * go. Returns where the line's buffer pointer is kept, which the menu
@@ -15005,38 +18407,22 @@ const char **input_driver_text_entry_open(void *userdata,
    buffer = input_keyboard_start_line(userdata,
          &input_driver_st.keyboard_line, cb);
    input_keyboard_capture_hold(INPUT_KEYBOARD_CAPTURE_TEXT);
+#if defined(HAVE_COCOATOUCH)
+   if (ios_keyboard_start(&input_driver_st.keyboard_line, label, initial_text))
+      return buffer;
+#elif defined(ANDROID)
+   if (     config_get_ptr()->bools.input_android_system_keyboard
+         && android_keyboard_start(&input_driver_st.keyboard_line,
+               label, initial_text))
+      return buffer;
+#endif
+
    if (!string_is_empty(initial_text))
    {
       input_driver_keyboard_line_append(initial_text, strlen(initial_text));
       input_driver_st.keyboard_line.select_all =
             input_driver_st.keyboard_line.size > 0;
    }
-
-#if defined(HAVE_COCOATOUCH)
-   if (ios_keyboard_start((char**)buffer,
-         &input_driver_st.keyboard_line.size,
-         &input_driver_st.keyboard_line.ptr,
-         label, cb, userdata))
-   {
-      input_driver_st.keyboard_line.select_all = false;
-      input_driver_st.keyboard_line.capacity   =
-            INPUT_NATIVE_KEYBOARD_BUFFER_SIZE - 1;
-      input_driver_st.keyboard_line.fixed      = true;
-   }
-#elif defined(ANDROID)
-   if (     config_get_ptr()->bools.input_android_system_keyboard
-         && android_keyboard_start((char**)buffer,
-            &input_driver_st.keyboard_line.size,
-            &input_driver_st.keyboard_line.ptr,
-            label, cb, userdata))
-   {
-      input_driver_st.keyboard_line.select_all = false;
-      input_driver_st.keyboard_line.capacity   =
-            INPUT_NATIVE_KEYBOARD_BUFFER_SIZE - 1;
-      input_driver_st.keyboard_line.fixed      = true;
-   }
-#endif
-
    return buffer;
 }
 
@@ -15201,12 +18587,25 @@ static void input_driver_hold_core_input(void)
       }
    }
    input_driver_st.core_hold_armed = true;
+   input_core_read_gate_set(&input_driver_st);
 }
 
 void input_driver_hold_held_input(void)
 {
    input_driver_hold_core_input();
    input_driver_st.held_bits_phase = 1;
+}
+
+/* As input_driver_hold_held_input(), for the end of a text entry. The
+ * key that ended it can reach the poll a frame after its key event -
+ * on Windows with the Qt desktop menu - so what is down is taken on the
+ * first frame and again on the next, whatever else is down beside it,
+ * and the Return that closed the keyboard does not then press OK in
+ * the menu. */
+void input_driver_hold_held_input_late(void)
+{
+   input_driver_hold_core_input();
+   input_driver_st.held_bits_phase = 4;
 }
 
 void input_driver_hold_clear(void)
@@ -15223,6 +18622,7 @@ void input_driver_hold_clear(void)
          sizeof(input_driver_st.core_hold_pointer));
    input_driver_st.core_hold_armed = false;
    input_driver_st.held_bits_phase = 0;
+   input_core_read_gate_set(&input_driver_st);
 }
 
 /* A hotkey that changes the window - fullscreen, with F - fired again
@@ -15253,6 +18653,26 @@ void input_driver_hold_over_window_change(void)
    input_driver_st.held_bits_phase = 3;
    input_held_focused              = 0;
    input_held_deadline             = cpu_features_get_time_usec() + 500000;
+}
+
+/* Takes the frame's buttons and hotkeys into the hold and out of the
+ * frame in one pass, the enabler aside. Only the button words are
+ * held: the analog values are not the hold's. */
+static bool input_driver_hold_take(input_driver_state_t *input_st,
+      input_bits_t *bits)
+{
+   unsigned w;
+   uint32_t any = 0;
+   for (w = 0; w < ARRAY_SIZE(bits->data); w++)
+   {
+      uint32_t held = bits->data[w];
+      if (w == (RARCH_ENABLE_HOTKEY >> 5))
+         held &= ~(UINT32_C(1) << (RARCH_ENABLE_HOTKEY & 31));
+      input_st->held_bits.data[w] = held;
+      bits->data[w]              &= ~held;
+      any                        |= held;
+   }
+   return any != 0;
 }
 
 /* The first frame takes what is down; after that each bit drops out of
@@ -15288,7 +18708,7 @@ bool input_driver_hold_bits(input_bits_t *bits)
       else
          input_held_focused = 0;
       if (     input_held_focused < 3
-            && cpu_features_get_time_usec() < input_held_deadline)
+            && input_st->collect_time_us < input_held_deadline)
       {
          bool enabler = BIT256_GET_PTR(bits, RARCH_ENABLE_HOTKEY) != 0;
          BIT256_CLEAR_ALL_PTR(bits);
@@ -15298,11 +18718,20 @@ bool input_driver_hold_bits(input_bits_t *bits)
       }
       phase = 1;
    }
+   if (phase == 4)
+   {
+      /* after a text entry: see input_driver_hold_held_input_late().
+       * Held back now, and taken again on the next frame with what has
+       * joined it. */
+      input_st->held_bits_phase = (uint8_t)(1 | hotkey);
+      return input_driver_hold_take(input_st, bits);
+   }
    if (phase == 1)
    {
-      input_st->held_bits = *bits;
-      BIT256_CLEAR(input_st->held_bits, RARCH_ENABLE_HOTKEY);
-      phase = 2;
+      /* taken as it is held back: nothing more to drop this frame */
+      held = input_driver_hold_take(input_st, bits);
+      input_st->held_bits_phase = (uint8_t)((held ? 2 : 0) | hotkey);
+      return held;
    }
    input_st->held_bits_phase = (uint8_t)(phase | hotkey);
    for (w = 0; w < ARRAY_SIZE(bits->data); w++)
@@ -15469,6 +18898,25 @@ bool input_driver_overlay_active_page(void)
    return ol && (ol->flags & INPUT_OVERLAY_ALIVE) && ol->active;
 }
 
+bool input_driver_overlay_shown(void)
+{
+   const input_overlay_t *ol = input_driver_st.overlay_ptr;
+   return     ol
+           && (ol->flags & (INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE))
+              == (INPUT_OVERLAY_ALIVE | INPUT_OVERLAY_ENABLE)
+           && !(ol->flags & (INPUT_OVERLAY_STYLUS_HIDDEN
+                 | INPUT_OVERLAY_GAMEPAD_HIDDEN))
+           && ol->active;
+}
+
+bool input_driver_overlay_target_secondary(bool prefer_touch, bool *any_display)
+{
+   uint16_t flags = input_driver_overlay_shown()
+      ? input_driver_st.overlay_ptr->active->flags : OVERLAY_PRIMARY_DISPLAY;
+   *any_display = (flags & OVERLAY_SECONDARY_DISPLAY) != 0;
+   return *any_display || (prefer_touch && !(flags & OVERLAY_PRIMARY_DISPLAY));
+}
+
 /* An overlay is up whose page takes input. */
 bool input_driver_overlay_takes_input(void)
 {
@@ -15537,10 +18985,43 @@ void input_driver_set_platform_menu_button(bool held)
 /* The pointer view is compiled once per poll. */
 static unsigned input_poll_generation = 1;   /* declared above, for the keys */
 
+#ifdef HAVE_OVERLAY
+input_overlay_t *input_driver_editor_overlay(const char *path)
+{
+   input_driver_state_t *st = input_state_get_ptr();
+   input_overlay_t *ol = st->overlay_ptr;
+   if (ol && (!path || (ol->path && !strcmp(path, ol->path))))
+      return ol;
+   return st->overlay_cache_ptr;
+}
+#endif
+
+/* Return whether additional contacts should cancel a Tiles tap. Only an
+ * unambiguous second press supplies a position for the two-finger gesture. */
+bool input_driver_additional_touch(unsigned device, uint32_t *pos, bool *has_pos)
+{
+   int count = input_driver_device_state(0, device, 0,
+         RETRO_DEVICE_ID_POINTER_COUNT);
+   *has_pos = count == 2 && input_driver_device_state(0, device, 1,
+         RETRO_DEVICE_ID_POINTER_PRESSED);
+   if (*has_pos)
+      *pos = input_driver_device_pos(0, device, 1);
+   return count >= 2;
+}
+
 const input_pointer_view_t *input_driver_pointer_view(void)
 {
    static input_pointer_view_t view;
    static unsigned             compiled;
+   unsigned idx = 0;
+#ifdef HAVE_VIDEO_WINDOWS
+   /* the menu's window's touch, and the main window's mouse: their
+    * last places */
+   static uint32_t             window_pos;
+   static uint32_t             mouse_pos;
+   unsigned window;
+   bool down;
+#endif
 
    if (compiled == input_poll_generation)
       return &view;
@@ -15552,7 +19033,9 @@ const input_pointer_view_t *input_driver_pointer_view(void)
    view.flags   = INPUT_PTR_VIEW_VALID;
    view.mouse_pos = input_driver_device_pos(0, RARCH_DEVICE_MOUSE_SCREEN, 0);
    if (input_driver_device_state(0, RETRO_DEVICE_MOUSE, 0,
-            RETRO_DEVICE_ID_MOUSE_LEFT))
+            RETRO_DEVICE_ID_MOUSE_LEFT)
+         || (input_pointers.count &&
+               (input_pointers.frame[0].buttons & INPUT_POINTER_MENU_CLICK)))
       view.flags |= INPUT_PTR_VIEW_MOUSE_LEFT;
    if (input_driver_device_state(0, RETRO_DEVICE_MOUSE, 0,
             RETRO_DEVICE_ID_MOUSE_RIGHT))
@@ -15570,21 +19053,47 @@ const input_pointer_view_t *input_driver_pointer_view(void)
             RETRO_DEVICE_ID_MOUSE_HORIZ_WHEELDOWN))
       view.flags |= INPUT_PTR_VIEW_HWHEEL_DOWN;
 
-   view.ptr_pos   = input_driver_device_pos(0, RETRO_DEVICE_POINTER, 0);
-   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, 0,
+#ifdef HAVE_VIDEO_WINDOWS
+   idx            = input_pointer_main_window_touch();
+#endif
+   view.ptr_pos   = input_driver_device_pos(0, RETRO_DEVICE_POINTER, idx);
+   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, idx,
             RETRO_DEVICE_ID_POINTER_PRESSED))
       view.flags |= INPUT_PTR_VIEW_PTR_PRESSED;
-   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, 0,
+   if (input_driver_device_state(0, RETRO_DEVICE_POINTER, idx,
             RARCH_DEVICE_ID_POINTER_BACK))
       view.flags |= INPUT_PTR_VIEW_PTR_BACK;
 
-   view.scr_pos   = input_driver_device_pos(0, RARCH_DEVICE_POINTER_SCREEN, 0);
-   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, 0,
+   view.scr_pos   = input_driver_device_pos(0, RARCH_DEVICE_POINTER_SCREEN,
+         idx);
+   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, idx,
             RETRO_DEVICE_ID_POINTER_PRESSED))
       view.flags |= INPUT_PTR_VIEW_SCR_PRESSED;
-   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, 0,
+   if (input_driver_device_state(0, RARCH_DEVICE_POINTER_SCREEN, idx,
             RARCH_DEVICE_ID_POINTER_BACK))
       view.flags |= INPUT_PTR_VIEW_SCR_BACK;
+#ifdef HAVE_VIDEO_WINDOWS
+   /* The menu in a window of its own reads that window's first touch
+    * alone: every read above is made all the same, as the driver
+    * takes some by reading */
+   window = video_driver_get_ui_layer_window(VIDEO_WINDOW_UI_MENU);
+   if (window)
+   {
+      uint32_t pos;
+      view.flags    &= INPUT_PTR_VIEW_VALID | INPUT_PTR_VIEW_SCR_BACK;
+      view.mouse_pos = mouse_pos;
+      view.ptr_pos   = 0;
+      if (input_driver_window_touch(window, 0, &pos, &down))
+         window_pos  = pos;
+      else
+         down        = false;
+      view.scr_pos   = window_pos;
+      if (down)
+         view.flags |= INPUT_PTR_VIEW_SCR_PRESSED;
+   }
+   else
+      mouse_pos      = view.mouse_pos;
+#endif
    return &view;
 }
 
@@ -15649,16 +19158,23 @@ int16_t input_driver_device_state(unsigned port,
          port, device, idx, id);
 }
 
-/* The same for the capture of a bind, which reads the mouse buttons
- * and the keys with the frontend's binds and the pad @joy_idx in
- * hand, as it always has. Only while input_driver_has_device_state(). */
+/* The same for the capture of a bind. A mouse is read from the pointer
+ * frame first, as input_driver_device_state() does; the driver is asked
+ * only where no frame holds it, with the frontend's binds and the pad
+ * @joy_idx in hand. Only while input_driver_has_device_state(). */
 int16_t input_driver_bind_capture_state(unsigned joy_idx, unsigned port,
       unsigned device, unsigned idx, unsigned id)
 {
    rarch_joypad_info_t joypad_info;
+   int16_t held;
    input_driver_state_t *input_st          = &input_driver_st;
    settings_t *settings                    = config_get_ptr();
    const input_device_driver_t *joypad     = input_st->primary_joypad;
+
+   /* a driver that publishes its mice does not answer for them */
+   if (     device == RETRO_DEVICE_MOUSE
+         && input_pointer_frame_read(port, device, idx, id, &held))
+      return held;
 
    if (joy_idx >= MAX_USERS)
       joy_idx                 = 0;
@@ -15683,6 +19199,69 @@ int16_t input_driver_bind_capture_state(unsigned joy_idx, unsigned port,
          port, device, idx, id);
 }
 
+void input_driver_companion_key(unsigned key, bool down)
+{
+   input_driver_state_t *input_st = &input_driver_st;
+   if (key < RETROK_BACKSPACE || key >= RETROK_LAST)
+      return;
+   if (down)
+   {
+      input_st->companion_keys[key >> 5]    |=  (1u << (key & 31));
+      input_st->companion_keys_up[key >> 5] &= ~(1u << (key & 31));
+   }
+   else if (input_st->companion_keys[key >> 5] & (1u << (key & 31)))
+      input_st->companion_keys_up[key >> 5] |=  (1u << (key & 31));
+}
+
+void input_driver_companion_keys_clear(void)
+{
+   memset(input_driver_st.companion_keys, 0,
+         sizeof(input_driver_st.companion_keys));
+   memset(input_driver_st.companion_keys_up, 0,
+         sizeof(input_driver_st.companion_keys_up));
+}
+
+void input_driver_bind_capture_keys(unsigned joy_idx, uint32_t *down)
+{
+   static uint16_t keys[RETROK_LAST];
+   /* no key is a hotkey's: each is read as the port's own */
+   static const uint8_t bind[RETROK_LAST] = {0};
+   input_driver_state_t *input_st         = &input_driver_st;
+   unsigned b;
+
+   if (input_st->current_driver->keys_down)
+   {
+      /* bit n is keys[n], so with each key its own number @down is
+       * written as it is kept */
+      if (!keys[RETROK_LAST - 1])
+         for (b = 0; b < RETROK_LAST; b++)
+            keys[b] = (uint16_t)b;
+      input_st->current_driver->keys_down(input_st->current_data, 0,
+            keys, bind, RETROK_LAST, down);
+      down[0] &= ~((1u << RETROK_BACKSPACE) - 1);
+#ifdef WEBOS
+      /* the remote's Back answers only a read of the key by itself */
+      if (input_driver_bind_capture_state(joy_idx, 0,
+               RETRO_DEVICE_KEYBOARD, 0, RETROK_BACKSPACE))
+         down[RETROK_BACKSPACE >> 5] |= (1u << (RETROK_BACKSPACE & 31));
+#endif
+   }
+   else
+      for (b = RETROK_BACKSPACE; b < RETROK_LAST; b++)
+         if (input_driver_bind_capture_state(joy_idx, 0,
+                  RETRO_DEVICE_KEYBOARD, 0, b))
+            down[b >> 5] |= (1u << (b & 31));
+
+   /* and those held in a companion window, which the driver cannot
+    * see; those let go meanwhile are seen this once */
+   for (b = 0; b < ARRAY_SIZE(input_st->companion_keys); b++)
+   {
+      down[b]                       |=  input_st->companion_keys[b];
+      input_st->companion_keys[b]   &= ~input_st->companion_keys_up[b];
+      input_st->companion_keys_up[b] = 0;
+   }
+}
+
 /* A controller as the controller has it - its own buttons, axes and
  * hats, not the RetroPad's - for the capture of a bind. The menu read
  * the joypad drivers for this itself, and polled them; it asks here.
@@ -15692,7 +19271,7 @@ int16_t input_driver_bind_capture_state(unsigned joy_idx, unsigned port,
  * mask of its directions held OR-ed in. With @poll the joypad driver
  * is polled first, as the capture does once a frame. */
 void input_driver_capture_pad(unsigned pad, bool poll,
-      bool *buttons, unsigned num_buttons,
+      input_bits_t *buttons, unsigned num_buttons,
       int16_t *axes, unsigned num_axes,
       uint16_t *hats, unsigned num_hats)
 {
@@ -15705,23 +19284,98 @@ void input_driver_capture_pad(unsigned pad, bool poll,
    if (!joypad)
       return;
    {
+      const input_pad_view_t *view = NULL;
+      bool checked;
+
       if (poll && joypad->poll)
          joypad->poll();
 
+      /* Borrow only after polling. The menu keeps its readings across
+       * polls, so write them straight into the caller's storage. */
+      if (joypad->view && pad < MAX_USERS)
+      {
+         checked = input_snapshot_driver_checked(joypad);
+         if (checked)
+            view = joypad->view(pad);
+      }
+      else
+         checked = buttons && joypad->get_buttons
+               && input_snapshot_driver_checked(joypad);
+
       if (buttons)
-         for (i = 0; i < num_buttons; i++)
-            buttons[i] = joypad->button(pad, (uint16_t)i);
+      {
+         unsigned words = num_buttons >> 5;
+         unsigned bits  = num_buttons & 31;
+         if (view && words >= ARRAY_SIZE(buttons->data))
+            memcpy(buttons->data, view->buttons.data, sizeof(buttons->data));
+         else if (view && num_buttons == 219)
+         {
+            /* The menu captures six whole words and part of the seventh. */
+            memcpy(buttons->data, view->buttons.data,
+                  words * sizeof(buttons->data[0]));
+            buttons->data[words] = view->buttons.data[words] & ((1u << bits) - 1);
+            buttons->data[words + 1] = 0;
+         }
+         else if (view && num_buttons && num_buttons <= 32)
+         {
+            buttons->data[0] = num_buttons == 32 ? view->buttons.data[0]
+                  : view->buttons.data[0] & ((1u << bits) - 1);
+            for (i = 1; i < ARRAY_SIZE(buttons->data); i++)
+               buttons->data[i] = 0;
+         }
+         else if (view || (checked && joypad->get_buttons))
+         {
+            if (!view)
+               joypad->get_buttons(pad, buttons);
+            else if (words)
+               memcpy(buttons->data, view->buttons.data,
+                     words * sizeof(buttons->data[0]));
+            i = words;
+            if (bits && i < ARRAY_SIZE(buttons->data))
+            {
+               buttons->data[i] = (view ? view->buttons.data[i] : buttons->data[i])
+                     & ((1u << bits) - 1);
+               i++;
+            }
+            for (; i < ARRAY_SIZE(buttons->data); i++)
+               buttons->data[i] = 0;
+         }
+         else
+            for (i = 0; i < num_buttons; i++)
+               if (joypad->button(pad, (uint16_t)i))
+                  BIT256_SET_PTR(buttons, i);
+      }
 
       if (axes)
-         for (i = 0; i < num_axes; i++)
+      {
+         i = 0;
+         if (view)
+         {
+            i = num_axes < INPUT_PAD_VIEW_AXES ? num_axes : INPUT_PAD_VIEW_AXES;
+            memcpy(axes, view->axes, i * sizeof(*axes));
+         }
+         for (; i < num_axes; i++)
          {
             axes[i]  = joypad->axis(pad, AXIS_POS(i));
             axes[i] += joypad->axis(pad, AXIS_NEG(i));
          }
-
+      }
       if (hats)
          for (i = 0; i < num_hats; i++)
          {
+            if (view && i < INPUT_PAD_VIEW_HATS)
+            {
+               unsigned dirs = view->hats >> (4 * i);
+               if (dirs & 1)
+                  hats[i] |= HAT_UP_MASK;
+               if (dirs & 2)
+                  hats[i] |= HAT_DOWN_MASK;
+               if (dirs & 4)
+                  hats[i] |= HAT_LEFT_MASK;
+               if (dirs & 8)
+                  hats[i] |= HAT_RIGHT_MASK;
+               continue;
+            }
             if (joypad->button(pad, HAT_MAP(i, HAT_UP_MASK)))
                hats[i] |= HAT_UP_MASK;
             if (joypad->button(pad, HAT_MAP(i, HAT_DOWN_MASK)))
@@ -15732,6 +19386,77 @@ void input_driver_capture_pad(unsigned pad, bool poll,
                hats[i] |= HAT_RIGHT_MASK;
          }
    }
+}
+
+/* For the menu's press indicator when controllers share a name.
+ * Fold the buttons onto 32 bits and the hat directions onto bits 28-31.
+ * Read axes in place on the snapshot bridge, filling any missing axes
+ * and hats as other readers do. */
+const int16_t *input_driver_pad_held(unsigned s, uint32_t *held,
+      int16_t scratch[INPUT_PAD_VIEW_AXES])
+{
+   unsigned w;
+   uint32_t down = 0;
+   uint32_t hats = 0;
+   const int16_t *axes = scratch;
+   const input_device_driver_t *joypad;
+
+   if (s >= MAX_INPUT_DEVICES || !*input_driver_st.input_device_info[s].name)
+      return NULL;
+
+   joypad = INPUT_JOYPAD_FOR_READ(&input_driver_st, input_driver_st.primary_joypad);
+   if (!joypad)
+   {
+      *held = 0;
+      memset(scratch, 0, INPUT_PAD_VIEW_AXES * sizeof(*scratch));
+      return scratch;
+   }
+   if (joypad == &input_snapshot_bridge.adapter && s < MAX_USERS)
+   {
+      const input_pad_view_t *view = input_snapshot_view(s);
+      input_pad_snapshot_t *snap   = &input_snapshot_bridge.pads[s];
+      /* a copy holds the hats and axes read before; a lent view,
+       * all */
+      if (view == &snap->copy)
+      {
+         unsigned h;
+         for (h = 0; h < INPUT_SNAPSHOT_HATS; h++)
+            if (!(snap->hats_known & (1 << h)))
+               input_snapshot_fetch_hat(input_snapshot_bridge.real,
+                     &snap->copy, s, h);
+         for (h = 0; h < INPUT_SNAPSHOT_AXES; h++)
+            if (!(snap->axes_known & (1 << h)))
+               input_snapshot_fetch_axis(input_snapshot_bridge.real,
+                     &snap->copy, s, h);
+         snap->hats_known = snap->hats_used =
+            (1 << INPUT_SNAPSHOT_HATS) - 1;
+         snap->axes_known = snap->axes_used =
+            (1 << INPUT_SNAPSHOT_AXES) - 1;
+      }
+      for (w = 0; w < ARRAY_SIZE(view->buttons.data); w++)
+         down |= view->buttons.data[w];
+      hats = view->hats;
+      axes = view->axes;
+   }
+   else
+   {
+      /* as the bind capture reads one: the buttons the menu binds */
+      uint16_t pad_hats[INPUT_PAD_VIEW_HATS];
+      input_bits_t buttons;
+      BIT256_CLEAR_ALL(buttons);
+      memset(pad_hats, 0, sizeof(pad_hats));
+      input_driver_capture_pad(s, false, &buttons, 219,
+            scratch, INPUT_PAD_VIEW_AXES, pad_hats, INPUT_PAD_VIEW_HATS);
+      for (w = 0; w < ARRAY_SIZE(buttons.data); w++)
+         down |= buttons.data[w];
+      for (w = 0; w < INPUT_PAD_VIEW_HATS; w++)
+         hats |= (uint32_t)(pad_hats[w] >> HAT_RIGHT_SHIFT) << (w * 4);
+   }
+   /* every hat onto the same four bits */
+   hats   |= hats >> 8;
+   hats   |= hats >> 4;
+   *held = down | ((hats & 0xf) << 28);
+   return axes;
 }
 
 /* The device drivers are polled, and nothing else of a poll is done:
@@ -15953,6 +19678,8 @@ void input_driver_poll(void)
          > MAX_USERS) ? MAX_USERS
          : (uint8_t)settings->uints.input_max_users;
 
+   CORE_INSTANCE_PROBE("input_poll", NULL, CORE_INSTANCE_MAIN_SLOT);
+
 #ifdef HAVE_THREADS
    /* a restart of the joypad driver that another thread asked for:
     * before anything of it is polled or read */
@@ -15985,8 +19712,24 @@ void input_driver_poll(void)
 #ifdef HAVE_OPENXR
    input_openxr_poll(max_users, settings->uints.video_openxr_controllers,
          settings->uints.video_openxr_laser,
-         settings->uints.video_openxr_laser_beam, input_axis_threshold);
+         settings->uints.video_openxr_laser_beam,
+         settings->uints.video_openxr_touch_hands,
+         settings->uints.video_openxr_touch_button,
+         settings->bools.video_openxr_touch_passthrough,
+         input_axis_threshold);
 #endif
+   if (input_join_stale(settings))
+   {
+      uint8_t join[MAX_USERS];
+      input_join_make(settings, join);
+      if (memcmp(join, input_join_to, sizeof(join)))
+      {
+         input_remapping_update_port_map();
+         /* not while netplay or a replay owns the ports */
+         if (!input_first_press_blocked())
+            input_st->first_press_pending |= INPUT_FIRST_PRESS_ANNOUNCE;
+      }
+   }
    input_poll_generation++;
    input_port_keys_at_poll(input_st->current_driver,
          input_st->current_data, max_users);
@@ -16033,7 +19776,7 @@ void input_driver_poll(void)
    {
       bool sensors_on  = settings->bools.input_sensors_enable;
       bool shader_uses = sensors_on && retro_atomic_load_acquire_int(
-               &input_st->shader_uses_sensors);
+               &input_st->shader_sensor_readers) > 0;
       bool want        = shader_uses
          || (sensors_on && (   input_st->core_accel_rate
                             || input_st->core_gyro_rate));
@@ -16064,37 +19807,29 @@ void input_driver_poll(void)
 
       if (shader_uses || !input_st->sensor_snap_quiet)
       {
+         /* Filled where the video thread will read it */
+         float *v = input_sensor_snap_lend(&input_st->sensor_snap);
          if (shader_uses)
          {
-            /* Cache sensor values so shader backends on the video thread
-             * read a consistent per-frame snapshot instead of calling
-             * into the input subsystem directly. */
-            input_st->sensor_gyroscope_cache[0]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_X);
-            input_st->sensor_gyroscope_cache[1]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Y);
-            input_st->sensor_gyroscope_cache[2]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Z);
-            input_st->sensor_accelerometer_cache[0] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_X);
-            input_st->sensor_accelerometer_cache[1] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Y);
-            input_st->sensor_accelerometer_cache[2] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Z);
+            v[INPUT_SENSOR_SNAP_GYRO]      = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_X);
+            v[INPUT_SENSOR_SNAP_GYRO  + 1] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Y);
+            v[INPUT_SENSOR_SNAP_GYRO  + 2] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_GYROSCOPE_Z);
+            v[INPUT_SENSOR_SNAP_ACCEL]     = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_X);
+            v[INPUT_SENSOR_SNAP_ACCEL + 1] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Y);
+            v[INPUT_SENSOR_SNAP_ACCEL + 2] = input_get_sensor_state_internal(settings, 0, RETRO_SENSOR_ACCELEROMETER_Z);
          }
          else
-         {
-            memset(input_st->sensor_gyroscope_cache,     0,
-                  sizeof(input_st->sensor_gyroscope_cache));
-            memset(input_st->sensor_accelerometer_cache, 0,
-                  sizeof(input_st->sensor_accelerometer_cache));
-         }
+            memset(v, 0, INPUT_SENSOR_SNAP_REST * sizeof(float));
+         memcpy(v + INPUT_SENSOR_SNAP_REST, input_st->sensor_accelerometer_rest,
+               sizeof(input_st->sensor_accelerometer_rest));
          input_st->sensor_snap_quiet = !shader_uses;
-
-         /* Published as one snapshot for the shader backends' reads
-          * on the video thread (input_driver_read_sensor_snapshot()) */
-         input_sensor_snap_publish(&input_st->sensor_snap,
-               input_st->sensor_gyroscope_cache,
-               input_st->sensor_accelerometer_cache,
-               input_st->sensor_accelerometer_rest);
+         input_sensor_snap_commit(&input_st->sensor_snap);
       }
    }
 
 #ifdef HAVE_OVERLAY
+   /* What waited for a page queued for the driver last frame */
+   input_overlay_reap();
    if (      input_st->overlay_ptr
          && (input_st->overlay_ptr->flags & INPUT_OVERLAY_ALIVE))
    {
@@ -16104,7 +19839,7 @@ void input_driver_poll(void)
          : settings->floats.input_overlay_opacity;
 
       {
-         unsigned mapped_port   = settings->uints.input_remap_ports[0];
+         unsigned mapped_port   = input_user_port(settings, 0);
          input_analog_dpad_mode = input_analog_dpad_mode_in_effect(
                input_analog_dpad_mode,
                mapped_port < MAX_USERS
@@ -16117,7 +19852,8 @@ void input_driver_poll(void)
          input_overlay_load_active_geom(
                input_st->overlay_ptr, input_overlay_opacity);
 #ifdef HAVE_RPNG
-      input_overlay_animate(input_st->overlay_ptr, cpu_features_get_time_usec());
+      if (input_st->overlay_ptr->flags & INPUT_OVERLAY_HAS_LOOPS)
+         input_overlay_animate(input_st->overlay_ptr, cpu_features_get_time_usec());
 #endif
       input_poll_overlay(
             !!(input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED),
@@ -16248,7 +19984,7 @@ void input_driver_poll(void)
             input_st->first_press_pending = INPUT_FIRST_PRESS_GIVE_UP;
          else if (  input_st->first_press_live
                && !menu_alive
-               && settings->uints.input_remap_ports[i] >= MAX_USERS
+               && input_user_port(settings, (unsigned)i) >= MAX_USERS
                && joypad)
          {
             /* The d-pad does not count: idle axes of some receivers
@@ -16283,11 +20019,14 @@ void input_driver_poll(void)
 #ifdef HAVE_NETWORKGAMEPAD
                pad |= net;
 #endif
+               /* one playing as another user's player presses for
+                * that user */
                if (     (edge & pad)
                      || !settings->uints.input_assign_ports_keyboard
                      || !joypad->query_pad
                      || !joypad->query_pad(joypad_info[i].joy_idx))
-                  input_st->first_press_pending |= (1U << i);
+                  input_st->first_press_pending |= 1U << (input_join_to[i]
+                        ? input_join_to[i] - 1u : (unsigned)i);
             }
             input_st->first_press_released[i] |=
                ~held & INPUT_FIRST_PRESS_BUTTONS;
@@ -16297,7 +20036,7 @@ void input_driver_poll(void)
          if (do_remap)
          {
          input_bits_t current_inputs;
-         unsigned mapped_port            = settings->uints.input_remap_ports[i];
+         unsigned mapped_port            = input_user_port(settings, (unsigned)i);
          /* mapped to no core port: nothing to remap */
          unsigned device                 = (mapped_port < MAX_USERS)
             ? (settings->uints.input_libretro_device[mapped_port] & RETRO_DEVICE_MASK)
@@ -16349,7 +20088,34 @@ void input_driver_poll(void)
                if (joypad)
                {
                   unsigned k;
-                  int32_t ret = input_state_wrap(
+                  /* What the mapper below reads of the pad besides the
+                   * presses: a button's pressure only where it is
+                   * remapped (the keyboard mapper takes the presses
+                   * alone), a stick's axes only where one is. A
+                   * stick nothing reads is not read. */
+                  uint16_t remap_pressure = 0;
+                  uint8_t  remap_axes     = 0;
+                  int32_t ret;
+
+                  if (device == RETRO_DEVICE_KEYBOARD)
+                  {
+                     const unsigned *keys =
+                        settings->uints.input_keymapper_ids[i];
+                     for (k = 0; k < 8; k++)
+                        if (keys[RARCH_FIRST_CUSTOM_BIND + k] != RETROK_UNKNOWN)
+                           remap_axes |= (uint8_t)(1u << k);
+                  }
+                  else
+                  {
+                     /* (made already, unless an accessibility
+                      * override answered for the work first) */
+                     if (!input_remap_kept.valid)
+                        input_remap_kept_make();
+                     remap_pressure = input_remap_kept.moved16[i];
+                     remap_axes     = input_remap_kept.axes_moved[i];
+                  }
+
+                  ret = input_state_wrap(
                         input_st->current_driver,
                         input_st->current_data,
                         joypad,
@@ -16361,27 +20127,35 @@ void input_driver_poll(void)
 
                   for (k = 0; k < RARCH_FIRST_CUSTOM_BIND; k++)
                   {
-                     if (ret & (1 << k))
-                     {
-                        bool valid_bind  =
-                           RETRO_KEYBIND_VALID(&input_config_binds[i][k]);
+                     bool pressed = (ret & (1 << k)) != 0;
+                     const struct retro_keybind *bind =
+                        &input_config_binds[i][k];
 
-                        if (valid_bind)
-                        {
-                           int16_t   val =
-                              input_joypad_analog_button(
-                                    input_st->port_deadzone[i][1],
-                                    input_analog_sensitivity,
-                                    joypad,
-                                    &joypad_info[i],
-                                    k,
-                                    &input_config_binds[i][k]
-                                    );
-                           if (val)
-                              p_new_state->analog_buttons[k] = val;
-                        }
-
+                     if (pressed)
                         BIT256_SET_PTR(p_new_state, k);
+
+                     /* A button bound to an axis (a trigger) has a
+                      * pressure before it counts as pressed, which is
+                      * past the axis threshold: a remap carries it
+                      * from 0, as the button's own read does. */
+                     if (     ((remap_pressure >> k) & 1)
+                           && RETRO_KEYBIND_VALID(bind)
+                           && (pressed
+                              || bind->joyaxis != AXIS_NONE
+                              || joypad_info[i].auto_binds[k].joyaxis
+                                 != AXIS_NONE))
+                     {
+                        int16_t   val =
+                           input_joypad_analog_button(
+                                 input_st->port_deadzone[i][1],
+                                 input_analog_sensitivity,
+                                 joypad,
+                                 &joypad_info[i],
+                                 k,
+                                 bind
+                                 );
+                        if (val)
+                           p_new_state->analog_buttons[k] = val;
                      }
                   }
 
@@ -16392,6 +20166,8 @@ void input_driver_poll(void)
                   {
                      int16_t stick_x = 0;
                      int16_t stick_y = 0;
+                     if (!((remap_axes >> (k * 4)) & 0x0F))
+                        continue;
                      if (input_joypad_analog_stick(
                               input_analog_dpad_mode,
                               input_st->port_deadzone[i][0],
@@ -16518,8 +20294,14 @@ void input_driver_poll(void)
                         current_button_value |= BIT256_GET(ol_state->buttons, j);
                   }
 #endif
+                  /* Pressed, or pressed in part: a trigger short of
+                   * the axis threshold has a pressure but no press.
+                   * What it is remapped onto gets the pressure - a
+                   * button without the press, a stick axis as far as
+                   * it is pulled. */
                   remap_valid                   =
-                        (current_button_value == 1)
+                        (     (current_button_value == 1)
+                           || p_new_state->analog_buttons[j])
                      && (j != remap_button)
                      && (remap_button != RARCH_UNMAPPED);
 
@@ -16542,7 +20324,8 @@ void input_driver_poll(void)
                            ? p_new_state->analog_buttons[j]
                            : 0x7fff;
 
-                        BIT256_SET(handle->buttons[i], remap_button);
+                        if (current_button_value == 1)
+                           BIT256_SET(handle->buttons[i], remap_button);
 
                         /* If there are multiple physical buttons remapped to
                          * the same virtual button, e.g. A and B on the
@@ -16730,7 +20513,10 @@ void input_driver_poll(void)
          }
       }
       if (!any)
+      {
          input_st->core_hold_armed = false;
+         input_core_read_gate_set(input_st);
+      }
    }
 }
 
@@ -16941,6 +20727,7 @@ static int16_t input_cmd_state(input_driver_state_t *input_st,
    return result;
 }
 
+static uint16_t input_enabler_tap_first(input_driver_state_t *input_st);
 #ifdef HAVE_POCKET_MENU
 /* Pocket Menu Joypad Sensitivity: an action-button change is held for
  * 'frames' frames before the core sees it, so buttons meant together
@@ -17108,8 +20895,28 @@ int16_t input_driver_state_wrapper(unsigned port, unsigned device,
 
    /* buttons and keys held back since the menu closed, until let go;
     * and the enabler's game buttons (Hotkey Enable Tap Delay) */
-   if (input_st->core_hold_armed | input_st->enabler_tap_active)
+   if (input_st->core_read_gate)
    {
+      /* Tap Delay: a press of an idle enabler, polled after the hotkey
+       * pass */
+      if (     input_enabler_tap.idle_mask
+            && port == input_enabler_tap.port
+            && (device & RETRO_DEVICE_MASK) == RETRO_DEVICE_JOYPAD
+            && idx == 0)
+      {
+         uint16_t bits = (id == RETRO_DEVICE_ID_JOYPAD_MASK)
+            ? (uint16_t)result
+            : (id < RARCH_FIRST_CUSTOM_BIND && result)
+            ? (uint16_t)(1u << id) : 0;
+         if (bits & input_enabler_tap.idle_mask)
+         {
+            uint16_t first = input_enabler_tap_first(input_st);
+            if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
+               result = (int16_t)((uint16_t)result & ~first);
+            else if (first & bits)
+               result = 0;
+         }
+      }
       if (     input_st->enabler_tap_active
             && port == input_enabler_tap.port
             && (device & RETRO_DEVICE_MASK) == RETRO_DEVICE_JOYPAD
@@ -17482,9 +21289,19 @@ void input_first_press_apply(void)
                MESSAGE_QUEUE_ICON_DEFAULT, MESSAGE_QUEUE_CATEGORY_INFO);
    }
 
-   /* the core is told the port's device, which the setting keeps */
-   if (mapped)
+   /* the core is told the port's device, which the setting keeps; not
+    * for a join once netplay or a replay owns the ports */
+   if (     mapped
+         || (   (pending & INPUT_FIRST_PRESS_ANNOUNCE)
+             && !input_first_press_blocked()))
       command_event(CMD_EVENT_CONTROLLER_INIT, NULL);
+}
+
+unsigned input_remapping_user_port(unsigned user)
+{
+   if (user >= MAX_USERS)
+      return MAX_USERS;
+   return input_user_port(config_get_ptr(), user);
 }
 
 void input_remapping_update_port_map(void)
@@ -17496,6 +21313,7 @@ void input_remapping_update_port_map(void)
    bool unmapped                      = false;
 
    input_config_binds_changed();
+   input_join_make(settings, input_join_to);
 
    /* First pass: 'reset' port map */
    for (i = 0; i < MAX_USERS; i++)
@@ -17506,7 +21324,7 @@ void input_remapping_update_port_map(void)
     * 'input_remap_ports' */
    for (i = 0; i < MAX_USERS; i++)
    {
-      unsigned remap_port = settings->uints.input_remap_ports[i];
+      unsigned remap_port = input_remapping_user_port(i);
 
       if (remap_port < MAX_USERS)
       {
@@ -17541,6 +21359,105 @@ void input_remapping_update_port_map(void)
    /* the poll looks for a first press only while there is a user
     * with no core port */
    input_st->first_press_live = unmapped && input_st->first_press_on;
+}
+
+/* The users on @user's core port, as bits, @user among them; @user
+ * alone on None, but for user 1, with core port 1's users. */
+static uint32_t input_port_sharers(const settings_t *settings,
+      unsigned user);
+
+/* The user the hotkeys are read on, as
+ * input_driver_collect_system_input() works it out: user 1, or with
+ * Hotkeys Follow Player 1 the first user on core port 1. */
+static unsigned input_hotkey_user(const settings_t *settings)
+{
+   unsigned user;
+   if (!settings->bools.input_hotkey_follows_player1)
+      return 0;
+   user = settings->uints.input_remap_port_map[0][0];
+   return (user < MAX_USERS) ? user : 0;
+}
+
+unsigned input_config_hotkey_user(void)
+{
+   return input_hotkey_user(config_get_ptr());
+}
+
+/* As input_port_sharers(), by the join the poll will make: the menu
+ * shows a change before any core runs. */
+static uint32_t input_port_sharers_live(const settings_t *settings,
+      unsigned user)
+{
+   unsigned u;
+   uint32_t users        = 0;
+   const unsigned *ports = settings->uints.input_remap_ports;
+   unsigned port         = ports[input_config_user_player(user)];
+   if (port >= MAX_USERS && !user)
+      port = 0;
+   if (port < MAX_USERS)
+      for (u = 0; u < MAX_USERS; u++)
+         if (ports[input_config_user_player(u)] == port)
+            users |= 1U << u;
+   return users | (1U << user);
+}
+
+uint32_t input_config_hotkey_listen_slots(void)
+{
+   unsigned u;
+   uint32_t slots             = 0;
+   const settings_t *settings = config_get_ptr();
+   unsigned max_users         = settings->uints.input_max_users;
+   /* who fires the hotkeys: the users on the hotkey user's core port */
+   uint32_t users             = input_port_sharers_live(settings,
+         input_hotkey_user(settings));
+
+   if (max_users > MAX_USERS)
+      max_users = MAX_USERS;
+   for (u = 1; u < max_users; u++)
+   {
+      unsigned s = settings->uints.input_joypad_index[u];
+      if (     (users & (1U << u))
+            && s < MAX_INPUT_DEVICES
+            && s != settings->uints.input_joypad_index[0])
+         slots |= 1U << s;
+   }
+   return slots;
+}
+
+bool input_config_hotkey_bind_own(unsigned slot, unsigned id)
+{
+   uint16_t joykey;
+   uint32_t joyaxis;
+   const settings_t *settings = config_get_ptr();
+
+   /* a RetroPad bind is always its user's, in the set */
+   if (id < RARCH_FIRST_META_KEY || id >= RARCH_BIND_LIST_END)
+      return false;
+   input_config_plays_as_hotkey(slot, id, &joykey, &joyaxis);
+   if (joykey != NO_BTN || joyaxis != AXIS_NONE)
+      return true;
+   return slot != settings->uints.input_joypad_index[0]
+      && slot != settings->uints.input_joypad_index[
+            input_hotkey_user(settings)];
+}
+
+static uint32_t input_port_sharers(const settings_t *settings,
+      unsigned user)
+{
+   unsigned port;
+   uint32_t first = 0;
+   for (port = 0; port < MAX_USERS; port++)
+   {
+      const unsigned *u = settings->uints.input_remap_port_map[port];
+      uint32_t users    = 0;
+      for (; *u < MAX_USERS; u++)
+         users |= 1U << *u;
+      if (users & (1U << user))
+         return users;
+      if (!port && !user)
+         first = users;
+   }
+   return first | (1U << user);
 }
 
 void input_remapping_deinit(bool save_remap)
@@ -17641,19 +21558,45 @@ INPUT_NOINLINE static void input_entries_work_frame(
       input_driver_state_t *input_st,
       const input_device_driver_t *joypad,
       unsigned hotkey_port, bool device_merge,
-      input_bits_t *current_bits)
+      input_bits_t *current_bits, retro_time_t now_us)
 {
    /* (one being assigned by pressing takes the pad's buttons first:
     * on an empty row there can be one with no entries yet) */
    if (input_entries.work & 2)
-      input_entry_capture_frame(current_bits);
+      input_entry_capture_frame(current_bits, now_us);
    if (input_entries.work & 1)
    {
       input_entries_frame(input_st, joypad, hotkey_port,
-            device_merge, current_bits);
+            device_merge, current_bits, now_us);
       if (input_entries.command_count)
          input_entries_commands();
    }
+}
+
+/* Of @users, each one's RetroPad buttons on its own enabler's button */
+static uint16_t input_enabler_tap_sharers(uint32_t users)
+{
+   uint16_t mask = 0;
+   for (; users; users &= users - 1)
+   {
+      rarch_joypad_info_t info;
+      const input_share_hot_t *t;
+      uint16_t en;
+      unsigned id;
+      unsigned user = (unsigned)compat_ctz(users);
+      input_user_joypad_info(&info, user, 0.0f);
+      t  = input_share_hot_get(user, info.auto_binds);
+      en = t->key[RARCH_ENABLE_HOTKEY - RARCH_FIRST_META_KEY];
+      if (en == NO_BTN)
+         continue;
+      for (id = 0; id < RARCH_FIRST_CUSTOM_BIND; id++)
+      {
+         const struct retro_keybind *b = &input_config_binds[user][id];
+         if ((b->joykey != NO_BTN ? b->joykey : info.auto_binds[id].joykey) == en)
+            mask |= (uint16_t)(1u << id);
+      }
+   }
+   return mask;
 }
 
 /* The hotkey port's RetroPad buttons sharing the enabler's button or key */
@@ -17689,92 +21632,206 @@ INPUT_NOINLINE static void input_enabler_tap_mask(unsigned hotkey_port)
    input_enabler_tap.gen  = gen;
 }
 
+static void input_enabler_tap_idle(input_driver_state_t *input_st)
+{
+   memset(input_enabler_tap.user, 0, sizeof(input_enabler_tap.user));
+   BIT256_CLEAR_ALL(input_enabler_tap.solo);
+   input_enabler_tap.busy       = input_enabler_tap.pass  = 0;
+   input_enabler_tap.withhold   = input_enabler_tap.force = 0;
+   input_enabler_tap.idle       = input_enabler_tap.idle_mask = 0;
+   input_st->enabler_tap_active = false;
+   input_st->enabler_tap_idle   = false;
+   input_core_read_gate_set(input_st);
+}
+
+/* The core's poll comes after the hotkey pass, so it has an enabler's
+ * press a frame before the tap does: of the idle users, the enabler
+ * buttons of those it has holding theirs. */
+INPUT_NOINLINE static uint16_t input_enabler_tap_first(
+      input_driver_state_t *input_st)
+{
+   const input_device_driver_t *joypad = INPUT_JOYPAD_FOR_READ(
+         input_st, input_st->primary_joypad);
+   float axis_threshold = config_get_ptr()->floats.input_axis_threshold;
+   uint32_t users       = input_enabler_tap.idle;
+   uint16_t first       = 0;
+   for (; users; users &= users - 1)
+   {
+      rarch_joypad_info_t info;
+      unsigned user = (unsigned)compat_ctz(users);
+      input_user_joypad_info(&info, user, axis_threshold);
+      if (user != input_enabler_tap.hotkey_port)
+      {
+         if (input_hotkey_share_pad(joypad, &info, user,
+                  RARCH_ENABLE_HOTKEY))
+            first |= input_enabler_tap_sharers(1U << user);
+      }
+      else if (input_state_wrap(input_st->current_driver,
+               input_st->current_data, joypad, &info,
+               (const retro_keybind_set *)input_config_binds,
+               (input_st->flags & INP_FLAG_KB_MAPPING_BLOCKED) != 0,
+               user, RETRO_DEVICE_JOYPAD, 0, RARCH_ENABLE_HOTKEY))
+         first |= input_enabler_tap.mask;
+   }
+   return first & input_enabler_tap.idle_mask;
+}
+
 INPUT_NOINLINE static void input_enabler_tap_frame(
       input_driver_state_t *input_st, unsigned delay_ms,
-      unsigned hotkey_port, bool menu_alive, const input_bits_t *bits)
+      unsigned hotkey_port, bool menu_alive, const input_bits_t *bits,
+      retro_time_t now_us)
 {
-   bool down    = input_enabler_tap.down;
-   bool hotkey  = false;
+   uint32_t down     = input_enabler_tap.down;
+   uint32_t hot      = input_enabler_tap.hot;
+   uint32_t read     = input_enabler_tap.read;
+   uint32_t busy     = 0;
+   uint32_t pass     = 0;
+   uint32_t todo;
+   uint16_t withhold = 0;
+   uint16_t force    = 0;
+   uint16_t passing  = 0;
    unsigned w;
 
-   input_enabler_tap.down = false;
+   input_enabler_tap.down = 0;
+   input_enabler_tap.hot  = 0;
+   input_enabler_tap.read = 0;
    if (     !menu_alive
          && input_enabler_tap.gen != input_config_binds_generation() + 1)
       input_enabler_tap_mask(hotkey_port);
-   if (menu_alive || !input_enabler_tap.mask)
+   if (menu_alive)
    {
-      input_enabler_tap.state    = ENABLER_TAP_IDLE;
-      input_enabler_tap.withhold = input_enabler_tap.force = 0;
-      input_st->enabler_tap_active = false;
+      input_enabler_tap_idle(input_st);
       return;
    }
-   /* any hotkey other than the enabler */
+   /* the hotkey port's: any hotkey other than the enabler */
    for (w = RARCH_FIRST_META_KEY >> 5; w < ARRAY_SIZE(bits->data); w++)
    {
-      uint32_t word = bits->data[w];
+      uint32_t word = bits->data[w] & ~input_enabler_tap.solo.data[w];
       if (w == (RARCH_FIRST_META_KEY >> 5))
          word &= ~((1u << (RARCH_FIRST_META_KEY & 31)) - 1);
       if (w == (RARCH_ENABLE_HOTKEY >> 5))
          word &= ~(1u << (RARCH_ENABLE_HOTKEY & 31));
       if (word)
-         hotkey = true;
+         hot |= 1U << hotkey_port;
    }
+   BIT256_CLEAR_ALL(input_enabler_tap.solo);
 
-   switch (input_enabler_tap.state)
+   for (todo = down | input_enabler_tap.busy; todo; todo &= todo - 1)
    {
-      case ENABLER_TAP_PLAY:
-         if (input_enabler_tap.frames && --input_enabler_tap.frames)
+      unsigned user               = (unsigned)compat_ctz(todo);
+      uint32_t bit                = 1U << user;
+      input_enabler_tap_user_t *t = &input_enabler_tap.user[user];
+      uint16_t mask               = 0;
+
+      switch (t->state)
+      {
+         case ENABLER_TAP_PLAY:
+            if (t->frames && --t->frames)
+               break;
+            t->state = ENABLER_TAP_IDLE;
+            /* fall through: a new press as it ends */
+         case ENABLER_TAP_IDLE:
+            if (down & bit)
+            {
+               t->state  = ENABLER_TAP_HELD;
+               t->since  = now_us;
+               t->frames = 1;
+            }
             break;
-         input_enabler_tap.state = ENABLER_TAP_IDLE;
-         /* fall through: a new press as it ends */
-      case ENABLER_TAP_IDLE:
-         if (down)
-         {
-            input_enabler_tap.state  = ENABLER_TAP_HELD;
-            input_enabler_tap.since  = cpu_features_get_time_usec();
-            input_enabler_tap.frames = 1;
-         }
-         break;
-      case ENABLER_TAP_HELD:
-         if (hotkey)
-            input_enabler_tap.state = ENABLER_TAP_SWALLOW;
-         else if (!down)
-         {
-            /* two frames at least, for a core that polls late */
-            input_enabler_tap.state  = ENABLER_TAP_PLAY;
-            if (input_enabler_tap.frames < 2)
-               input_enabler_tap.frames = 2;
-         }
-         else
-         {
-            if (input_enabler_tap.frames < 0xffff)
-               input_enabler_tap.frames++;
-            if (cpu_features_get_time_usec() - input_enabler_tap.since
-                  >= (retro_time_t)delay_ms * 1000)
-               input_enabler_tap.state = ENABLER_TAP_PASS;
-         }
-         break;
-      case ENABLER_TAP_PASS:
-         if (!down)
-            input_enabler_tap.state = ENABLER_TAP_IDLE;
-         else if (hotkey)
-            input_enabler_tap.state = ENABLER_TAP_SWALLOW;
-         break;
-      case ENABLER_TAP_SWALLOW:
-         if (!down)
-            input_enabler_tap.state = ENABLER_TAP_IDLE;
-         break;
+         case ENABLER_TAP_HELD:
+            if (hot & bit)
+               t->state = ENABLER_TAP_SWALLOW;
+            else if (!(down & bit))
+            {
+               /* two frames at least, for a core that polls late */
+               t->state  = ENABLER_TAP_PLAY;
+               if (t->frames < 2)
+                  t->frames = 2;
+            }
+            else
+            {
+               if (t->frames < 0xffff)
+                  t->frames++;
+               if (now_us - t->since
+                     >= (retro_time_t)delay_ms * 1000)
+                  t->state = ENABLER_TAP_PASS;
+            }
+            break;
+         case ENABLER_TAP_PASS:
+            if (!(down & bit))
+               t->state = ENABLER_TAP_IDLE;
+            else if (hot & bit)
+               t->state = ENABLER_TAP_SWALLOW;
+            break;
+         case ENABLER_TAP_SWALLOW:
+            if (!(down & bit))
+               t->state = ENABLER_TAP_IDLE;
+            break;
+      }
+
+      if (t->state)
+      {
+         mask = (user == hotkey_port) ? input_enabler_tap.mask
+            : input_enabler_tap_sharers(bit);
+         if (!mask)
+            t->state = ENABLER_TAP_IDLE;
+      }
+      switch (t->state)
+      {
+         case ENABLER_TAP_HELD:
+         case ENABLER_TAP_SWALLOW:
+            withhold |= mask;
+            break;
+         case ENABLER_TAP_PLAY:
+            force    |= mask;
+            break;
+         case ENABLER_TAP_PASS:
+            passing  |= mask;
+            pass     |= bit;
+            break;
+      }
+      if (t->state)
+         busy |= bit;
    }
 
-   input_enabler_tap.withhold =
-         (   input_enabler_tap.state == ENABLER_TAP_HELD
-          || input_enabler_tap.state == ENABLER_TAP_SWALLOW)
-      ? input_enabler_tap.mask : 0;
-   input_enabler_tap.force    = (input_enabler_tap.state == ENABLER_TAP_PLAY)
-      ? input_enabler_tap.mask : 0;
-   input_st->enabler_tap_active = input_enabler_tap.state != ENABLER_TAP_IDLE
-                               && input_enabler_tap.state != ENABLER_TAP_PASS;
+   input_enabler_tap.busy       = busy;
+   input_enabler_tap.pass       = pass;
+   /* a button another controller's hold has made the game's */
+   input_enabler_tap.withhold   = withhold & ~passing;
+   input_enabler_tap.force      = force;
+   input_st->enabler_tap_active = (withhold | force) != 0;
+   input_enabler_tap.hotkey_port = (uint8_t)hotkey_port;
+   input_enabler_tap.idle       = read & ~busy;
+   input_enabler_tap.idle_mask  = (uint16_t)(~passing
+      & (  ((input_enabler_tap.idle & (1U << hotkey_port))
+            ? input_enabler_tap.mask : 0)
+         | input_enabler_tap_sharers(
+            input_enabler_tap.idle & ~(1U << hotkey_port))));
+   input_st->enabler_tap_idle   = input_enabler_tap.idle_mask != 0;
+   input_core_read_gate_set(input_st);
 }
+
+#ifdef HAVE_MENU
+/* @id is down this frame and is held back, as a control held across a
+ * transition is (input_driver_hold_bits()), until it is let go. It is
+ * marked down in @bits so the hold, whatever its phase, takes it out of
+ * this frame as well. */
+static void input_driver_hold_control(input_driver_state_t *input_st,
+      input_bits_t *bits, unsigned id)
+{
+   unsigned phase = input_st->held_bits_phase & INPUT_HELD_PHASE;
+   BIT256_SET_PTR(bits, id);
+   if (!phase)
+   {
+      BIT256_CLEAR_ALL(input_st->held_bits);
+      phase = 2;
+   }
+   if (phase == 2)
+      BIT256_SET(input_st->held_bits, id);
+   input_st->held_bits_phase = (uint8_t)(phase
+         | (input_st->held_bits_phase & ~INPUT_HELD_PHASE));
+}
+#endif
 
 void input_driver_collect_system_input(input_driver_state_t *input_st,
       settings_t *settings, input_bits_t *current_bits)
@@ -17790,7 +21847,10 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
          : (uint8_t)settings->uints.input_max_users;
    uint8_t port                        = 0;
    uint8_t hotkey_port                 = 0;
+   uint32_t hotkey_share;
 #ifdef HAVE_MENU
+   uint32_t menu_users                 = 0;
+   uint32_t guide_ports                = 0;
    bool all_users_control_menu         = settings->bools.input_all_users_control_menu;
    bool display_kb                     = menu_input_dialog_get_display_kb();
    bool menu_is_alive                  = (menu_state_get_ptr()->flags &
@@ -17800,6 +21860,9 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
 #endif
 
    input_st->system_buttons_not_overlay = 0;
+   /* The iteration's one clock reading: what is timed here, and the
+    * hold after it, go by it instead of reading the clock again */
+   input_st->collect_time_us            = runloop_state_get_ptr()->iter_time;
 
 #ifdef HAVE_MENU
    /* While the menu is open its settings write binds, remaps and
@@ -17840,8 +21903,37 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
       }
    }
 
+   {
+      /* the hotkey port's controller's own hotkey buttons */
+      int own = input_plays_as_own(
+            settings->uints.input_joypad_index[hotkey_port]);
+      if (own != input_hotkey_port_own)
+      {
+         input_hotkey_port_own = own;
+         input_config_binds_changed();
+      }
+   }
+
+   /* the other users on the hotkey user's core port fire their
+    * controllers' hotkeys */
+   hotkey_share = input_port_sharers(settings, hotkey_port)
+      & ~(1U << hotkey_port) & ((1U << max_users) - 1);
+   input_hotkey_share_only = false;
+#ifdef HAVE_MENU
+   if (menu_is_alive && !all_users_control_menu)
+      menu_users = input_port_sharers(settings, 0);
+#endif
+
    for (port = 0; port < (int)max_users; port++)
    {
+#ifdef HAVE_MENU
+      /* the menu is user 1's and its core port's, unless every user
+       * controls it */
+      if (     menu_is_alive
+            && !all_users_control_menu
+            && !(menu_users & (1U << port)))
+         continue;
+#endif
       joypad_info.joy_idx                    = settings->uints.input_joypad_index[port];
       /* input_autoconf_binds is [MAX_USERS] and joy_idx comes from the
        * config file, so it can point past the end - the same bound the
@@ -17860,6 +21952,12 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
          int stick_below;
          int stick_above;
          int16_t stick_xy[2];
+         uint16_t directions = 0;
+         struct menu_state *guide = menu_state_get_ptr();
+
+         if (settings->uints.input_joypad_index[port] < MAX_USERS
+               && input_st->input_device_info[joypad_info.joy_idx].name[0])
+            guide_ports |= 1U << port;
 
          input_stick_limits(joypad_info.axis_threshold, false,
                &stick_below, &stick_above);
@@ -17897,11 +21995,12 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                   /* Replace right analog stick navigation in playlists to thumbnail cycling. */
                   if (s == RETRO_DEVICE_INDEX_ANALOG_RIGHT)
                   {
-                     menu_entry_t entry;
-                     MENU_ENTRY_INITIALIZE(entry);
-                     menu_entry_get(&entry, 0, 0, NULL, true);
+                     /* the list's first entry says what list it is */
+                     struct menu_state *menu_st = menu_state_get_ptr();
+                     menu_rows_t *list          =
+                        MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, 0);
 
-                     switch (entry.type)
+                     switch ((list && list->size) ? list->list[0].type : 0)
                      {
                         case FILE_TYPE_RPL_ENTRY:
                         case FILE_TYPE_PLAYLIST_ENTRY:
@@ -17921,6 +22020,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                   if (ret <= stick_below || ret >= stick_above)
                   {
                      unsigned neg = (ret <= stick_below) ? 1 : 0;
+                     directions |= 1U << (s * 4 + a * 2 + neg);
                      BIT256_SET_PTR(current_bits, playlist
                            ? (unsigned)INPUT_ANALOG_AXIS_BIND(
                                  RETRO_DEVICE_INDEX_ANALOG_RIGHT, a) + neg
@@ -17929,6 +22029,13 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                }
             }
          }
+         if (directions & ~guide->legend_sticks[port])
+         {
+            guide->legend_port = port;
+            guide->legend_keyboard = false;
+            guide->legend_pointer = false;
+         }
+         guide->legend_sticks[port] = directions;
       }
 #endif /* HAVE_MENU */
 
@@ -17942,22 +22049,34 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
 #endif
             settings->uints.input_libretro_device[port],
             block_delay,
+            settings->uints.input_hotkey_direct,
             current_bits,
             (const retro_keybind_set *)input_config_binds,
             joypad,
             &joypad_info,
+            (port == hotkey_port) ? hotkey_share : 0,
             settings->bools.input_hotkey_device_merge);
-
-#ifdef HAVE_MENU
-      if (menu_is_alive)
-      {
-         if (!all_users_control_menu)
-            break;
-      }
-#endif /* HAVE_MENU */
    }
 
 #ifdef HAVE_MENU
+   if (menu_is_alive)
+   {
+      struct menu_state *guide = menu_state_get_ptr();
+      unsigned source = guide->legend_port;
+      unsigned pad_port = source;
+      if ((guide_ports || source) && !(guide_ports & (1U << source)))
+      {
+         pad_port = guide_ports ? (unsigned)compat_ctz(guide_ports) : 0;
+         /* A keyboard user need not have a pad. Keep that user's
+          * unified binds until another source acts or access changes. */
+         if (!guide->legend_keyboard || !settings->bools.menu_unified_controls
+               || source >= max_users
+               || (!all_users_control_menu && !(menu_users & (1U << source))))
+            guide->legend_port = pad_port;
+      }
+      guide->legend_pad = guide_ports
+            ? settings->uints.input_joypad_index[pad_port] : MAX_USERS;
+   }
    if (menu_input_active)
    {
       /* Gather keyboard input, if enabled
@@ -17965,68 +22084,124 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
        * port 0 */
       if (!display_kb && input && input->input_state)
       {
+         /* The menu's own keys, and the hotkeys read here regardless
+          * of 'enable_hotkey'. Swapped OK/Cancel swaps A and B. */
+         static const uint16_t menu_keys[] =
+         {
+            RETROK_RETURN, RETROK_BACKSPACE, RETROK_DELETE, RETROK_SLASH,
+            RETROK_SPACE,  RETROK_RSHIFT,    RETROK_UP,     RETROK_DOWN,
+            RETROK_LEFT,   RETROK_RIGHT,     RETROK_PAGEUP, RETROK_PAGEDOWN,
+            RETROK_HOME,   RETROK_END
+         };
+         static const uint8_t menu_key_ids[] =
+         {
+            RETRO_DEVICE_ID_JOYPAD_A,     RETRO_DEVICE_ID_JOYPAD_B,
+            RETRO_DEVICE_ID_JOYPAD_Y,     RETRO_DEVICE_ID_JOYPAD_X,
+            RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_SELECT,
+            RETRO_DEVICE_ID_JOYPAD_UP,    RETRO_DEVICE_ID_JOYPAD_DOWN,
+            RETRO_DEVICE_ID_JOYPAD_LEFT,  RETRO_DEVICE_ID_JOYPAD_RIGHT,
+            RETRO_DEVICE_ID_JOYPAD_L,     RETRO_DEVICE_ID_JOYPAD_R,
+            RETRO_DEVICE_ID_JOYPAD_L3,    RETRO_DEVICE_ID_JOYPAD_R3
+         };
+         static const uint8_t menu_hotkey_ids[] =
+         {
+            RARCH_QUIT_KEY, RARCH_FULLSCREEN_TOGGLE_KEY,
+            RARCH_UI_COMPANION_TOGGLE, RARCH_FPS_TOGGLE,
+            RARCH_NETPLAY_HOST_TOGGLE
+         };
          struct menu_state *menu_st  = menu_state_get_ptr();
          bool swap_ok_cancel_buttons = settings->bools.input_menu_swap_ok_cancel_buttons;
-         unsigned i;
-         unsigned ids[][2] =
-         {
-            {RETROK_RETURN,    RETRO_DEVICE_ID_JOYPAD_A      },
-            {RETROK_BACKSPACE, RETRO_DEVICE_ID_JOYPAD_B      },
-            {RETROK_DELETE,    RETRO_DEVICE_ID_JOYPAD_Y      },
-            {RETROK_SLASH,     RETRO_DEVICE_ID_JOYPAD_X      },
-            {RETROK_SPACE,     RETRO_DEVICE_ID_JOYPAD_START  },
-            {RETROK_RSHIFT,    RETRO_DEVICE_ID_JOYPAD_SELECT },
-            {RETROK_UP,        RETRO_DEVICE_ID_JOYPAD_UP     },
-            {RETROK_DOWN,      RETRO_DEVICE_ID_JOYPAD_DOWN   },
-            {RETROK_LEFT,      RETRO_DEVICE_ID_JOYPAD_LEFT   },
-            {RETROK_RIGHT,     RETRO_DEVICE_ID_JOYPAD_RIGHT  },
-            {RETROK_PAGEUP,    RETRO_DEVICE_ID_JOYPAD_L      },
-            {RETROK_PAGEDOWN,  RETRO_DEVICE_ID_JOYPAD_R      },
-            {RETROK_HOME,      RETRO_DEVICE_ID_JOYPAD_L3     },
-            {RETROK_END,       RETRO_DEVICE_ID_JOYPAD_R3     },
-            /* Extra keys read regardless of 'enable_hotkey' */
-            {0,                RARCH_QUIT_KEY                }, /* 14 */
-            {0,                RARCH_FULLSCREEN_TOGGLE_KEY   },
-            {0,                RARCH_UI_COMPANION_TOGGLE     },
-            {0,                RARCH_FPS_TOGGLE              },
-            {0,                RARCH_NETPLAY_HOST_TOGGLE     },
-            {0,                RARCH_BIND_LIST_END_NULL      },
-         };
-
-         ids[14][0] = RETRO_KEYBIND_KEY(&input_config_binds[0][RARCH_QUIT_KEY]);
-         ids[15][0] = RETRO_KEYBIND_KEY(&input_config_binds[0][RARCH_FULLSCREEN_TOGGLE_KEY]);
-         ids[16][0] = RETRO_KEYBIND_KEY(&input_config_binds[0][RARCH_UI_COMPANION_TOGGLE]);
-         ids[17][0] = RETRO_KEYBIND_KEY(&input_config_binds[0][RARCH_FPS_TOGGLE]);
-         ids[18][0] = RETRO_KEYBIND_KEY(&input_config_binds[0][RARCH_NETPLAY_HOST_TOGGLE]);
-         ids[19][0] = RETROK_ESCAPE;
-
          /* Escape cancels dialogs */
-         if (menu_st && menu_st->driver_data && *menu_st->driver_data->menu_state_msg)
-            ids[19][1] = (swap_ok_cancel_buttons)
-                  ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B;
+         bool menu_dialog            = menu_st && menu_st->driver_data
+               && *MENU_STATE_TEXT(menu_st->driver_data);
+         /* Escape is read once, however many of these it is */
+         int menu_escape_down        = -1;
+         uint16_t keys               = 0;
+         unsigned i;
 
-         if (swap_ok_cancel_buttons)
+         for (i = 0; i < ARRAY_SIZE(menu_keys); i++)
          {
-            ids[0][1] = RETRO_DEVICE_ID_JOYPAD_B;
-            ids[1][1] = RETRO_DEVICE_ID_JOYPAD_A;
-         }
-
-         for (i = 0; i < ARRAY_SIZE(ids); i++)
-         {
-            if (ids[i][0] && input->input_state(
+            unsigned id = menu_key_ids[i];
+            if (!input->input_state(
                      input_st->current_data,
                      joypad,
                      &joypad_info,
                      (const retro_keybind_set *)input_config_binds,
                      0,
-                     RETRO_DEVICE_KEYBOARD, 0, ids[i][0]))
+                     RETRO_DEVICE_KEYBOARD, 0, menu_keys[i]))
+               continue;
+            if (swap_ok_cancel_buttons)
             {
-               /* Wait for release when closing dialogs with Escape,
-                * otherwise quit hotkey will also get triggered */
-               if (ids[i][0] == RETROK_ESCAPE && ids[19][1] != RARCH_BIND_LIST_END_NULL)
-                  input_st->flags |= INP_FLAG_WAIT_INPUT_RELEASE;
+               if (id == RETRO_DEVICE_ID_JOYPAD_A)
+                  id = RETRO_DEVICE_ID_JOYPAD_B;
+               else if (id == RETRO_DEVICE_ID_JOYPAD_B)
+                  id = RETRO_DEVICE_ID_JOYPAD_A;
+            }
+            keys |= 1U << id;
+            BIT256_SET_PTR(current_bits, id);
+         }
+         if (keys & ~menu_st->legend_keys)
+         {
+            menu_st->legend_keyboard = true;
+            menu_st->legend_pointer = false;
+         }
+         menu_st->legend_keys = keys;
 
-               BIT256_SET_PTR(current_bits, ids[i][1]);
+         for (i = 0; i < ARRAY_SIZE(menu_hotkey_ids); i++)
+         {
+            unsigned id  = menu_hotkey_ids[i];
+            unsigned key = RETRO_KEYBIND_KEY(&input_config_binds[0][id]);
+            bool down;
+            if (!key)
+               continue;
+            if (key == RETROK_ESCAPE)
+            {
+               if (menu_escape_down < 0)
+                  menu_escape_down = input->input_state(
+                        input_st->current_data,
+                        joypad,
+                        &joypad_info,
+                        (const retro_keybind_set *)input_config_binds,
+                        0,
+                        RETRO_DEVICE_KEYBOARD, 0, RETROK_ESCAPE) ? 1 : 0;
+               down = menu_escape_down != 0;
+               /* an Escape that answers a dialog is no quit press */
+               if (menu_dialog && id == RARCH_QUIT_KEY)
+                  continue;
+            }
+            else
+               down = input->input_state(
+                     input_st->current_data,
+                     joypad,
+                     &joypad_info,
+                     (const retro_keybind_set *)input_config_binds,
+                     0,
+                     RETRO_DEVICE_KEYBOARD, 0, key) != 0;
+            if (down)
+               BIT256_SET_PTR(current_bits, id);
+         }
+
+         if (menu_dialog)
+         {
+            if (menu_escape_down < 0)
+               menu_escape_down = input->input_state(
+                     input_st->current_data,
+                     joypad,
+                     &joypad_info,
+                     (const retro_keybind_set *)input_config_binds,
+                     0,
+                     RETRO_DEVICE_KEYBOARD, 0, RETROK_ESCAPE) ? 1 : 0;
+            if (menu_escape_down)
+            {
+               BIT256_SET_PTR(current_bits, (swap_ok_cancel_buttons)
+                     ? RETRO_DEVICE_ID_JOYPAD_A : RETRO_DEVICE_ID_JOYPAD_B);
+               /* Escape answers the dialog and is the dialog's alone:
+                * when it is also the quit key, quit is held back until
+                * Escape is let go, past the frame the dialog closes. */
+               if (RETRO_KEYBIND_KEY(&input_config_binds[0][RARCH_QUIT_KEY])
+                     == RETROK_ESCAPE)
+                  input_driver_hold_control(input_st, current_bits,
+                        RARCH_QUIT_KEY);
             }
          }
       }
@@ -18034,46 +22209,52 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
       {
          /* OSK grid navigation from keyboard / TV remote D-pad, plus
           * page switches and Escape to clear/close. Return and LCTRL/RCTRL
-          * confirm the highlighted OSK character (same as menu OK) */
+          * confirm the highlighted OSK character (same as menu OK);
+          * swapped OK/Cancel makes them B. */
+         static const uint16_t osk_keys[] =
+         {
+            RETROK_RETURN, RETROK_LCTRL,  RETROK_RCTRL,  RETROK_UP,
+            RETROK_DOWN,   RETROK_LEFT,   RETROK_RIGHT,  RETROK_PAGEUP,
+            RETROK_PAGEDOWN, RETROK_ESCAPE
+         };
+         static const uint8_t osk_key_ids[] =
+         {
+            RETRO_DEVICE_ID_JOYPAD_A,    RETRO_DEVICE_ID_JOYPAD_A,
+            RETRO_DEVICE_ID_JOYPAD_A,    RETRO_DEVICE_ID_JOYPAD_UP,
+            RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
+            RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_L,
+            RETRO_DEVICE_ID_JOYPAD_R,    RETRO_DEVICE_ID_JOYPAD_SELECT
+         };
          unsigned i;
          bool swap_ok_cancel_buttons = settings->bools.input_menu_swap_ok_cancel_buttons;
-         unsigned ids[][2] =
-         {
-            {RETROK_RETURN,    RETRO_DEVICE_ID_JOYPAD_A      },
-            {RETROK_LCTRL,     RETRO_DEVICE_ID_JOYPAD_A      },
-            {RETROK_RCTRL,     RETRO_DEVICE_ID_JOYPAD_A      },
-            {RETROK_UP,        RETRO_DEVICE_ID_JOYPAD_UP     },
-            {RETROK_DOWN,      RETRO_DEVICE_ID_JOYPAD_DOWN   },
-            {RETROK_LEFT,      RETRO_DEVICE_ID_JOYPAD_LEFT   },
-            {RETROK_RIGHT,     RETRO_DEVICE_ID_JOYPAD_RIGHT  },
-            {RETROK_PAGEUP,    RETRO_DEVICE_ID_JOYPAD_L      },
-            {RETROK_PAGEDOWN,  RETRO_DEVICE_ID_JOYPAD_R      },
-            {RETROK_ESCAPE,    RETRO_DEVICE_ID_JOYPAD_SELECT },
-         };
 
-         if (swap_ok_cancel_buttons)
-            ids[0][1] = RETRO_DEVICE_ID_JOYPAD_B;
-
-         for (i = 0; i < ARRAY_SIZE(ids); i++)
+         for (i = 0; i < ARRAY_SIZE(osk_keys); i++)
          {
-            if (     swap_ok_cancel_buttons
-                  && (ids[i][0] == RETROK_LCTRL || ids[i][0] == RETROK_RCTRL))
-               ids[i][1] = RETRO_DEVICE_ID_JOYPAD_B;
+            unsigned id = osk_key_ids[i];
 
             if (     input_st->osk_textbox_focus
-                  && ids[i][1] != RETRO_DEVICE_ID_JOYPAD_L
-                  && ids[i][1] != RETRO_DEVICE_ID_JOYPAD_R
-                  && ids[i][1] != RETRO_DEVICE_ID_JOYPAD_SELECT)
+                  && id != RETRO_DEVICE_ID_JOYPAD_L
+                  && id != RETRO_DEVICE_ID_JOYPAD_R
+                  && id != RETRO_DEVICE_ID_JOYPAD_SELECT)
                continue;
 
-            if (ids[i][0] && input->input_state(
+            if (input->input_state(
                      input_st->current_data,
                      joypad,
                      &joypad_info,
                      (const retro_keybind_set *)input_config_binds,
                      0,
-                     RETRO_DEVICE_KEYBOARD, 0, ids[i][0]))
-               BIT256_SET_PTR(current_bits, ids[i][1]);
+                     RETRO_DEVICE_KEYBOARD, 0, osk_keys[i]))
+            {
+               /* A held clipboard modifier must not enter the highlighted
+                * character before the hex editor receives C or V. */
+               if ((osk_keys[i] == RETROK_LCTRL || osk_keys[i] == RETROK_RCTRL)
+                     && menu_picker_active())
+                  continue;
+               BIT256_SET_PTR(current_bits,
+                     (swap_ok_cancel_buttons && id == RETRO_DEVICE_ID_JOYPAD_A)
+                     ? RETRO_DEVICE_ID_JOYPAD_B : id);
+            }
          }
       }
    }
@@ -18118,7 +22299,7 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
                || (mp && (held & mp) == mp)
                || (qp && (held & qp) == qp))
             input_combos_frame(input_st, menu_combo, quit_combo,
-                  current_bits);
+                  current_bits, input_st->collect_time_us);
       }
    }
 
@@ -18128,7 +22309,8 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
     * when there are none. */
    if (input_entries.work)
       input_entries_work_frame(input_st, joypad, hotkey_port,
-            settings->bools.input_hotkey_device_merge, current_bits);
+            settings->bools.input_hotkey_device_merge, current_bits,
+            input_st->collect_time_us);
 
    if (settings->uints.input_hotkey_tap_delay)
       input_enabler_tap_frame(input_st, settings->uints.input_hotkey_tap_delay,
@@ -18138,11 +22320,17 @@ void input_driver_collect_system_input(input_driver_state_t *input_st,
 #else
             false,
 #endif
-            current_bits);
-   else if (input_enabler_tap.state)
+            current_bits, input_st->collect_time_us);
+   else
    {
-      input_enabler_tap.state      = ENABLER_TAP_IDLE;
-      input_st->enabler_tap_active = false;
+      /* nothing kept for when it is turned on */
+      input_enabler_tap.down = input_enabler_tap.hot = 0;
+      input_enabler_tap.read = input_enabler_tap.idle_mask = 0;
+      input_st->enabler_tap_idle = false;
+      input_core_read_gate_set(input_st);
+      BIT256_CLEAR_ALL(input_enabler_tap.solo);
+      if (input_enabler_tap.busy)
+         input_enabler_tap_idle(input_st);
    }
 }
 
@@ -18300,11 +22488,19 @@ void input_keyboard_event(bool down, unsigned code,
 static void input_keyboard_event_now_act(bool down, unsigned code,
       uint32_t character, uint16_t mod, unsigned device);
 
+static void input_keyboard_text_take(uint32_t mark);
+
 /* Every key event is acted on here, on the frontend's thread; the keys
- * it last saw go down are kept for the key lane's releases. */
+ * it last saw go down are kept for the key lane's releases. A text
+ * mark is no key: its text goes to the line. */
 static void input_keyboard_event_now(bool down, unsigned code,
       uint32_t character, uint16_t mod, unsigned device)
 {
+   if (INPUT_TEXT_IS_MARK(character))
+   {
+      input_keyboard_text_take(character);
+      return;
+   }
 #ifdef HAVE_THREADS
    input_key_lane_note(&input_key_lane, down, code, false);
 #else
@@ -18317,6 +22513,123 @@ static void input_keyboard_event_now(bool down, unsigned code,
    }
 #endif
    input_keyboard_event_now_act(down, code, character, mod, device);
+}
+
+/* The text slots: what an IME commits, on its way from the window's
+ * thread (input_text_slots.h). */
+static input_text_slots_t input_text_slots;
+
+/* @units of UTF-16 into the line at the cursor, in place of the
+ * composition shown there: converted to UTF-8 where it goes, room made
+ * for it first, the text after the cursor moved once. */
+static void input_keyboard_line_text(input_driver_state_t *input_st,
+      const uint16_t *text, size_t units)
+{
+   input_keyboard_line_t *line = &input_st->keyboard_line;
+   size_t cut                  = 0;
+   size_t n                    = 0;
+   char *dst                   = NULL;
+
+#ifdef HAVE_LANGEXTRA
+   if (line->size == 0 || line->select_all)
+      input_keyboard_composition = 0;
+   cut                         = input_keyboard_composition_cut(line);
+   input_keyboard_composition  = 0;
+#endif
+
+   utf16_conv_utf8(NULL, &n, text, units);
+   if (n && (dst = input_keyboard_line_room(line, cut, n)))
+   {
+      utf16_conv_utf8((uint8_t*)dst, &n, text, units);
+      if (!line->rtl)
+         line->rtl = input_keyboard_text_rtl(dst, n);
+   }
+   else if (cut)
+      input_keyboard_line_room(line, cut, 0);
+
+   if (line->buffer)
+      osk_update_last_codepoint_of_line(
+            &input_st->osk_last_codepoint,
+            &input_st->osk_last_codepoint_len,
+            line->buffer, line->size);
+}
+
+/* A text mark, on the frontend's thread: its text goes where a typed
+ * character would - the line, if one is open and nothing else has the
+ * keys - and its slot is free again either way. */
+static void input_keyboard_text_take(uint32_t mark)
+{
+   input_driver_state_t *input_st = &input_driver_st;
+   unsigned slot                  = INPUT_TEXT_MARK_SLOT(mark);
+   size_t units                   = INPUT_TEXT_MARK_UNITS(mark);
+#ifdef HAVE_MENU
+   struct menu_state *menu_st     = menu_state_get_ptr();
+
+   /* as a key would: it wakes the screensaver and is not typed */
+   if (menu_st->flags & MENU_ST_FLAG_SCREENSAVER_ACTIVE)
+   {
+      menu_st->flags             &= ~MENU_ST_FLAG_SCREENSAVER_ACTIVE;
+      menu_st->input_last_time_us = menu_st->current_time_us;
+      if (menu_st->driver_ctx->environ_cb)
+         menu_st->driver_ctx->environ_cb(MENU_ENVIRON_DISABLE_SCREENSAVER,
+               NULL, menu_st->userdata);
+      units = 0;
+   }
+   else
+      menu_st->input_last_time_us = menu_st->current_time_us;
+#endif
+
+   if (     units
+         && units <= INPUT_TEXT_SLOT_UNITS
+         && input_st->keyboard_line.enabled
+         && !input_st->keyboard_press_cb
+         && !(input_st->flags & INP_FLAG_DEFERRED_WAIT_KEYS))
+   {
+      if (input_st->keyboard_line.select_all)
+         input_st->osk_textbox_focus = true;
+      input_keyboard_line_text(input_st, input_text_slots.text[slot],
+            units);
+   }
+   input_text_slots_free(&input_text_slots, slot);
+}
+
+uint16_t *input_keyboard_text_claim(unsigned *slot)
+{
+   return input_text_slots_claim(&input_text_slots, slot);
+}
+
+void input_keyboard_text_commit(unsigned slot, size_t units)
+{
+   uint32_t mark;
+
+   if (!units || units > INPUT_TEXT_SLOT_UNITS)
+   {
+      input_text_slots_free(&input_text_slots, slot);
+      return;
+   }
+   mark = INPUT_TEXT_MARK_OF(slot, units);
+
+#ifdef HAVE_THREADS
+   /* On the frontend's thread, behind nothing: now. As
+    * input_key_lane_dispatch(), the keys on their way go first. */
+   if (task_is_on_main_thread())
+   {
+      if (input_key_lane.head != input_key_lane_load(&input_key_lane.tail))
+         input_key_lane_take(&input_key_lane, input_keyboard_event_now);
+      if (input_key_lane.head == input_key_lane_load(&input_key_lane.tail))
+      {
+         input_keyboard_text_take(mark);
+         return;
+      }
+   }
+   /* Through the key lane, among the keys. A down event: a full lane
+    * keeps nothing of it, and the text is dropped with it. */
+   if (!input_key_lane_push(&input_key_lane, true, RETROK_UNKNOWN, mark,
+            0, RETRO_DEVICE_KEYBOARD))
+      input_text_slots_free(&input_text_slots, slot);
+#else
+   input_keyboard_text_take(mark);
+#endif
 }
 
 /* The input driver has gone, and with it the releases of the keys it
@@ -18337,6 +22650,45 @@ static void input_keys_let_go(void)
             input_keyboard_event_now(false, w * 32 + b, 0, 0,
                   RETRO_DEVICE_KEYBOARD);
 }
+
+/* ===== BEGIN input core key event ===== */
+/* A key for the core's keyboard callback, and for run-ahead's second
+ * instance, which polls on frames the running core does not and sees
+ * the key when it arrives there.
+ *
+ * While a replay plays, the core is given the recorded keys only:
+ * bsv_movie_poll() hands them over with @replayed set, and the input
+ * driver's keys are not passed on. A recording keeps what reaches the
+ * core here, after the frontend has taken its own, so on playback the
+ * keys go straight back to the core without passing that filter
+ * again. */
+void input_keyboard_event_core(bool down, unsigned code,
+      uint32_t character, uint16_t mod, bool replayed)
+{
+   runloop_state_t *runloop_st = runloop_state_get_ptr();
+#ifdef HAVE_BSV_MOVIE
+   input_driver_state_t *input_st = input_state_get_ptr();
+   if (BSV_MOVIE_IS_PLAYBACK_ON())
+   {
+      if (!replayed)
+         return;
+   }
+   else if (BSV_MOVIE_IS_RECORDING()
+         && !BSV_MOVIE_IS_NETPLAY(input_st->bsv_movie_state_handle)
+#ifdef HAVE_REWIND
+         && !state_manager_frame_is_reversed()
+#endif
+         )
+      bsv_movie_push_key_event(input_st->bsv_movie_state_handle,
+            down, mod, code, character);
+#endif
+   if (!runloop_st->frontend_key_event)
+      return;
+   runloop_st->frontend_key_event(down, code, character, mod);
+   if (runloop_st->secondary_key_event)
+      runloop_st->secondary_key_event(down, code, character, mod);
+}
+/* ===== END input core key event ===== */
 
 static void input_keyboard_event_now_act(bool down, unsigned code,
       uint32_t character, uint16_t mod, unsigned device)
@@ -18464,6 +22816,21 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
       if (!down)
          return;
 
+      if (input_keyboard_command_modifier(mod))
+      {
+         if (code == RETROK_a && !input_osk_native_active())
+         {
+            line->select_all = line->size != 0;
+            input_st->osk_textbox_focus = true;
+            return;
+         }
+         if ((code == RETROK_c || code == RETROK_v) && !input_osk_native_active())
+         {
+            input_keyboard_line_clipboard(input_st, code == RETROK_v);
+            return;
+         }
+      }
+
       if (code == RETROK_TAB)
       {
          input_st->osk_textbox_focus = !input_st->osk_textbox_focus;
@@ -18541,6 +22908,28 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
    }
    else
    {
+#ifdef HAVE_MENU
+#ifdef HAVE_OVERLAY
+      if ((code == RETROK_c || code == RETROK_v || code == RETROK_z
+               || code == RETROK_y || code == RETROK_t || code == RETROK_r
+               || code == RETROK_b)
+            && menu_overlay_canvas_key(down, code,
+               !(mod & RETROKMOD_SHIFT) && input_keyboard_command_modifier(mod)))
+         return;
+#endif
+      if (down && (code == RETROK_c || code == RETROK_v)
+            && input_keyboard_command_modifier(mod))
+      {
+         if (code == RETROK_c && !(mod & RETROKMOD_SHIFT) && menu_driver_copy_viewer_image())
+            return;
+         if (code == RETROK_v && menu_driver_paste_load_content())
+            return;
+         if (!(mod & RETROKMOD_SHIFT)
+               && (menu_picker_clipboard_shortcut(code == RETROK_v)
+                  || menu_path_clipboard_shortcut(code == RETROK_v)))
+            return;
+      }
+#endif
       if (code == RETROK_UNKNOWN)
          return;
 
@@ -18615,24 +23004,9 @@ static void input_keyboard_event_now_act(bool down, unsigned code,
       if (*key_event)
       {
          if (*key_event == runloop_st->frontend_key_event)
-         {
-#ifdef HAVE_BSV_MOVIE
-            if (BSV_MOVIE_IS_RECORDING()
-                  && !BSV_MOVIE_IS_NETPLAY(input_st->bsv_movie_state_handle))
-#ifdef HAVE_REWIND
-               if (!state_manager_frame_is_reversed())
-#endif
-               bsv_movie_push_key_event(
-                     input_st->bsv_movie_state_handle, down, mod,
-                     code, character);
-#endif
-         }
-         (*key_event)(down, code, character, mod);
-         /* Run-ahead's second instance polls on frames the running
-          * core does not; it sees the event when it arrives there */
-         if (     *key_event == runloop_st->frontend_key_event
-               && runloop_st->secondary_key_event)
-            runloop_st->secondary_key_event(down, code, character, mod);
+            input_keyboard_event_core(down, code, character, mod, false);
+         else
+            (*key_event)(down, code, character, mod);
       }
    }
 }

@@ -1,9 +1,9 @@
 /* The core option manager, driven directly.
  *
  * core_option_manager.c is linked as shipped against the real
- * libretro-common config_file, string_list and nested_list.
- * string_list_append is wrapped (--wrap) so a test can make the
- * Nth append fail and check that the manager refuses the options
+ * libretro-common config_file.
+ * The manager's malloc calls are redirected so a test can make the
+ * Nth allocation fail and check that the manager refuses the options
  * cleanly - no write outside a list, no leak - under ASan. */
 
 #include <stdio.h>
@@ -44,28 +44,27 @@ const char *msg_hash_to_str(enum msg_hash_enums msg)
 
 void RARCH_DBG(const char *fmt, ...) { (void)fmt; }
 
-/* --- the failing append ------------------------------------------- */
+static unsigned notified = 0;
+void ui_companion_driver_notify_core_options(void) { notified++; }
 
-bool __real_string_list_append(struct string_list *list, const char *elem,
-      union string_list_elem_attr attr);
+/* --- the failing allocation ------------------------------------------- */
 
-/* 0: never fail; N: the Nth append from now fails */
-static unsigned append_fail_at;
-static unsigned append_calls;
+/* 0: never fail; N: the Nth allocation from now fails */
+static unsigned allocation_fail_at;
+static unsigned allocation_calls;
 
-bool __wrap_string_list_append(struct string_list *list, const char *elem,
-      union string_list_elem_attr attr)
+void *core_options_test_malloc(size_t bytes)
 {
-   append_calls++;
-   if (append_fail_at && append_calls == append_fail_at)
-      return false;
-   return __real_string_list_append(list, elem, attr);
+   allocation_calls++;
+   if (allocation_fail_at && allocation_calls == allocation_fail_at)
+      return NULL;
+   return malloc(bytes);
 }
 
-static void fail_append(unsigned n)
+static void fail_allocation(unsigned n)
 {
-   append_calls   = 0;
-   append_fail_at = n;
+   allocation_calls   = 0;
+   allocation_fail_at = n;
 }
 
 /* --- fixtures ------------------------------------------------------ */
@@ -134,26 +133,47 @@ static void build_v2(void)
 
 static void t_v2(void)
 {
+   static struct retro_core_option_v2_category cats[] = {
+      { "video", "Video", NULL }, { NULL, NULL, NULL }
+   };
    core_option_manager_t *opt;
    size_t i, idx;
 
    printf("   v2: values, defaults, config value and lookup\n");
    build_v2();
-   write_conf("t_flag = \"enabled\"\n");
-   fail_append(0);
+   v2_opts.categories = cats;
+   v2_defs[0].category_key = "video";
+   v2_defs[1].category_key = "unknown";
+   v2_defs[2].category_key = "video";
+   write_conf("t_flag = \"enabled\"\n"
+              "t_res = \"invalid\"\n"
+              "t_full = \"\"\n");
+   fail_allocation(0);
 
-   opt = core_option_manager_new(CONF_PATH, NULL, &v2_opts, false);
+   opt = core_option_manager_new(CONF_PATH, NULL, &v2_opts, true);
    CHECK(opt != NULL, "manager not created");
    if (!opt)
       return;
    CHECK(opt->size == 3, "option count");
+   CHECK(opt->opts[0].category == &opt->cats[0]
+         && opt->cats[0].first_member == 1 && opt->opts[0].next_member == 3
+         && opt->opts[2].category == &opt->cats[0] && !opt->opts[2].next_member,
+         "shared category contains both options");
+   CHECK(!opt->opts[1].category,
+         "unknown category leaves the option at the root");
 
    i = find_option(opt, "t_res");
    CHECK(i != (size_t)-1, "t_res missing");
    if (i != (size_t)-1)
    {
-      CHECK(opt->opts[i].vals->size == 3, "t_res value count");
-      CHECK(opt->opts[i].val_labels->size == 3, "t_res label count");
+      CHECK(opt->opts[i].num_values == 3, "t_res value count");
+      CHECK(opt->opts[i].vals[0].value == (const char*)(opt->opts[i].vals + opt->opts[i].num_values), "t_res uses packed values");
+      CHECK(core_option_value_label(&opt->opts[i], 1)
+            == opt->opts[i].vals[1].value + sizeof("640x480"),
+            "custom label follows the owned value");
+      CHECK(core_option_value_label(&opt->opts[i], 0) == opt->opts[i].vals[0].value
+            && core_option_value_label(&opt->opts[i], 2) == opt->opts[i].vals[2].value,
+            "t_res borrows values before and after the custom label");
       CHECK(opt->opts[i].index == 1, "t_res default not applied");
       CHECK(!strcmp(core_option_manager_get_val(opt, i), "640x480"), "t_res value");
       CHECK(!strcmp(core_option_manager_get_val_label(opt, i), "Double"), "t_res label");
@@ -176,8 +196,9 @@ static void t_v2(void)
    CHECK(i != (size_t)-1, "t_full missing");
    if (i != (size_t)-1)
    {
-      CHECK(opt->opts[i].vals->size == RETRO_NUM_CORE_OPTION_VALUES_MAX,
+      CHECK(opt->opts[i].num_values == RETRO_NUM_CORE_OPTION_VALUES_MAX,
             "t_full value count");
+      CHECK(core_option_value_label(&opt->opts[i], 127) == opt->opts[i].vals[127].value, "t_full shares values");
       CHECK(opt->opts[i].index == 5, "t_full default");
       CHECK(core_option_manager_get_val_idx(opt, i, "127", &idx) && idx == 127,
             "t_full lookup of the last value");
@@ -186,38 +207,64 @@ static void t_v2(void)
    core_option_manager_free(opt);
 }
 
-/* Each append a v2 parse makes, made to fail in turn: the manager
- * must come back NULL with nothing written past a list. The first
- * failure is the first value of the first option, which a write
- * through 'elems[size - 1]' would have put before the list. */
-static void t_v2_append_failures(void)
+static void t_v2_long_strings(void)
+{
+   static char value[UINT16_MAX + 2], label[UINT16_MAX + 2];
+   size_t n;
+
+   build_v2();
+   write_conf("");
+   v2_defs[0].values[1].value = value;
+   v2_defs[0].values[1].label = label;
+   v2_defs[0].default_value   = value;
+   for (n = UINT16_MAX - 2; n <= (size_t)UINT16_MAX + 1; n++)
+   {
+      core_option_manager_t *opt;
+      memset(value, 'v', n);
+      memset(label, 'l', n);
+      value[n] = label[n] = '\0';
+      opt = core_option_manager_new(CONF_PATH, NULL, &v2_opts, false);
+      CHECK(opt != NULL, "long value and label accepted");
+      if (!opt)
+         continue;
+      CHECK(!strcmp(core_option_manager_get_val(opt, 0), value)
+            && !strcmp(core_option_manager_get_val_label(opt, 0), label),
+            "length cache preserves long strings");
+      CHECK(!strcmp(core_option_value_label(&opt->opts[0], 2), "1280x960"),
+            "following value survives long strings");
+      core_option_manager_free(opt);
+   }
+}
+
+/* Fail each v2 manager allocation and check partial cleanup. */
+static void t_v2_allocation_failures(void)
 {
    unsigned n, total;
    core_option_manager_t *opt;
 
-   printf("   v2: every value/label append failing in turn\n");
+   printf("   v2: every manager allocation failing in turn\n");
    build_v2();
    write_conf("");
 
-   fail_append(0);
+   fail_allocation(0);
    opt   = core_option_manager_new(CONF_PATH, NULL, &v2_opts, false);
-   total = append_calls;
+   total = allocation_calls;
    core_option_manager_free(opt);
-   CHECK(total > 0, "no appends counted");
+   CHECK(total == 8, "manager allocations exercised");
 
    for (n = 1; n <= total; n++)
    {
-      fail_append(n);
+      fail_allocation(n);
       opt = core_option_manager_new(CONF_PATH, NULL, &v2_opts, false);
       if (opt)
       {
-         printf("      FAIL: append %u of %u failed and a manager was still made\n",
+         printf("      FAIL: allocation %u of %u failed and a manager was still made\n",
                n, total);
          failures++;
          core_option_manager_free(opt);
       }
    }
-   fail_append(0);
+   fail_allocation(0);
 }
 
 /* --- legacy interface ---------------------------------------------- */
@@ -229,6 +276,50 @@ static const struct retro_variable legacy_vars[] = {
    { NULL, NULL },
 };
 
+static void t_config_paths(void)
+{
+   core_option_manager_t *opt;
+   build_v2();
+   write_conf("t_flag = \"enabled\"\nt_mode = \"slow\"\n");
+
+   opt = core_option_manager_new("", NULL, &v2_opts, false);
+   CHECK(opt && opt->conf && !*opt->conf_path && opt->opts[0].index == 1,
+         "v2 defaults without a config path");
+   core_option_manager_free(opt);
+   opt = core_option_manager_new(NULL, CONF_PATH, &v2_opts, false);
+   CHECK(opt && opt->conf && !*opt->conf_path && opt->opts[1].index == 1,
+         "v2 source config without an output path");
+   core_option_manager_free(opt);
+
+   opt = core_option_manager_new_vars(NULL, NULL, legacy_vars);
+   CHECK(opt && opt->conf && !*opt->conf_path && opt->opts[0].index == 0,
+         "legacy defaults without a config path");
+   core_option_manager_free(opt);
+   opt = core_option_manager_new_vars("", CONF_PATH, legacy_vars);
+   CHECK(opt && opt->conf && !*opt->conf_path && opt->opts[0].index == 2,
+         "legacy source config without an output path");
+   core_option_manager_free(opt);
+}
+
+static void t_legacy_empty(void)
+{
+   static const struct retro_variable vars[] = {
+      { "t_empty", "Empty; " },
+      { "t_separators", "Separators; ||" },
+      { NULL, NULL },
+   };
+   size_t i;
+   core_option_manager_t *opt = core_option_manager_new_vars(NULL, NULL, vars);
+   CHECK(opt != NULL, "legacy empty defaults");
+   if (!opt)
+      return;
+   CHECK(core_option_manager_get_idx(opt, "t_empty", &i)
+         && !strcmp(core_option_manager_get_val(opt, i), ""), "empty default");
+   CHECK(core_option_manager_get_idx(opt, "t_separators", &i)
+         && !strcmp(core_option_manager_get_val(opt, i), ""), "separator-only default");
+   core_option_manager_free(opt);
+}
+
 static void t_legacy(void)
 {
    core_option_manager_t *opt;
@@ -236,9 +327,10 @@ static void t_legacy(void)
 
    printf("   legacy: values, description, empty tokens, config value\n");
    write_conf("t_mode = \"slow\"\nt_gaps = \"b\"\n");
-   fail_append(0);
+   fail_allocation(0);
 
    opt = core_option_manager_new_vars(CONF_PATH, NULL, legacy_vars);
+   CHECK(allocation_calls == 8, "legacy values and labels require no separate copies");
    CHECK(opt != NULL, "manager not created");
    if (!opt)
       return;
@@ -248,7 +340,8 @@ static void t_legacy(void)
    if (i != (size_t)-1)
    {
       CHECK(opt->opts[i].desc && !strcmp(opt->opts[i].desc, "Mode"), "t_mode desc");
-      CHECK(opt->opts[i].vals->size == 3, "t_mode value count");
+      CHECK(core_option_value_label(&opt->opts[i], 0) == opt->opts[i].vals[0].value, "t_mode shares values");
+      CHECK(opt->opts[i].num_values == 3, "t_mode value count");
       CHECK(opt->opts[i].index == 2, "t_mode config value not applied");
       CHECK(core_option_manager_get_val_idx(opt, i, "fast", &idx) && idx == 0,
             "t_mode lookup");
@@ -259,6 +352,10 @@ static void t_legacy(void)
    if (i != (size_t)-1)
    {
       CHECK(opt->opts[i].desc == NULL, "t_nodesc was given a description");
+      CHECK(opt->opts[i].vals[0].value == (const char*)(opt->opts[i].vals + opt->opts[i].num_values)
+            && core_option_value_label(&opt->opts[i], 0) == msg_hash_to_str(MENU_ENUM_LABEL_VALUE_ON)
+            && core_option_value_label(&opt->opts[i], 1) == msg_hash_to_str(MENU_ENUM_LABEL_VALUE_OFF),
+            "t_nodesc packs values and borrows translated labels");
       CHECK(!strcmp(core_option_manager_get_val_label(opt, i), "ON"),
             "t_nodesc label not sanitised");
    }
@@ -267,40 +364,11 @@ static void t_legacy(void)
    CHECK(i != (size_t)-1, "t_gaps missing");
    if (i != (size_t)-1)
    {
-      CHECK(opt->opts[i].vals->size == 2, "t_gaps kept an empty value");
+      CHECK(opt->opts[i].num_values == 2, "t_gaps kept an empty value");
       CHECK(opt->opts[i].index == 1, "t_gaps config value not applied");
    }
 
    core_option_manager_free(opt);
-}
-
-static void t_legacy_append_failures(void)
-{
-   unsigned n, total;
-   core_option_manager_t *opt;
-
-   printf("   legacy: every label append failing in turn\n");
-   write_conf("");
-
-   fail_append(0);
-   opt   = core_option_manager_new_vars(CONF_PATH, NULL, legacy_vars);
-   total = append_calls;
-   core_option_manager_free(opt);
-   CHECK(total > 0, "no appends counted");
-
-   for (n = 1; n <= total; n++)
-   {
-      fail_append(n);
-      opt = core_option_manager_new_vars(CONF_PATH, NULL, legacy_vars);
-      if (opt)
-      {
-         printf("      FAIL: append %u of %u failed and a manager was still made\n",
-               n, total);
-         failures++;
-         core_option_manager_free(opt);
-      }
-   }
-   fail_append(0);
 }
 
 /* Keys found by their index, @n of them: few enough to be looked for in
@@ -323,7 +391,7 @@ static void t_lookup(size_t n)
    {
       snprintf(keys[i], sizeof(keys[i]), "opt_%04u", (unsigned)i);
       vars[i].key   = keys[i];
-      vars[i].value = "Option; on|off";
+      vars[i].value = (i & 1) ? "Option; a||b|c" : "Option; on|off";
    }
    vars[n].key   = NULL;
    vars[n].value = NULL;
@@ -335,13 +403,30 @@ static void t_lookup(size_t n)
       if (core_option_manager_get_idx(opt, keys[i], &idx) && idx == i)
          ok++;
    CHECK(ok == n, "a key not found at its index");
+   for (i = 0; i < n; i++)
+      CHECK(core_option_manager_get_val_idx(opt, i, (i & 1) ? "c" : "off", &idx)
+            && idx == ((i & 1) ? 2 : 1), "value hashes survive key indexing");
    for (i = 0; i < sizeof(misses) / sizeof(misses[0]); i++)
       CHECK(!core_option_manager_get_idx(opt, misses[i], &idx),
             "a key no option has found");
    CHECK(!core_option_manager_get_idx(opt, "", &idx), "the empty key found");
+   notified = 0;
    for (i = 0; i < n; i += 7)
       core_option_manager_set_display(opt, keys[i], false);
+   CHECK(notified == (n + 6) / 7, "a visibility change not told to the companions");
+   {
+      unsigned serial = opt->serial;
+      CHECK(!core_option_manager_set_display(opt, keys[0], false),
+            "hiding a hidden option reported as a change");
+      CHECK(notified == (n + 6) / 7 && opt->serial == serial,
+            "an unchanged visibility told or moved the serial");
+      CHECK(core_option_manager_set_display(opt, keys[0], true)
+            && opt->serial != serial, "showing it again not a new layout");
+      core_option_manager_set_display(opt, keys[0], false);
+   }
+   notified = 0;
    core_option_manager_set_display(opt, "opt_9999", false);
+   CHECK(!notified, "an unknown key told the companions");
    ok = 0;
    for (i = 0; i < n; i++)
       if (opt->opts[i].visible == (i % 7 != 0))
@@ -354,10 +439,14 @@ int main(void)
 {
    printf("core_options\n");
    t_v2();
-   t_v2_append_failures();
+   t_v2_long_strings();
+   t_v2_allocation_failures();
+   t_config_paths();
    t_legacy();
-   t_legacy_append_failures();
+   t_legacy_empty();
    t_lookup(30);
+   t_lookup(64);
+   t_lookup(65);
    t_lookup(LOOKUP_N);
    remove(CONF_PATH);
 

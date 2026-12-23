@@ -29,22 +29,24 @@ UUT_OBJ := gfx_thumbnail_uut.o
 # The preview session gfx_thumbnail drives its feeder and audio through.
 ANIM_PREVIEW_SRC := $(REPO_ROOT)/gfx/gfx_anim_preview.c
 ANIM_PREVIEW_OBJ := gfx_anim_preview_uut.o
-# The streaming surface the animation frames go through, real.
+# The streaming surface the animation frames go through, real, with
+# the playback that feeds it.
 SURFACE_SRC := $(REPO_ROOT)/gfx/gfx_surface.c
 SURFACE_OBJ := gfx_surface_uut.o
-# The playback the animation goes through, and its surface side.
-PLAYER_SRC := $(REPO_ROOT)/gfx/gfx_surface_player.c
-PLAYER_OBJ := gfx_surface_player_uut.o
 
 # Layout facts (settings_t offsets/size) for the stubs, compiled with
 # UUT_CFLAGS so they match what the UUT's configuration.h produces.
 LAYOUT_OBJ := settings_layout_uut.o
 
+# The player and CPU pieces of gfx_media.c
+CFLAGS += -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_PLAYER -DGFX_MEDIA_WITH_CPU
 SOURCES := gfx_thumbnail_preview_test.c \
-           $(REPO_ROOT)/gfx/gfx_media_player.c \
-           $(REPO_ROOT)/gfx/gfx_media_cpu.c \
-           stubs_retroarch.c \
+           $(REPO_ROOT)/gfx/gfx_thumbnail_results.c \
+           $(REPO_ROOT)/gfx/gfx_thumbnail_match.c \
+           $(REPO_ROOT)/gfx/gfx_media.c \
+           stubs_retroarch.c music_player_stubs.c \
            $(REPO_ROOT)/libretro-common/audio/audio_mixer.c \
+           $(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
  $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler_int16.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/drivers/sinc_resampler.c \
@@ -57,8 +59,8 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(LIBRETRO_COMM_DIR)/features/features_cpu.c \
            $(LIBRETRO_COMM_DIR)/file/file_path.c \
            $(LIBRETRO_COMM_DIR)/formats/audio_transfer.c \
-           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c \
-           $(LIBRETRO_COMM_DIR)/formats/image_texture.c \
+           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture.c $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
            $(LIBRETRO_COMM_DIR)/formats/image/image_yuv_blit.c \
            $(LIBRETRO_COMM_DIR)/formats/image_texture_set.c \
            $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
@@ -68,16 +70,27 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(LIBRETRO_COMM_DIR)/formats/aac/raac.c \
            $(LIBRETRO_COMM_DIR)/formats/opus/ropus.c \
            $(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c \
+           $(LIBRETRO_COMM_DIR)/formats/flac/rflac.c \
            $(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
            $(LIBRETRO_COMM_DIR)/formats/h264/rh264.c \
            $(LIBRETRO_COMM_DIR)/formats/h265/rh265.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_video.c \
            $(LIBRETRO_COMM_DIR)/formats/vp8/rvp8.c \
+           $(LIBRETRO_COMM_DIR)/formats/vp9/rvp9.c \
            $(LIBRETRO_COMM_DIR)/formats/webp/rwebp.c \
+           $(LIBRETRO_COMM_DIR)/formats/gif/rgif.c \
+           $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
            $(LIBRETRO_COMM_DIR)/formats/webm/rwebm.c \
            $(LIBRETRO_COMM_DIR)/formats/webm/rwebm_video.c \
            $(LIBRETRO_COMM_DIR)/lists/string_list.c \
+           $(LIBRETRO_COMM_DIR)/lists/dir_list.c \
+           $(LIBRETRO_COMM_DIR)/file/retro_dirent.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture_scale.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/pixconv.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler_filter.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler_int.c \
            $(LIBRETRO_COMM_DIR)/memmap/memmap.c \
            $(LIBRETRO_COMM_DIR)/memmap/memalign.c \
            $(LIBRETRO_COMM_DIR)/memory/mem_stats.c \
@@ -88,8 +101,8 @@ SOURCES := gfx_thumbnail_preview_test.c \
            $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
 
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
-           -DHAVE_RMP4 -DHAVE_RWEBM -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RH264 -DHAVE_RWEBP \
-           -DHAVE_AUDIOMIXER \
+           -DHAVE_RMP4 -DHAVE_RWEBM -DHAVE_RAAC -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC -DHAVE_RH264 -DHAVE_RWEBP -DHAVE_RGIF \
+           -DHAVE_RVP9 -DHAVE_AUDIOMIXER \
            $(MMAP_DEF) -D_GNU_SOURCE -DMEMMAP_TEST_NO_RESERVE \
            -I. -I$(REPO_ROOT) -I$(LIBRETRO_COMM_DIR)/include
 
@@ -117,6 +130,7 @@ OBJS := $(call sample_objs,$(SOURCES:.c=.o))
 # walked off the committed head).
 DECODE_SOURCES := preview_audio_decode_test.c \
            $(REPO_ROOT)/libretro-common/audio/audio_mixer.c \
+           $(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler_int16.c \
            $(LIBRETRO_COMM_DIR)/audio/resampler/drivers/sinc_resampler.c \
@@ -127,7 +141,7 @@ DECODE_SOURCES := preview_audio_decode_test.c \
            $(LIBRETRO_COMM_DIR)/features/features_cpu.c \
            $(LIBRETRO_COMM_DIR)/file/file_path.c \
            $(LIBRETRO_COMM_DIR)/formats/audio_transfer.c \
-           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c \
+           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.c \
            $(LIBRETRO_COMM_DIR)/formats/aac/raac.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.c \
            $(LIBRETRO_COMM_DIR)/lists/string_list.c \
@@ -167,13 +181,15 @@ ANIM_WINDOW_SOURCES := preview_anim_window_test.c \
            $(LIBRETRO_COMM_DIR)/features/features_cpu.c \
            $(LIBRETRO_COMM_DIR)/file/file_path.c \
            $(LIBRETRO_COMM_DIR)/file/file_path_io.c \
-           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c \
-           $(LIBRETRO_COMM_DIR)/formats/image_texture.c \
+           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture.c $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
            $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
            $(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
+           $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
            $(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
            $(LIBRETRO_COMM_DIR)/formats/vp8/rvp8.c \
            $(LIBRETRO_COMM_DIR)/formats/webp/rwebp.c \
+           $(LIBRETRO_COMM_DIR)/formats/gif/rgif.c \
            $(LIBRETRO_COMM_DIR)/formats/h264/rh264.c \
            $(LIBRETRO_COMM_DIR)/formats/h265/rh265.c \
            $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.c \
@@ -198,7 +214,7 @@ ANIM_WINDOW_SOURCES := preview_anim_window_test.c \
            $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
 
 ANIM_WINDOW_CFLAGS := -Wall -std=gnu99 -g1 -O1 \
-           -DHAVE_RPNG -DHAVE_RWEBP -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RWEBM -DRARCH_INTERNAL \
+           -DHAVE_RGIF -DHAVE_RPNG -DHAVE_RWEBP -DHAVE_RMP4 -DHAVE_RH264 -DHAVE_RWEBM -DRARCH_INTERNAL \
            $(MMAP_DEF) -D_GNU_SOURCE \
            -I$(REPO_ROOT) -I$(LIBRETRO_COMM_DIR)/include $(EXTRA_CFLAGS)
 ifneq ($(SANITIZER),)
@@ -277,13 +293,14 @@ AUDIO_FEED_SOURCES := preview_audio_feed_test.c $(ANIM_PREVIEW_SRC) \
                      $(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
                      $(LIBRETRO_COMM_DIR)/formats/opus/ropus.c \
                      $(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c \
+                     $(LIBRETRO_COMM_DIR)/formats/flac/rflac.c \
                      $(filter-out preview_audio_oracle_test.c,$(AUDIO_ORACLE_SOURCES)) \
                      $(LIBRETRO_COMM_DIR)/compat/compat_strldup.c
 
 AUDIO_TIMELINE_SOURCES := preview_audio_timeline_test.c \
                      $(filter-out preview_audio_feed_test.c $(ANIM_PREVIEW_SRC),$(AUDIO_FEED_SOURCES))
 $(AUDIO_TIMELINE_TARGET): $(AUDIO_TIMELINE_SOURCES)
-	$(CC) -o $@ $^ $(DECODE_CFLAGS_COMMON) -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS \
+	$(CC) -o $@ $^ $(DECODE_CFLAGS_COMMON) -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC \
 	      -I$(REPO_ROOT) -I$(REPO_ROOT)/deps $(LDFLAGS)
 
 # Independent container movie positions, silence and complete loop period.
@@ -297,16 +314,18 @@ audio-timeline-check: $(AUDIO_TIMELINE_TARGET)
 	   timeline-0.webm timeline-1.webm timeline-gap-libopus.webm \
 	   timeline-gap-libvorbis.webm timeline-overlap.webm \
 	   timeline-late-libopus.webm timeline-late-libvorbis.webm timeline-delayed-vorbis.webm \
-	   timeline-aac-0.mkv timeline-aac-1.mkv; do \
+	   timeline-aac-0.mkv timeline-aac-1.mkv timeline-flac-1.mkv timeline-flac-gap.mkv \
+	   timeline-flac-overlap.mkv timeline-flac-negative.mkv timeline-flac-late.mkv; do \
 	   file=fixtures/audio-movie-timeline/$$fixture; \
 	   echo "$$fixture"; \
 	   ./$(AUDIO_TIMELINE_TARGET) "$$file" "$$(cat "$$file.onset")" \
 	      "$$file.activity" "$$(cat "$$file.period")"; \
 	done
 	python3 audio_movie_edge_fixtures.py fixtures/audio-movie-timeline
-	@set -e; base=fixtures/audio-movie-timeline; for codec in opus vorbis aac; do \
+	@set -e; base=fixtures/audio-movie-timeline; for codec in opus vorbis aac flac; do \
 	   case "$$codec" in opus) source=timeline-0.webm;; \
-	      vorbis) source=timeline-delayed-vorbis.webm;; aac) source=timeline-aac-1.mkv;; esac; \
+	      vorbis) source=timeline-delayed-vorbis.webm;; aac) source=timeline-aac-1.mkv;; \
+	      flac) source=timeline-flac-1.mkv;; esac; \
 	   period=$$(cat "$$base/$$source.period"); \
 	   for flags in 1-0 0-1 1-1; do \
 	      unknown=$${flags%-*}; empty=$${flags#*-}; \
@@ -318,15 +337,15 @@ audio-timeline-check: $(AUDIO_TIMELINE_TARGET)
 	done
 ifeq ($(COUNT_IO),1)
 FEED_IO_FLAGS := -DPREVIEW_COUNT_READS
-FEED_IO_LIBS := -Wl,--wrap=filestream_read
+FEED_IO_LIBS := -Wl,--wrap=filestream_read -Wl,--wrap=filestream_read_at
 endif
 
-$(AUDIO_FEED_TARGET): $(AUDIO_FEED_SOURCES)
-	$(CC) -o $@ $(AUDIO_FEED_SOURCES) $(DECODE_CFLAGS_COMMON) -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS \
+$(AUDIO_FEED_TARGET): $(AUDIO_FEED_SOURCES) $(LIBRETRO_COMM_DIR)/formats/mp3/rmp3.c $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.c
+	$(CC) -o $@ $(filter %.c,$^) $(DECODE_CFLAGS_COMMON) -DHAVE_RMP3 -DHAVE_RLPCM -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC \
 	      -I$(REPO_ROOT) -I$(REPO_ROOT)/deps $(FEED_IO_FLAGS) $(LDFLAGS) $(FEED_IO_LIBS)
 
 $(AUDIO_FEED_THREADED_TARGET): $(AUDIO_FEED_SOURCES) $(THREADED_EXTRA)
-	$(CC) -o $@ $^ $(DECODE_CFLAGS_COMMON) -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_THREADS \
+	$(CC) -o $@ $(filter %.c,$^) $(DECODE_CFLAGS_COMMON) -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC -DHAVE_THREADS \
 	      -I$(REPO_ROOT) -I$(REPO_ROOT)/deps $(FEED_IO_FLAGS) $(LDFLAGS) $(FEED_IO_LIBS) -lpthread
 
 # The banded colour conversion against the single-threaded one, frame
@@ -365,6 +384,7 @@ BLIT_BANDS_SOURCES := preview_blit_bands_test.c \
 BENCH_SOURCES := preview_decode_bench.c $(filter-out preview_blit_bands_test.c,$(BLIT_BANDS_SOURCES)) \
                  $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
                  $(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
+                 $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
                  $(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
                  $(LIBRETRO_COMM_DIR)/encodings/encoding_deflate.c \
                  $(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
@@ -396,9 +416,6 @@ $(ANIM_PREVIEW_OBJ): $(ANIM_PREVIEW_SRC)
 $(SURFACE_OBJ): $(SURFACE_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS)
 
-$(PLAYER_OBJ): $(PLAYER_SRC)
-	$(CC) -c -o $@ $< $(UUT_CFLAGS)
-
 $(LAYOUT_OBJ): settings_layout_uut.c
 	$(CC) -c -o $@ $< $(UUT_CFLAGS)
 
@@ -409,8 +426,7 @@ $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).c
 	@mkdir -p $(@D)
 	$(CC) -c -o $@ $< $(CFLAGS)
 
-$(TARGET): $(OBJS) $(UUT_OBJ) $(LAYOUT_OBJ) $(ANIM_PREVIEW_OBJ) $(SURFACE_OBJ) \
-      $(PLAYER_OBJ)
+$(TARGET): $(OBJS) $(UUT_OBJ) $(LAYOUT_OBJ) $(ANIM_PREVIEW_OBJ) $(SURFACE_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The same test with HAVE_THREADS: the thumbnail decodes on its worker
@@ -433,14 +449,11 @@ gfx_anim_preview_uut.t.o: $(ANIM_PREVIEW_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
 gfx_surface_uut.t.o: $(SURFACE_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
-gfx_surface_player_uut.t.o: $(PLAYER_SRC)
-	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
 settings_layout_uut.t.o: settings_layout_uut.c
 	$(CC) -c -o $@ $< $(UUT_CFLAGS) $(THREADED_DEFS)
 
 $(THREADED_TARGET): $(THREADED_OBJS) gfx_thumbnail_uut.t.o settings_layout_uut.t.o \
-                    gfx_anim_preview_uut.t.o gfx_surface_uut.t.o \
-                    gfx_surface_player_uut.t.o
+                    gfx_anim_preview_uut.t.o gfx_surface_uut.t.o
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # The fixtures are container layouts, not clips: see mkfixtures.py.
@@ -451,7 +464,7 @@ fixtures:
 check: $(AV1_HW_TARGET) $(TARGET) $(THREADED_TARGET) $(DECODE_TARGET) $(DECODE_TARGET_NORWEBM) $(PLATFORM_TARGETS) $(BLIT_BANDS_TARGET) $(CATCHUP_TARGET) $(CATCHUP_THREADED_TARGET) $(AUDIO_ORACLE_TARGET) $(AUDIO_FEED_TARGET) fixtures
 check: $(AUDIO_FEED_THREADED_TARGET)
 	./$(AV1_HW_TARGET)
-	./$(TARGET) fixtures/*.mp4 fixtures/anim_lossless.webp
+	./$(TARGET) fixtures/*.mp4 fixtures/vp9_tiles.webm fixtures/anim_lossless.webp
 ifneq ($(OS),Windows_NT)
 	./$(ANIM_WINDOW_TARGET) fixtures
 endif
@@ -460,7 +473,12 @@ endif
 	./$(AUDIO_ORACLE_TARGET) fixtures/trailing_small.mp4 fixtures/trailing_large.mp4
 	./$(AUDIO_FEED_TARGET) fixtures/audio_large_packet.m4a
 	./$(AUDIO_FEED_TARGET) --prepared-only fixtures/audio_seek_gap.m4a
-	./$(AUDIO_FEED_TARGET) --prepared-webm fixtures/audio_seek_opus_window.webm fixtures/audio_seek_vorbis_window.webm
+	ffmpeg -v error -y -f lavfi -i sine=frequency=440:sample_rate=44100:duration=16 -ac 2 -c:a mp2 -b:a 96k -f mp4 fixtures/audio_seek_mp2.m4a
+	ffmpeg -v error -y -f lavfi -i sine=sample_rate=44100:duration=1 -ac 2 -c:a pcm_s24le fixtures/audio_in24.mov
+	./$(AUDIO_FEED_TARGET) --pcm-seek fixtures/audio_in24.mov
+	./$(AUDIO_FEED_TARGET) --mpeg-seek fixtures/audio_seek_mp2.m4a
+	./$(AUDIO_FEED_TARGET) --prepared-webm fixtures/audio_seek_opus_window.webm fixtures/audio_seek_vorbis_window.webm fixtures/audio_seek_flac_window.webm
+	./$(AUDIO_FEED_TARGET) --continuous-webm fixtures/audio_group_flac.webm
 	FRAMES=180 PACE_HZ=60 PACE_MAX_STALL_MS=500 NOAUDIO=1 ./$(TARGET) fixtures/bframes_h264.mp4 fixtures/bframes_hevc.mp4
 	THREADS=4 FRAMES=180 PACE_HZ=60 PACE_MAX_STALL_MS=500 NOAUDIO=1 ./$(THREADED_TARGET) fixtures/bframes_h264.mp4 fixtures/bframes_hevc.mp4
 	./$(BLIT_BANDS_TARGET) fixtures/long_video.mp4
@@ -476,13 +494,15 @@ endif
 # a different SANITIZER=, and a clean that took the fixtures with it
 # left the following run globbing nothing.  Use distclean to drop them.
 clean:
+	rm -f preview_m4a_load.h preview_audio_feed_test_ac3 preview_audio_feed_test_ac3.exe
+	rm -f preview_audio_feed_test_flac preview_audio_feed_test_flac.exe
+	rm -f preview_audio_tracks_test preview_audio_tracks_test.exe
 	rm -f $(AUDIO_TIMELINE_TARGET) $(AUDIO_TIMELINE_TARGET).exe
 	rm -f $(AUDIO_FEED_THREADED_TARGET) $(AUDIO_FEED_THREADED_TARGET).exe
 	rm -f $(AV1_HW_TARGET) $(AV1_HW_TARGET).exe av1-preview-fixture.mp4 av1-preview-fixture.webm
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(TARGET) $(THREADED_TARGET) $(THREADED_TARGET).exe $(THREADED_OBJS) \
 	      gfx_thumbnail_uut.t.o settings_layout_uut.t.o gfx_anim_preview_uut.t.o gfx_surface_uut.t.o \
-	      gfx_surface_player_uut.t.o $(PLAYER_OBJ) \
 	      $(DECODE_TARGET) $(DECODE_TARGET_NORWEBM) \
 	      $(ANIM_WINDOW_TARGET) $(BLIT_BANDS_TARGET) $(CATCHUP_TARGET) $(CATCHUP_THREADED_TARGET) $(AUDIO_ORACLE_TARGET) $(AUDIO_FEED_TARGET) $(AUDIO_FEED_TARGET).exe $(BENCH_TARGET) \
 	      $(TARGET).exe $(CATCHUP_TARGET).exe $(BENCH_TARGET).exe $(BLIT_BANDS_TARGET).exe \
@@ -492,3 +512,55 @@ distclean: clean
 	rm -rf fixtures
 
 .PHONY: bench all check audio-timeline-check fixtures clean distclean
+
+# Checked-in two-tone, two-audio-track movies: no runtime encoder needed.
+audio-track-check: $(AUDIO_FEED_TARGET)
+	./$(AUDIO_FEED_TARGET) --selected-track mp4 $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/aac-mp4.bin
+	./$(AUDIO_FEED_TARGET) --selected-track webm $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/aac-webm.bin
+	./$(AUDIO_FEED_TARGET) --selected-track webm $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/opus.bin
+	./$(AUDIO_FEED_TARGET) --selected-track webm $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/vorbis.bin
+	./$(AUDIO_FEED_TARGET) --selected-track webm $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/flac.bin
+.PHONY: audio-track-check
+
+check: audio-track-check
+
+AUDIO_TRACKS_METADATA_SOURCES := preview_audio_tracks_test.c $(filter-out preview_anim_window_test.c,$(ANIM_WINDOW_SOURCES))
+preview_audio_tracks_test: $(AUDIO_TRACKS_METADATA_SOURCES)
+	$(CC) -o $@ $(AUDIO_TRACKS_METADATA_SOURCES) $(ANIM_WINDOW_CFLAGS) $(LDFLAGS) -lz
+audio-track-metadata-check: preview_audio_tracks_test
+	./preview_audio_tracks_test
+check: audio-track-metadata-check
+.PHONY: audio-track-metadata-check
+
+audio-selection-check: $(TARGET)
+	mkdir -p fixtures
+	cp $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/aac-mp4.bin fixtures/audio-track-select.mp4
+	AUDIO_SELECT=1 ./$(TARGET) fixtures/audio-track-select.mp4
+	cp $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/flac.bin fixtures/audio-track-select.webm
+	AUDIO_SELECT=1 ./$(TARGET) fixtures/audio-track-select.webm
+check: audio-selection-check
+.PHONY: audio-selection-check
+
+FLAC_FEED_SOURCES := $(filter-out $(LIBRETRO_COMM_DIR)/formats/aac/raac.c \
+   $(LIBRETRO_COMM_DIR)/formats/opus/ropus.c \
+   $(LIBRETRO_COMM_DIR)/formats/vorbis/rvorbis.c,$(AUDIO_FEED_SOURCES))
+preview_audio_feed_test_flac: $(FLAC_FEED_SOURCES)
+	$(CC) -o $@ $(filter %.c,$^) $(DECODE_CFLAGS_COMMON) -UHAVE_RAAC -DHAVE_RWEBM -DHAVE_RFLAC \
+	      -I$(REPO_ROOT) -I$(REPO_ROOT)/deps $(LDFLAGS)
+audio-flac-only-check: preview_audio_feed_test_flac
+	./preview_audio_feed_test_flac --selected-track webm $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_tracks/fixtures/flac.bin
+check: audio-flac-only-check
+.PHONY: audio-flac-only-check
+
+AC3_FEED_SOURCES := $(AUDIO_FEED_SOURCES) $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c
+preview_audio_feed_test_ac3: $(AC3_FEED_SOURCES)
+	$(CC) -o $@ $(AC3_FEED_SOURCES) $(DECODE_CFLAGS_COMMON) -DHAVE_RAC3 -DHAVE_RWEBM -DHAVE_ROPUS -DHAVE_RVORBIS -DHAVE_RFLAC -I$(REPO_ROOT) -I$(REPO_ROOT)/deps $(FEED_IO_FLAGS) $(LDFLAGS) $(FEED_IO_LIBS)
+audio-ac3-check: preview_audio_feed_test_ac3
+	$(MAKE) -C $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_ac3 mp4_test
+	python3 $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_ac3/mp4_test.py --test $(LIBRETRO_COMM_DIR)/samples/formats/audio_transfer_ac3/mp4_test --preview-test ./preview_audio_feed_test_ac3
+check: audio-ac3-check
+.PHONY: audio-ac3-check
+
+preview_m4a_load.h: $(REPO_ROOT)/audio/audio_driver.c extract_m4a_load.py
+	python3 extract_m4a_load.py
+$(AUDIO_FEED_TARGET) $(AUDIO_FEED_THREADED_TARGET) preview_audio_feed_test_flac preview_audio_feed_test_ac3: preview_m4a_load.h

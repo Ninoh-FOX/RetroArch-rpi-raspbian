@@ -62,7 +62,7 @@ TARGETS += dxva_av1_test$(EXE)
 TARGETS += rh265_slice_snapshot_test$(EXE)
 TARGETS += rh265_hw_state_test$(EXE)
 TARGETS += rh265_hw_session_test$(EXE)
-TARGETS += rh265_hw_stream_test$(EXE)
+TARGETS += rh265_hw_stream_test$(EXE) rmp4_video_timing_test$(EXE)
 TARGETS += video_hw_format_test$(EXE) hevc_device_fixture_test$(EXE) hevc_color_stream_test$(EXE)
 ifeq ($(EXE),.exe)
 TARGETS += d3d11_video_decode_mock_test$(EXE) d3d11_video_decode_test$(EXE)
@@ -86,13 +86,14 @@ dxva_av1_test$(EXE): dxva_av1_test.c $(RA)/gfx/common/dxva_av1.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 AV1_CORE_DEPS := $(RA)/libretro-common/compat/compat_strl.c \
+      $(RA)/libretro-common/formats/image/image_yuv_blit.c \
       $(RA)/libretro-common/compat/compat_strcasestr.c \
       $(RA)/libretro-common/compat/fopen_utf8.c \
       $(RA)/libretro-common/encodings/encoding_utf.c \
       $(RA)/libretro-common/encodings/encoding_crc32.c \
       $(RA)/libretro-common/file/file_path.c \
       $(RA)/libretro-common/file/file_path_io.c \
-      $(RA)/libretro-common/formats/data_transfer.c \
+      $(RA)/libretro-common/formats/data_transfer.c $(RA)/libretro-common/streams/data_transfer_file.c \
       $(RA)/libretro-common/formats/webm/rwebm.c \
       $(RA)/libretro-common/formats/webm/rwebm_video.c \
       $(RA)/libretro-common/lists/string_list.c \
@@ -128,7 +129,7 @@ hevc_device_fixture_test$(EXE): hevc_device_fixture_test.c hevc_device_data.h \
 	   $(RA)/libretro-common/formats/h265/rh265.c $(LDFLAGS) -lm
 
 video_hw_format_test$(EXE): video_hw_format_test.c \
-      $(RA)/gfx/gfx_surface_player.c $(RA)/libretro-common/include/formats/video_hw_frame.h
+      $(RA)/gfx/gfx_surface.c $(RA)/libretro-common/include/formats/video_hw_frame.h
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ \
 	   video_hw_format_test.c $(LDFLAGS) -Wl,--gc-sections
 
@@ -172,7 +173,7 @@ d3d11_video_decode_test$(EXE): d3d11_video_decode_test.c \
       ../video_fixture_stream.h $(RA)/libretro-common/formats/mp4/rmp4_video.c \
       $(WEBM_DECODERS) \
       $(DEC_OBJS) $(DEPS) $(BACKEND) hevc_device_data.h \
-      $(RA)/libretro-common/formats/vp9/rvp9.c $(RA)/libretro-common/formats/vp9/rvp9_recon.inc \
+      $(RA)/libretro-common/formats/vp9/rvp9.c $(RA)/libretro-common/formats/vp9/rvp9_recon.inc $(RA)/libretro-common/formats/vp9/rvp9_highbd.inc \
       $(RA)/libretro-common/formats/h265/rh265.c
 	$(CC) $(CFLAGS) $(WINFLAGS) -o $@ d3d11_video_decode_test.c \
 	   $(DEC_OBJS) $(RA)/libretro-common/formats/h265/rh265.c \
@@ -201,6 +202,13 @@ rh265_hw_stream_test$(EXE): rh265_hw_stream_test.c dxva_hevc_access_unit_data.h 
 	   $(filter-out $(RA)/libretro-common/formats/h265/rh265.c,$(PLAYER_SOURCES)) \
 	   $(LDFLAGS) -Wl,--gc-sections -lm
 
+rmp4_video_timing_test$(EXE): rmp4_video_timing_test.c $(DEC_OBJS) $(PLAYER_SOURCES) \
+      $(RA)/libretro-common/include/formats/rmp4_video.h
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ \
+	   rmp4_video_timing_test.c $(DEC_OBJS) \
+	   $(filter-out $(RA)/libretro-common/formats/mp4/rmp4_video.c,$(PLAYER_SOURCES)) \
+	   $(LDFLAGS) -Wl,--gc-sections -lm
+
 hevc_color_stream_test$(EXE): hevc_color_stream_test.c hevc_color_data.h \
       rh265_hw_stream_test.c $(DEC_OBJS) $(PLAYER_SOURCES)
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -o $@ \
@@ -210,7 +218,7 @@ hevc_color_stream_test$(EXE): hevc_color_stream_test.c hevc_color_data.h \
 
 d3d11_backpressure_test$(EXE): d3d11_backpressure_test.c \
       d3d11_video_decode_test.c $(DEC_OBJS) $(DEPS) $(BACKEND) $(PLAYER_SOURCES) \
-      $(RA)/libretro-common/formats/vp9/rvp9.c $(RA)/libretro-common/formats/vp9/rvp9_recon.inc
+      $(RA)/libretro-common/formats/vp9/rvp9.c $(RA)/libretro-common/formats/vp9/rvp9_recon.inc $(RA)/libretro-common/formats/vp9/rvp9_highbd.inc
 	$(CC) $(CFLAGS) $(WINFLAGS) -ffunction-sections -fdata-sections -o $@ \
 	   d3d11_backpressure_test.c $(DEC_OBJS) $(PLAYER_SOURCES) \
 	   $(RA)/libretro-common/formats/vp9/rvp9.c \
@@ -226,6 +234,7 @@ check: all
 	$(RUNNER) ./rh265_hw_state_test$(EXE)
 	$(RUNNER) ./rh265_hw_session_test$(EXE)
 	$(RUNNER) ./rh265_hw_stream_test$(EXE)
+	$(RUNNER) ./rmp4_video_timing_test$(EXE)
 	$(RUNNER) ./video_hw_format_test$(EXE)
 	$(RUNNER) ./hevc_device_fixture_test$(EXE)
 	$(RUNNER) ./hevc_color_stream_test$(EXE)
@@ -253,6 +262,7 @@ clean:
 	rm -f rh265_hw_state_test rh265_hw_state_test.exe
 	rm -f rh265_hw_session_test rh265_hw_session_test.exe
 	rm -f rh265_hw_stream_test rh265_hw_stream_test.exe
+	rm -f rmp4_video_timing_test rmp4_video_timing_test.exe
 	rm -f rh265_slice_snapshot_test rh265_slice_snapshot_test.exe
 	rm -f hevc_device_fixture_test hevc_device_fixture_test.exe
 	rm -f hevc_color_stream_test hevc_color_stream_test.exe
@@ -266,3 +276,9 @@ matroska-check: d3d11_video_decode_test$(EXE)
 	python3 ../vulkan_video_caps/check_matroska.py --d3d11-test ./d3d11_video_decode_test$(EXE) --codec $(or $(MATROSKA_CODEC),both)
 
 .PHONY: all check matroska-check clean
+
+# Driver-only ABI headers and the committed GPU packing program.
+d3d11_video_decode_test$(EXE) av1_decode_test$(EXE): $(RA)/gfx/common/nvdec_video_decode.h \
+      $(RA)/gfx/common/nvdec_video_pack.h $(RA)/gfx/common/nvdec_video_pack.ptx \
+      $(RA)/deps/nvdec/dynlink_cuda.h $(RA)/deps/nvdec/dynlink_nvcuvid.h \
+      $(RA)/deps/nvdec/dynlink_cuviddec.h

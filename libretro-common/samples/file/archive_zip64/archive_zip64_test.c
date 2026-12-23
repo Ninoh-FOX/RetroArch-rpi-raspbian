@@ -48,7 +48,6 @@
 #include <boolean.h>
 #include <file/archive_file.h>
 #include <file/file_path.h>
-#include <lists/string_list.h>
 #include <encodings/crc32.h>
 #include <encodings/deflate.h>
 #include <streams/file_stream.h>
@@ -81,6 +80,16 @@ int64_t __wrap_filestream_read(RFILE *stream, void *data, int64_t len)
 {
    stream_reads++;
    return __real_filestream_read(stream, data, len);
+}
+
+/* Reads at an offset are reads through the stream too */
+int64_t __real_filestream_read_at(RFILE *stream, void *data, int64_t len,
+      int64_t offset);
+int64_t __wrap_filestream_read_at(RFILE *stream, void *data, int64_t len,
+      int64_t offset)
+{
+   stream_reads++;
+   return __real_filestream_read_at(stream, data, len, offset);
 }
 
 static void fail(const char *what, const char *detail)
@@ -332,9 +341,9 @@ static void check_member(const char *what, const char *archive,
 
 static bool listed(const char *archive, unsigned n)
 {
-   struct string_list *list = file_archive_get_file_list(archive, NULL);
+   struct file_archive_paths *list = file_archive_read_paths(archive, NULL);
    bool ok = list && list->size == n;
-   string_list_free(list);
+   free(list);
    return ok;
 }
 

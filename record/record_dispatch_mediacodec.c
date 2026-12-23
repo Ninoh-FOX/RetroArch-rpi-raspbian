@@ -92,6 +92,10 @@ static void *record_mcd_run(void *opaque)
    JNIEnv *env = rjni_env();
    struct pollfd descriptor;
    uint64_t value;
+   /* The bound on a wait for the video encoder's output: a frame, at most
+    * 20 ms, so the audio is still drained while nothing is drawn */
+   int64_t frame_us = j->video.frame_rate > 50.0
+         ? (int64_t)(1000000.0 / j->video.frame_rate) : 20000;
    int result, waited;
    if (env)
       j->session = record_session_mediacodec_new(env, &j->video, j->interval,
@@ -115,6 +119,13 @@ static void *record_mcd_run(void *opaque)
       if (result == RECORD_MC_WORKER_END || result == RECORD_MC_WORKER_ERROR)
          break;
       if (result != RECORD_MC_WORKER_BUSY)
+         continue;
+      /* The encoder's output is what nothing notifies: wait in the codec
+       * for it. A producer's notification meanwhile is picked up by the
+       * service after it. */
+      if (     j->session
+            && !retro_atomic_load_acquire_int(&j->cancelled)
+            && record_session_mediacodec_wait(j->session, frame_us))
          continue;
       retro_atomic_fetch_add_seq_cst_int(&j->epoch, 1);
       result = record_mcd_service(j);
@@ -251,7 +262,7 @@ void record_dispatch_mediacodec_gpu_release_claim(
 }
 
 int record_dispatch_mediacodec_audio(record_dispatch_mediacodec_t *j,
-      const int16_t *samples, size_t frames, uint64_t timestamp)
+      const void *samples, size_t frames, bool floating, uint64_t timestamp)
 {
    int state, result;
    if (!j || retro_atomic_load_acquire_int(&j->audio_closed)
@@ -262,7 +273,7 @@ int record_dispatch_mediacodec_audio(record_dispatch_mediacodec_t *j,
       return state == RECORD_MC_DISPATCH_STARTING ? RECORD_AUDIO_BUSY
                                                   : RECORD_AUDIO_ERROR;
    result = record_session_mediacodec_audio(
-         j->session, samples, frames, timestamp);
+         j->session, samples, frames, floating, timestamp);
    if (result == RECORD_AUDIO_OK)
       record_dispatch_mediacodec_notify(j);
    return result;
@@ -393,10 +404,11 @@ void *record_dispatch_mediacodec_surface(record_dispatch_mediacodec_t *j)
    return NULL;
 }
 int record_dispatch_mediacodec_audio(record_dispatch_mediacodec_t *j,
-      const int16_t *samples, size_t frames, uint64_t timestamp)
+      const void *samples, size_t frames, bool floating, uint64_t timestamp)
 {
    (void)j;
    (void)samples;
+   (void)floating;
    (void)frames;
    (void)timestamp;
    return RECORD_AUDIO_ERROR;

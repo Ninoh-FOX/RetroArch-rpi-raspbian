@@ -260,6 +260,10 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 timeout 300 ./alsa_lifecycle_test
           echo "[pass] alsa_lifecycle_test (TSan)"
 
+      - name: Verify encoded ALSA Dolby Digital bursts
+        working-directory: samples/audio/alsa_ac3
+        run: make -j$(nproc) check SANITIZER=address,undefined
+
       - name: Build and run alsa_chmap_test (ASan + UBSan)
         shell: bash
         working-directory: samples/audio/alsa_chmap
@@ -325,7 +329,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./upmix_test
           echo "[pass] upmix_test (ASan)"
 
-      - name: Build and run discrete_multichannel_test (plain, ASan + UBSan)
+      - name: Build and run discrete_multichannel_test (plain, ASan + UBSan, TSan)
         shell: bash
         working-directory: samples/audio/discrete_multichannel
         run: |
@@ -341,17 +345,26 @@ jobs:
           # 5.1 core reaches a Dolby Digital decoder as AC-3 bursts
           # that decode back to its own channels. Includes the
           # shipping audio_driver.c.
-          # The two builds in turn, the two runs at once: each run is
-          # one thread, so a runner's second core takes the other.
+          # The builds in turn, the runs at once: each run is one
+          # thread, so a runner's second core takes another.
+          # Under ThreadSanitizer only the lane with a core submitting
+          # from a thread of its own beside the main thread's frame
+          # ends, pauses and fast-forward changes: the fast-forward
+          # measurement is the submitter's, and no other thread may
+          # write it.
           . "$GITHUB_WORKSPACE/.github/workflows/scripts/run-parallel.sh"
           make clean && make -j$(nproc) all
           mv discrete_multichannel_test discrete_multichannel_test_plain
+          make clean && make -j$(nproc) all SANITIZER=thread
+          mv discrete_multichannel_test discrete_multichannel_test_tsan
           make clean && make -j$(nproc) all SANITIZER=address,undefined
           par "discrete_multichannel_test" ./discrete_multichannel_test_plain
           par "discrete_multichannel_test (ASan)" env ASAN_OPTIONS=detect_leaks=0 \
              UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./discrete_multichannel_test
+          par "discrete_multichannel_test (TSan: core thread)" env DM_ONLY=inlinethread \
+             TSAN_OPTIONS=halt_on_error=1 ./discrete_multichannel_test_tsan
           par_wait
-          rm -f discrete_multichannel_test_plain
+          rm -f discrete_multichannel_test_plain discrete_multichannel_test_tsan
 
       - name: Build and run embedded_alsa_test (the embedded ALSA driver, mock kernel device)
         shell: bash
@@ -392,27 +405,6 @@ jobs:
           make clean && make -j$(nproc) all SANITIZER=address,undefined
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./ealsa_test
           echo "[pass] ealsa_test (ASan)"
-
-      - name: Build and run bitstream_test (plain, ASan + UBSan)
-        shell: bash
-        working-directory: samples/audio/bitstream
-        run: |
-          set -eu
-          # audio/audio_bitstream.c: a coded stream on its way to a
-          # receiver, which the PCM pipeline has no place for. Real
-          # DTS and AC-3 from ffmpeg, handed over frame by frame:
-          # bursts leave whole and never partial, the queue paces the
-          # source rather than the source running ahead, a gap
-          # produces the pause burst the standard has for it rather
-          # than silence (which makes a receiver drop its lock), and
-          # the PCM frames reported are the device time the bytes
-          # occupy.
-          make clean && make -j$(nproc) all
-          ./bitstream_test
-          echo "[pass] bitstream_test"
-          make clean && make -j$(nproc) all SANITIZER=address,undefined
-          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./bitstream_test
-          echo "[pass] bitstream_test (ASan)"
 
       - name: Build and run opensl_test (the Android driver against a mock OpenSL player)
         shell: bash
@@ -624,6 +616,10 @@ jobs:
           make clean && make -j$(nproc) all SANITIZER=address,undefined
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./oss_report_test
           echo "[pass] oss_report_test (ASan)"
+          # RetroFW's jz4760 driver plays whole 16-byte DMA units only.
+          make clean && make -j$(nproc) all RETROFW=1 SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./oss_report_test
+          echo "[pass] oss_report_test (RetroFW, ASan)"
 
       - name: Build and run live_drivers_test (a live PulseAudio server, a null ALSA PCM)
         shell: bash
@@ -701,10 +697,11 @@ jobs:
           # ratio at a bound and the pipe overflows behind it. Real time,
           # so a loaded runner can shift the mean; the tolerance is ten
           # times the settled residual.
-          # A core late by 60 ms every 2 s, audio sync off: the silence is
-          # the stalls' own and no more, the late audio is not kept, and
-          # rate control is not pinned against a backlog. And with sync on:
-          # the writer waits, nothing is dropped.
+          # A core late by 60 ms every 2 s, its catch-up 2 ms apart, audio
+          # sync off: the silence is the stalls' own and no more, the late
+          # audio is not kept - not even what lands after the pass that saw
+          # the silence - and rate control is not pinned against a backlog.
+          # And with sync on: the writer waits, nothing is dropped.
           # The 64 ms default buffer, sync off, a steady core and a late one:
           # the consumer's chunks are whole publishes and the pipe's fill
           # swings by one with the phase; nothing is dropped from a steady
@@ -850,6 +847,29 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1:suppressions=$PWD/tsan.supp \
              timeout 300 ./latency_contract_test
           echo "[pass] latency_contract_test (TSan)"
+
+      - name: Build and run openal_static_test (plain, ASan + UBSan, TSan)
+        shell: bash
+        working-directory: samples/audio/openal_static
+        run: |
+          set -eu
+          # The OpenAL driver on static buffers (AL_EXT_STATIC_BUFFER)
+          # against OpenAL Soft's wave backend, which writes what it
+          # mixes to a file: two seconds of writes that are not whole
+          # buffers, many times round the queue, played sample for
+          # sample as written, and fewer allocations in AL per write
+          # than alBufferData() costs. The count runs in the plain
+          # build only: a sanitizer owns the allocator.
+          make clean && make -j$(nproc) all
+          timeout 120 ./openal_static_test
+          make clean && make -j$(nproc) all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             timeout 120 ./openal_static_test
+          make clean && make -j$(nproc) all SANITIZER=thread
+          TSAN_OPTIONS=halt_on_error=1:suppressions=$PWD/../latency_contract/tsan.supp \
+             timeout 300 ./openal_static_test
+          make clean
+          echo "[pass] openal_static_test"
 
       - name: Build and run asio_convert_test (ASan + UBSan)
         shell: bash
@@ -998,6 +1018,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 timeout 60 \
              ./asio_ring_test
           echo "[pass] asio_ring_test (ASan)"
+          python3 asio_lend.py
 
       - name: Build and run asio_teardown_test (TSan, ASan, MinGW under wine)
         shell: bash
@@ -1299,6 +1320,24 @@ jobs:
           par_wait
           rm -f sibling_asan sibling_mingw.exe
 
+      - name: Build and run resampler state test (C89, ASan + UBSan, MinGW)
+        working-directory: samples/audio/resampler_state
+        run: |
+          # state() saved mid-stream and loaded into another instance
+          # continues the stream bit for bit, stages and crossfade
+          # included; a load of the wrong size is refused.
+          set -eu
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/wine-server.sh"
+          . "$GITHUB_WORKSPACE/.github/workflows/scripts/run-parallel.sh"
+          make clean
+          make TARGET=state_asan SANITIZER=address,undefined
+          make TARGET=state_mingw CC=x86_64-w64-mingw32-gcc
+          par "resampler_state_test (ASan)" ./state_asan
+          par "resampler_state_test (MinGW, wine)" env WINEDEBUG=-all \
+            timeout 300 wine ./state_mingw.exe
+          par_wait
+          rm -f state_asan state_mingw.exe
+
       - name: Build and run mic_handshake_test (ASan + UBSan)
         working-directory: samples/audio/mic_handshake
         run: |
@@ -1382,13 +1421,16 @@ jobs:
           # retried, since a host that takes the consumer off its core
           # shows the same with the cap off; only a cap that never runs
           # clean fails.
-          # Its five lanes run in real time on next to no CPU, so they
-          # run at once: the step takes as long as the longest lane.
+          # Its lanes run in real time on next to no CPU, so they run
+          # at once, one setting each: the step takes as long as the
+          # longest setting, about 12 s, not the longest case.
           . "$GITHUB_WORKSPACE/.github/workflows/scripts/run-parallel.sh"
           make clean && make -j$(nproc)
           test -x pipeline_clocked_test
-          for lane in audio_paced_16 audio_paced_32 audio_paced_64 setpoint \
-                rate_control sync_off ff_exit; do
+          for lane in audio_paced_16 audio_paced_32 audio_paced_64 \
+                setpoint_16 setpoint_32 setpoint_64 \
+                rate_control_32 rate_control_64 sync_off pass low_latency setting \
+                ff_exit_1 ff_exit_2 ff_exit_3 ff_exit_4 ff_exit_5; do
              par "pipeline_clocked_test (fill cap: $lane)" \
                 env PACED_ONLY=$lane timeout 300 ./pipeline_clocked_test 3
           done

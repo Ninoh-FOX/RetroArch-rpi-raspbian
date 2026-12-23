@@ -60,8 +60,11 @@ if [ ! -s "$ld_line" ]; then
    exit 1
 fi
 
+# --wrap: the hardcore and cheevos lanes control or observe the
+# rcheevos hooks; with no achievements built in nothing calls them
+# and the flags do nothing.
 sed -e "s#$objdir/retroarch\.o#$out/retroarch_nomain.o $out/harness_main.o#" \
-    -e "s#-o retroarch\(_debug\)\? #-o $out/frontend_overhead_test #" \
+    -e "s#-o retroarch\(_debug\)\? #-o $out/frontend_overhead_test -Wl,--wrap=rcheevos_hardcore_active -Wl,--wrap=rcheevos_load -Wl,--wrap=rcheevos_test -Wl,--wrap=rcheevos_idle #" \
    "$ld_line" | sh
 
 # The harness core: a plain shared library, no sanitizer, so that what
@@ -72,4 +75,25 @@ sed -e "s#$objdir/retroarch\.o#$out/retroarch_nomain.o $out/harness_main.o#" \
 core_cc=$(awk '{print $1}' "$cc_line")
 $core_cc -O1 -g -shared -fPIC -Ilibretro-common/include -o $out/harness_core.so $out/harness_core.c
 
-echo "built $out/frontend_overhead_test and $out/harness_core.so"
+# The link runs' core, the link test core; its pictures are drawn in
+# software, but it links its GPU parts all the same, and its own
+# libretro-common objects for link_test_thread. Under TSan it is
+# instrumented as well, or TSan cannot see the atomics its threads meet
+# through.
+link=samples/link/core
+lrc=libretro-common
+# no -lpthread for mingw, where features_cpu.c takes rtime.c's sleep
+case $($core_cc -dumpmachine) in
+   *mingw*) thread_extra=$lrc/time/rtime.c ;;
+   *)       thread_extra=-lpthread ;;
+esac
+core_san=
+case " $MAKE_ARGS " in
+   *" SANITIZER=thread "*) core_san="-fsanitize=thread -fno-omit-frame-pointer" ;;
+esac
+$core_cc -O1 -g -shared -fPIC $core_san -Ilibretro-common/include -Igfx/include -DVK_NO_PROTOTYPES \
+   -DHAVE_THREADS -o $out/link_test_core.so $link/link_test_core.c $link/link_test_gl.c \
+   $link/link_test_vk.c $lrc/rthreads/rthreads.c $lrc/rthreads/retro_eventcount.c \
+   $lrc/queues/retro_spsc.c $lrc/features/features_cpu.c $lrc/compat/compat_strl.c $thread_extra
+
+echo "built $out/frontend_overhead_test, $out/harness_core.so and $out/link_test_core.so"

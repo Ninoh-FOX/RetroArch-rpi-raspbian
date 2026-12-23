@@ -97,6 +97,8 @@ enum gfx_instrument_counter
    GFX_INSTR_FRAME_LENT_WINDOW, /* frames read straight out of a loan*/
    GFX_INSTR_FRAME_MEM,         /* frames copied out of the threaded
                                    wrapper's buffer on the GPU      */
+   GFX_INSTR_FRAME_KEPT,        /* redraws drawn from the texture
+                                   that already holds the frame     */
    /* The threaded wrapper's hardware ring (Vulkan) */
    GFX_INSTR_HW_DROP,           /* frames taken back or replaced     */
    GFX_INSTR_HW_DROP_SUBMIT,    /* ..queue submissions they cost     */
@@ -104,6 +106,7 @@ enum gfx_instrument_counter
    /* Queue submissions a driver makes for the texture uploads
     * recorded between two frames: one per batch (Vulkan) */
    GFX_INSTR_UPLOAD_SUBMIT,
+   GFX_INSTR_UPLOAD_MIP_BLIT,   /* static texture mip levels built  */
 
    GFX_INSTR_COUNT
 };

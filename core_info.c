@@ -18,6 +18,7 @@
 #include <stddef.h>
 
 #include <compat/strl.h>
+#include <compat/strcasestr.h>
 #include <string/stdstring.h>
 #include <file/config_file.h>
 #include <file/file_path.h>
@@ -26,6 +27,7 @@
 #include <formats/rjson.h>
 #include <formats/rjson_stream.h>
 #include <lists/dir_list.h>
+#include <array/array_storage.h>
 #include <file/archive_file.h>
 
 #ifdef HAVE_CONFIG_H
@@ -61,7 +63,7 @@
 /* Core Info Cache START */
 /*************************/
 
-#define CORE_INFO_CACHE_VERSION "1.2"
+#define CORE_INFO_CACHE_VERSION "1.3"
 #define CORE_INFO_CACHE_DEFAULT_CAPACITY 8
 
 /* TODO/FIXME: Apparently rzip compression is an issue on UWP */
@@ -83,8 +85,8 @@ typedef struct
    core_info_t *core_info;
    core_info_cache_list_t *core_info_cache_list;
    char **current_string_val;
-   struct string_list **current_string_list_val;
    uint32_t *current_entry_uint_val;
+   size_t firmware_capacity;
    uint8_t current_entry_flag_mask; /* which CORE_INFO_FLAG_* to set */
    bool *current_entry_bool_val;    /* for firmware optional */
    unsigned array_depth;
@@ -98,15 +100,10 @@ static void core_info_free(core_info_t* info);
 static uint32_t core_info_hash_string(const char *str);
 #ifdef HAVE_CORE_INFO_CACHE
 static core_info_cache_list_t *core_info_cache_list_new(void);
+static core_info_t *core_info_cache_next_slot(core_info_cache_list_t *list);
 #endif
-static void core_info_cache_add(core_info_cache_list_t *list,
-      core_info_t *info, bool transfer);
 
 static core_info_state_t core_info_st = {
-#ifdef HAVE_COMPRESSION
-   NULL,
-#endif
-   NULL,
    NULL,
    NULL
 };
@@ -167,6 +164,14 @@ static char *core_info_last_dir_cores   = NULL;
 static bool core_info_last_show_hidden  = false;
 static bool core_info_last_enable_cache = false;
 
+static void core_info_split_notes(core_info_t *info)
+{
+   char *p = info->notes;
+   info->notes_size = p ? strlen(p) : 0;
+   while (p && (p = strchr(p, '|')))
+      *p++ = '\0';
+}
+
 #ifdef HAVE_CORE_INFO_CACHE
 /* JSON Handlers START */
 
@@ -193,7 +198,6 @@ static bool CCJSONObjectMemberHandler(void *context,
             if (pCtx->object_depth == 2)
             {
                pCtx->current_string_val      = NULL;
-               pCtx->current_string_list_val = NULL;
                pCtx->current_entry_uint_val  = NULL;
                pCtx->current_entry_flag_mask = 0;
                pCtx->current_entry_bool_val  = NULL;
@@ -205,18 +209,12 @@ static bool CCJSONObjectMemberHandler(void *context,
                   case 'a':
                      if (len == sizeof("authors") - 1
                            && !memcmp(pValue, "authors", sizeof("authors") - 1))
-                     {
                         pCtx->current_string_val      = &pCtx->core_info->authors;
-                        pCtx->current_string_list_val = &pCtx->core_info->authors_list;
-                     }
                      break;
                   case 'c':
                      if (len == sizeof("categories") - 1
                            && !memcmp(pValue, "categories", sizeof("categories") - 1))
-                     {
                         pCtx->current_string_val      = &pCtx->core_info->categories;
-                        pCtx->current_string_list_val = &pCtx->core_info->categories_list;
-                     }
                      else if (len == sizeof("core_name") - 1
                            && !memcmp(pValue, "core_name", sizeof("core_name") - 1))
                         pCtx->current_string_val      = &pCtx->core_info->core_name;
@@ -235,7 +233,6 @@ static bool CCJSONObjectMemberHandler(void *context,
                            && !memcmp(pValue, "databases", sizeof("databases") - 1))
                      {
                         pCtx->current_string_val      = &pCtx->core_info->databases;
-                        pCtx->current_string_list_val = &pCtx->core_info->databases_list;
                      }
                      else if (len == sizeof("description") - 1
                            && !memcmp(pValue, "description", sizeof("description") - 1))
@@ -257,10 +254,7 @@ static bool CCJSONObjectMemberHandler(void *context,
                   case 'l':
                      if (len == sizeof("licenses") - 1
                            && !memcmp(pValue, "licenses", sizeof("licenses") - 1))
-                     {
                         pCtx->current_string_val      = &pCtx->core_info->licenses;
-                        pCtx->current_string_list_val = &pCtx->core_info->licenses_list;
-                     }
                      break;
                   case 'i':
                      if (len == sizeof("is_experimental") - 1
@@ -272,24 +266,12 @@ static bool CCJSONObjectMemberHandler(void *context,
                            && !memcmp(pValue, "notes", sizeof("notes") - 1))
                      {
                         pCtx->current_string_val      = &pCtx->core_info->notes;
-                        pCtx->current_string_list_val = &pCtx->core_info->note_list;
                      }
                      break;
                   case 'p':
                      if (len == sizeof("permissions") - 1
                            && !memcmp(pValue, "permissions", sizeof("permissions") - 1))
-                     {
                         pCtx->current_string_val      = &pCtx->core_info->permissions;
-                        pCtx->current_string_list_val = &pCtx->core_info->permissions_list;
-                     }
-                     break;
-                  case 'r':
-                     if (len == sizeof("required_hw_api") - 1
-                           && !memcmp(pValue, "required_hw_api", sizeof("required_hw_api") - 1))
-                     {
-                        pCtx->current_string_val      = &pCtx->core_info->required_hw_api;
-                        pCtx->current_string_list_val = &pCtx->core_info->required_hw_api_list;
-                     }
                      break;
                   case 's':
                      if (len == sizeof("system_manufacturer") - 1
@@ -305,7 +287,6 @@ static bool CCJSONObjectMemberHandler(void *context,
                            && !memcmp(pValue, "supported_extensions", sizeof("supported_extensions") - 1))
                      {
                         pCtx->current_string_val      = &pCtx->core_info->supported_extensions;
-                        pCtx->current_string_list_val = &pCtx->core_info->supported_extensions_list;
                      }
                      else if (len == sizeof("supports_no_game") - 1
                            && !memcmp(pValue, "supports_no_game", sizeof("supports_no_game") - 1))
@@ -351,6 +332,9 @@ static bool CCJSONObjectMemberHandler(void *context,
                   else if (len == sizeof("desc") - 1
                         && !memcmp(pValue, "desc", sizeof("desc") - 1))
                      pCtx->current_string_val      = &pCtx->core_info->firmware[firmware_idx].desc;
+                  else if (len == sizeof("url") - 1
+                        && !memcmp(pValue, "url", sizeof("url") - 1))
+                     pCtx->current_string_val      = &pCtx->core_info->firmware[firmware_idx].url;
                   else if (len == sizeof("optional") - 1
                         && !memcmp(pValue, "optional", sizeof("optional") - 1))
                      pCtx->current_entry_bool_val  = &pCtx->core_info->firmware[firmware_idx].optional;
@@ -376,26 +360,13 @@ static bool CCJSONStringHandler(void *context,
       if (*pCtx->current_string_val)
          free(*pCtx->current_string_val);
       *pCtx->current_string_val = strdup(pValue);
+      if (pCtx->core_info && pCtx->current_string_val == &pCtx->core_info->notes)
+         core_info_split_notes(pCtx->core_info);
 
-      /* Gate the string_list split on strdup success: if strdup
-       * returned NULL (OOM), the assignment above stored NULL
-       * into *current_string_val, and string_split dereferences
-       * its first parameter unconditionally at
-       * libretro-common/lists/string_list.c:252 ('while (*p)' with
-       * p = str).  On OOM just leave current_string_list_val
-       * alone; downstream core_info readers already tolerate
-       * missing split lists. */
-      if (pCtx->current_string_list_val && *pCtx->current_string_val)
-      {
-         if (*pCtx->current_string_list_val)
-            string_list_free(*pCtx->current_string_list_val);
-         *pCtx->current_string_list_val =
-            string_split(*pCtx->current_string_val, "|");
-      }
+
    }
 
    pCtx->current_string_val      = NULL;
-   pCtx->current_string_list_val = NULL;
 
    return true;
 }
@@ -454,14 +425,16 @@ static bool CCJSONStartObjectHandler(void *context)
       case 1:
          if (pCtx->object_depth == 2)
          {
+            /* Parsed in place, into the slot past the list's end */
             if (pCtx->core_info)
             {
                core_info_free(pCtx->core_info);
-               free(pCtx->core_info);
                pCtx->core_info = NULL;
             }
 
-            if (!(pCtx->core_info = (core_info_t*)calloc(1, sizeof(core_info_t))))
+            pCtx->firmware_capacity = 0;
+            if (!(pCtx->core_info = core_info_cache_next_slot(
+                        pCtx->core_info_cache_list)))
                return false;
 
             /* Assume all cores have 'full' savestate support
@@ -474,20 +447,25 @@ static bool CCJSONStartObjectHandler(void *context)
          if (pCtx->object_depth == 3 && pCtx->to_firmware)
          {
             size_t new_idx            = pCtx->core_info->firmware_count;
-            core_info_firmware_t *tmp = (core_info_firmware_t*)
-               realloc(pCtx->core_info->firmware,
-                     (pCtx->core_info->firmware_count + 1)
-                     * sizeof(core_info_firmware_t));
+            core_info_firmware_t *tmp = pCtx->core_info->firmware;
 
-            if (!tmp)
-               return false;
+            if (new_idx >= pCtx->firmware_capacity)
+            {
+               size_t cap = pCtx->firmware_capacity
+                  ? pCtx->firmware_capacity << 1 : 4;
+               if (!(tmp = (core_info_firmware_t*)realloc(tmp,
+                           cap * sizeof(core_info_firmware_t))))
+                  return false;
+               pCtx->core_info->firmware = tmp;
+               pCtx->firmware_capacity   = cap;
+            }
 
             tmp[new_idx].path              = NULL;
             tmp[new_idx].desc              = NULL;
+            tmp[new_idx].url               = NULL;
             tmp[new_idx].missing           = false;
             tmp[new_idx].optional          = false;
 
-            pCtx->core_info->firmware      = tmp;
             pCtx->core_info->firmware_count++;
          }
          break;
@@ -508,9 +486,13 @@ static bool CCJSONEndObjectHandler(void *context)
          case 2:
             if (pCtx->core_info)
             {
-               core_info_cache_add(
-                     pCtx->core_info_cache_list, pCtx->core_info, true);
-               free(pCtx->core_info);
+               core_info_t *info = pCtx->core_info;
+               if (     info->core_file_id.hash
+                     && info->core_file_id.str
+                     && *info->core_file_id.str)
+                  pCtx->core_info_cache_list->length++;
+               else
+                  core_info_free(info);
                pCtx->core_info = NULL;
             }
             break;
@@ -549,68 +531,7 @@ static bool CCJSONEndArrayHandler(void *context)
 /* JSON Handlers END */
 #endif
 
-/* Note: 'dst' must be zero initialised, or memory
- * leaks will occur */
-static void core_info_copy(core_info_t *src, core_info_t *dst)
-{
-   dst->path                      = src->path                 ? strdup(src->path)                 : NULL;
-   dst->display_name              = src->display_name         ? strdup(src->display_name)         : NULL;
-   dst->display_version           = src->display_version      ? strdup(src->display_version)      : NULL;
-   dst->core_name                 = src->core_name            ? strdup(src->core_name)            : NULL;
-   dst->system_manufacturer       = src->system_manufacturer  ? strdup(src->system_manufacturer)  : NULL;
-   dst->systemname                = src->systemname           ? strdup(src->systemname)           : NULL;
-   dst->system_id                 = src->system_id            ? strdup(src->system_id)            : NULL;
-   dst->supported_extensions      = src->supported_extensions ? strdup(src->supported_extensions) : NULL;
-   dst->authors                   = src->authors              ? strdup(src->authors)              : NULL;
-   dst->permissions               = src->permissions          ? strdup(src->permissions)          : NULL;
-   dst->licenses                  = src->licenses             ? strdup(src->licenses)             : NULL;
-   dst->categories                = src->categories           ? strdup(src->categories)           : NULL;
-   dst->databases                 = src->databases            ? strdup(src->databases)            : NULL;
-   dst->notes                     = src->notes                ? strdup(src->notes)                : NULL;
-   dst->required_hw_api           = src->required_hw_api      ? strdup(src->required_hw_api)      : NULL;
-   dst->description               = src->description          ? strdup(src->description)          : NULL;
-
-   dst->categories_list           = src->categories_list           ? string_list_clone(src->categories_list)           : NULL;
-   dst->databases_list            = src->databases_list            ? string_list_clone(src->databases_list)            : NULL;
-   dst->note_list                 = src->note_list                 ? string_list_clone(src->note_list)                 : NULL;
-   dst->supported_extensions_list = src->supported_extensions_list ? string_list_clone(src->supported_extensions_list) : NULL;
-   dst->authors_list              = src->authors_list              ? string_list_clone(src->authors_list)              : NULL;
-   dst->permissions_list          = src->permissions_list          ? string_list_clone(src->permissions_list)          : NULL;
-   dst->licenses_list             = src->licenses_list             ? string_list_clone(src->licenses_list)             : NULL;
-   dst->required_hw_api_list      = src->required_hw_api_list      ? string_list_clone(src->required_hw_api_list)      : NULL;
-
-   if (src->firmware_count > 0)
-   {
-      dst->firmware = (core_info_firmware_t*)calloc(src->firmware_count,
-            sizeof(core_info_firmware_t));
-
-      if (dst->firmware)
-      {
-         size_t i;
-
-         dst->firmware_count = src->firmware_count;
-
-         for (i = 0; i < src->firmware_count; i++)
-         {
-            dst->firmware[i].path     = src->firmware[i].path ? strdup(src->firmware[i].path) : NULL;
-            dst->firmware[i].desc     = src->firmware[i].desc ? strdup(src->firmware[i].desc) : NULL;
-            dst->firmware[i].missing  = src->firmware[i].missing;
-            dst->firmware[i].optional = src->firmware[i].optional;
-         }
-      }
-      else
-         dst->firmware_count = 0;
-   }
-
-   dst->core_file_id.str              = src->core_file_id.str
-      ? strdup(src->core_file_id.str) : NULL;
-   dst->core_file_id.hash             = src->core_file_id.hash;
-
-   dst->savestate_support_level       = src->savestate_support_level;
-   dst->flags                         = src->flags;
-}
-
-/* Like core_info_copy, but transfers 'ownership'
+/* Transfers 'ownership'
  * of internal objects/data structures from 'src'
  * to 'dst' */
 static void core_info_transfer(core_info_t *src, core_info_t *dst)
@@ -657,35 +578,12 @@ static void core_info_transfer(core_info_t *src, core_info_t *dst)
    dst->notes                     = src->notes;
    src->notes                     = NULL;
 
-   dst->required_hw_api           = src->required_hw_api;
-   src->required_hw_api           = NULL;
-
    dst->description               = src->description;
    src->description               = NULL;
 
-   dst->categories_list           = src->categories_list;
-   src->categories_list           = NULL;
 
-   dst->databases_list            = src->databases_list;
-   src->databases_list            = NULL;
-
-   dst->note_list                 = src->note_list;
-   src->note_list                 = NULL;
-
-   dst->supported_extensions_list = src->supported_extensions_list;
-   src->supported_extensions_list = NULL;
-
-   dst->authors_list              = src->authors_list;
-   src->authors_list              = NULL;
-
-   dst->permissions_list          = src->permissions_list;
-   src->permissions_list          = NULL;
-
-   dst->licenses_list             = src->licenses_list;
-   src->licenses_list             = NULL;
-
-   dst->required_hw_api_list      = src->required_hw_api_list;
-   src->required_hw_api_list      = NULL;
+   dst->notes_size                = src->notes_size;
+   src->notes_size                = 0;
 
    dst->firmware                  = src->firmware;
    dst->firmware_count            = src->firmware_count;
@@ -751,17 +649,14 @@ static core_info_t *core_info_cache_find(
    return NULL;
 }
 
-static void core_info_cache_add(
-      core_info_cache_list_t *list, core_info_t *info,
-      bool transfer)
+#ifdef HAVE_CORE_INFO_CACHE
+/* The zeroed slot past the end; length grows once the entry is whole */
+static core_info_t *core_info_cache_next_slot(core_info_cache_list_t *list)
 {
-   core_info_t *info_cache = NULL;
+   core_info_t *slot;
 
-   if (   !list
-       || !info
-       || (info->core_file_id.hash == 0)
-       || (!info->core_file_id.str || !*info->core_file_id.str))
-      return;
+   if (!list)
+      return NULL;
 
    if (list->length >= list->capacity)
    {
@@ -770,7 +665,7 @@ static void core_info_cache_add(
             (list->capacity << 1) * sizeof(core_info_t));
 
       if (!items_tmp)
-         return;
+         return NULL;
 
       list->capacity         = list->capacity << 1;
       list->items            = items_tmp;
@@ -779,17 +674,11 @@ static void core_info_cache_add(
             (list->capacity - prev_capacity) * sizeof(core_info_t));
    }
 
-   info_cache = (core_info_t*)&list->items[list->length];
-
-   if (transfer)
-      core_info_transfer(info, info_cache);
-   else
-      core_info_copy(info, info_cache);
-
-   list->length++;
+   slot = &list->items[list->length];
+   memset(slot, 0, sizeof(*slot));
+   return slot;
 }
 
-#ifdef HAVE_CORE_INFO_CACHE
 static core_info_cache_list_t *core_info_cache_list_new(void)
 {
    core_info_cache_list_t *core_info_cache_list =
@@ -891,6 +780,13 @@ static core_info_cache_list_t *core_info_cache_read(const char *info_dir)
              ? rjson_get_error(parser)
              : "format error"));
 
+      /* The entry being parsed sits past the list's end */
+      if (context.core_info)
+      {
+         core_info_free(context.core_info);
+         context.core_info = NULL;
+      }
+
       /* Info cache is corrupt - discard it.
        * core_info_cache_list_free() releases the contents but not the
        * structure itself (see the caller in core_info_list_new, which
@@ -905,13 +801,8 @@ static core_info_cache_list_t *core_info_cache_read(const char *info_dir)
 
    rjson_free(parser);
 
-   /* Clean up leftovers in the event of
-    * a parsing error */
    if (context.core_info)
-   {
       core_info_free(context.core_info);
-      free(context.core_info);
-   }
 
    if (!core_info_cache_list)
       goto end;
@@ -945,7 +836,8 @@ end:
 }
 #endif
 
-static bool core_info_cache_write(core_info_cache_list_t *list, const char *info_dir)
+static bool core_info_cache_write(const core_info_t *items, size_t count,
+      const char *info_dir)
 {
    intfstream_t *file    = NULL;
    rjsonwriter_t *writer = NULL;
@@ -955,7 +847,7 @@ static bool core_info_cache_write(core_info_cache_list_t *list, const char *info
    char write_path[PATH_MAX_LENGTH];
    size_t i, j;
 
-   if (!list)
+   if (!items)
       return false;
 
    /* Open info cache file */
@@ -1025,9 +917,9 @@ static bool core_info_cache_write(core_info_cache_list_t *list, const char *info
    {
       bool first_written = true;
 
-      for (i = 0; i < list->length; i++)
+      for (i = 0; i < count; i++)
       {
-         core_info_t* info = &list->items[i];
+         const core_info_t *info = &items[i];
 
          if (!(info->flags & CORE_INFO_FLAG_IS_INSTALLED))
             continue;
@@ -1114,13 +1006,23 @@ static bool core_info_cache_write(core_info_cache_list_t *list, const char *info
       rjsonwriter_add_spaces(writer, 6);
       rjsonwriter_add_string(writer, "notes");
       rjsonwriter_raw(writer, ": ", 2);
-      rjsonwriter_add_string(writer, info->notes);
-      rjsonwriter_raw(writer, ",\n", 2);
-
-      rjsonwriter_add_spaces(writer, 6);
-      rjsonwriter_add_string(writer, "required_hw_api");
-      rjsonwriter_raw(writer, ": ", 2);
-      rjsonwriter_add_string(writer, info->required_hw_api);
+      {
+         size_t pos = 0;
+         rjsonwriter_raw(writer, "\"", 1);
+         while (pos < info->notes_size)
+         {
+            const char *note = info->notes + pos;
+            size_t len = strlen(note);
+            rjsonwriter_raw_string_len(writer, note, (int)len);
+            pos += len;
+            if (pos < info->notes_size)
+            {
+               rjsonwriter_raw(writer, "|", 1);
+               pos++;
+            }
+         }
+         rjsonwriter_raw(writer, "\"", 1);
+      }
       rjsonwriter_raw(writer, ",\n", 2);
 
       rjsonwriter_add_spaces(writer, 6);
@@ -1157,6 +1059,11 @@ static bool core_info_cache_write(core_info_cache_list_t *list, const char *info
             rjsonwriter_add_string(writer, info->firmware[j].desc);
             rjsonwriter_raw(writer, ",", 1);
             rjsonwriter_raw(writer, "\n", 1);
+            rjsonwriter_add_spaces(writer, 10);
+            rjsonwriter_add_string(writer, "url");
+            rjsonwriter_raw(writer, ": ", 2);
+            rjsonwriter_add_string(writer, info->firmware[j].url);
+            rjsonwriter_raw(writer, ",\n", 2);
             rjsonwriter_add_spaces(writer, 10);
             rjsonwriter_add_string(writer, "optional");
             rjsonwriter_raw(writer, ":", 1);
@@ -1285,7 +1192,6 @@ static bool core_info_cache_write(core_info_cache_list_t *list, const char *info
       filestream_delete(write_path);
       RARCH_ERR("[Core info] Failed to write core info cache file: \"%s\".\n",
             file_path);
-      list->refresh = false;
       return false;
    }
 
@@ -1316,7 +1222,6 @@ end:
    if (!success && *write_path)
       filestream_delete(write_path);
 
-   list->refresh = false;
    return success;
 }
 
@@ -1386,35 +1291,35 @@ bool core_info_cache_force_refresh(const char *path_info)
 
 typedef struct
 {
-   const char *path;
-   const char *filename;
-} core_file_path_t;
-
-typedef struct
-{
-   core_file_path_t *list;
-   size_t size;
-} core_file_path_list_t;
-
-typedef struct
-{
-   const char *filename;
+   uint32_t offset;
    uint32_t hash;
 } core_aux_file_path_t;
 
-typedef struct
+struct core_aux_paths
 {
-   core_aux_file_path_t *list;
-   size_t size;
-} core_aux_file_path_list_t;
+   core_aux_file_path_t *items;
+   struct retro_array_size size;
+};
 
 typedef struct
 {
-   struct string_list *dir_list;
-   core_file_path_list_t *core_list;
-   core_aux_file_path_list_t *lock_list;
-   core_aux_file_path_list_t *standalone_exempt_list;
+   char **cores;
+   struct retro_array_size cores_size;
+   struct core_aux_paths locks;
+   struct core_aux_paths exempt;
+   char *aux_names;
+   struct retro_array_size names_size;
 } core_path_list_t;
+
+struct core_directory_walk
+{
+   core_path_list_t *paths;
+   const char *dir;
+   size_t dir_len;
+   const char *extensions;
+   const char *filter;
+   bool hidden;
+};
 
 static uint32_t core_info_hash_string(const char *str)
 {
@@ -1427,224 +1332,146 @@ static uint32_t core_info_hash_string(const char *str)
 
 static void core_info_path_list_free(core_path_list_t *path_list)
 {
+   size_t i;
    if (!path_list)
       return;
-
-   if (path_list->core_list)
-   {
-      if (path_list->core_list->list)
-         free(path_list->core_list->list);
-      free(path_list->core_list);
-   }
-
-   if (path_list->lock_list)
-   {
-      if (path_list->lock_list->list)
-         free(path_list->lock_list->list);
-      free(path_list->lock_list);
-   }
-
-   if (path_list->standalone_exempt_list)
-   {
-      if (path_list->standalone_exempt_list->list)
-         free(path_list->standalone_exempt_list->list);
-      free(path_list->standalone_exempt_list);
-   }
-
-   if (path_list->dir_list)
-      string_list_free(path_list->dir_list);
-
+   for (i = 0; i < path_list->cores_size.count; i++)
+      free(path_list->cores[i]);
+   free(path_list->cores);
+   free(path_list->locks.items);
+   free(path_list->exempt.items);
+   free(path_list->aux_names);
    free(path_list);
 }
+
+static bool core_info_collect_name(void *ctx, const char *name, int type)
+{
+   struct core_directory_walk *walk = (struct core_directory_walk*)ctx;
+   core_path_list_t *paths = walk->paths;
+   const char *ext = path_get_extension(name);
+   size_t prefix = walk->dir_len;
+   size_t len = strlen(name);
+   bool slash = prefix && walk->dir[prefix - 1] != '/'
+         && walk->dir[prefix - 1] != '\\';
+   (void)type;
+   if (len + slash >= PATH_MAX_LENGTH - prefix)
+      return true;
+   if (core_info_has_token(walk->extensions, ext))
+   {
+      char *path;
+      if (!RETRO_ARRAY_RESERVE(char*, paths->cores, paths->cores_size,
+               paths->cores_size.count + 1))
+         return false;
+      path = (char*)malloc(prefix + slash + len + 1);
+      if (!path)
+         return false;
+      memcpy(path, walk->dir, prefix);
+      if (slash)
+         path[prefix++] = '/';
+      memcpy(path + prefix, name, len + 1);
+      paths->cores[paths->cores_size.count++] = path;
+   }
+   else
+   {
+      struct core_aux_paths *list;
+      size_t offset = paths->names_size.count;
+      if (string_is_equal(ext, FILE_PATH_LOCK_EXTENSION_NO_DOT))
+         list = &paths->locks;
+#if defined(HAVE_DYNAMIC)
+      else if (string_is_equal(ext, FILE_PATH_STANDALONE_EXEMPT_EXTENSION_NO_DOT))
+         list = &paths->exempt;
+#endif
+      else
+         return true;
+      if (len >= UINT32_MAX - offset ||
+            !RETRO_ARRAY_RESERVE(core_aux_file_path_t, list->items,
+               list->size, list->size.count + 1) ||
+            !RETRO_ARRAY_RESERVE(char, paths->aux_names, paths->names_size,
+               offset + len + 1))
+         return false;
+      memcpy(paths->aux_names + offset, name, len + 1);
+      paths->names_size.count += len + 1;
+      list->items[list->size.count].offset = (uint32_t)offset;
+      list->items[list->size.count++].hash = core_info_hash_string(name);
+   }
+   return true;
+}
+
+static bool core_info_walk_directory(const char *dir, void *ctx)
+{
+   struct core_directory_walk *walk = (struct core_directory_walk*)ctx;
+   dir_list_iter_t *iter;
+   int result;
+   walk->dir = dir;
+   walk->dir_len = strlen(dir);
+   if (walk->dir_len >= PATH_MAX_LENGTH)
+      return false;
+   iter = dir_list_iter_new_sink(dir, walk->filter, false, walk->hidden,
+         false, core_info_collect_name, walk);
+   if (!iter)
+      return false;
+   result = dir_list_iter_step(iter, NULL, NULL);
+   dir_list_iter_free(iter);
+   return result == 1;
+}
+
+#if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
+static void core_info_walk_package(const char *dir, void *ctx)
+{
+   core_info_walk_directory(dir, ctx);
+}
+#endif
 
 static core_path_list_t *core_info_path_list_new(const char *core_dir,
       const char *core_exts, bool show_hidden_files)
 {
-   size_t i, _len;
-   char exts[32];
-   core_path_list_t *path_list       = NULL;
-   struct string_list *core_ext_list = NULL;
-   bool dir_list_ok                  = false;
-   if (!core_exts || !*core_exts)
+   struct core_directory_walk walk;
+   char filter[32];
+   size_t len;
+   if (string_is_empty(core_exts) || !core_dir)
       return NULL;
-   if (!(path_list = (core_path_list_t*)calloc(1, sizeof(*path_list))))
-      return NULL;
-   if (!(core_ext_list = string_split(core_exts, "|")))
+   len = strlcpy(filter, core_exts, sizeof(filter));
+   if (len < sizeof(filter))
    {
-      core_info_path_list_free(path_list);
-      return NULL;
-   }
-
-   /* Allocate list containers */
-   path_list->dir_list               = string_list_new();
-   path_list->core_list              = (core_file_path_list_t*)
-         calloc(1, sizeof(*path_list->core_list));
-   path_list->lock_list              = (core_aux_file_path_list_t*)
-         calloc(1, sizeof(*path_list->lock_list));
-   path_list->standalone_exempt_list = (core_aux_file_path_list_t*)
-         calloc(1, sizeof(*path_list->standalone_exempt_list));
-
-   if (   !path_list->dir_list
-       || !path_list->core_list
-       || !path_list->lock_list
-       || !path_list->standalone_exempt_list)
-      goto error;
-
-   /* Get list of file extensions to include
-    * > core + lock */
-   _len = strlcpy(exts, core_exts, sizeof(exts));
-#if defined(HAVE_DYNAMIC)
-   /* > 'standalone exempt' */
-   strlcpy_lit(exts + _len, "|lck|lsae", sizeof(exts) - _len);
+#ifdef HAVE_DYNAMIC
+      strlcpy_lit(filter + len, "|lck|lsae", sizeof(filter) - len);
 #else
-   strlcpy_lit(exts + _len, "|lck",      sizeof(exts) - _len);
+      strlcpy_lit(filter + len, "|lck", sizeof(filter) - len);
 #endif
-
-   /* Fetch core directory listing */
-   dir_list_ok = dir_list_append(path_list->dir_list,
-         core_dir, exts, false, show_hidden_files, false, false);
-
+   }
+   walk.filter = filter;
+   walk.extensions = core_exts;
+   walk.hidden = show_hidden_files;
+   walk.paths = (core_path_list_t*)calloc(1, sizeof(*walk.paths));
+   if (!walk.paths)
+      return NULL;
 #if defined(__WINRT__) || defined(WINAPI_FAMILY) && WINAPI_FAMILY == WINAPI_FAMILY_PHONE_APP
-   {
-      /* UWP: browse the optional packages for additional cores */
-      struct string_list core_packages = {0};
-
-      if (string_list_initialize(&core_packages))
-      {
-         uwp_fill_installed_core_packages(&core_packages);
-         for (i = 0; i < core_packages.size; i++)
-            dir_list_append(path_list->dir_list,
-                  core_packages.elems[i].data, exts, false,
-                        show_hidden_files, false, false);
-         string_list_deinitialize(&core_packages);
-      }
-   }
+   core_info_walk_directory(core_dir, &walk);
+   uwp_visit_core_packages(core_info_walk_package, &walk);
 #else
-   /* Keep the old 'directory not found' behaviour */
-   if (!dir_list_ok)
-      goto error;
-#endif
-
-   /* Allocate sub lists */
-   path_list->core_list->list              = (core_file_path_t*)
-         malloc(path_list->dir_list->size *
-               sizeof(*path_list->core_list->list));
-   path_list->lock_list->list              = (core_aux_file_path_t*)
-         malloc(path_list->dir_list->size *
-               sizeof(*path_list->lock_list->list));
-   path_list->standalone_exempt_list->list = (core_aux_file_path_t*)
-         malloc(path_list->dir_list->size *
-               sizeof(*path_list->standalone_exempt_list->list));
-
-   if (   !path_list->core_list->list
-       || !path_list->lock_list->list
-       || !path_list->standalone_exempt_list->list)
-      goto error;
-
-   /* Parse directory listing */
-   for (i = 0; i < path_list->dir_list->size; i++)
+   if (!core_info_walk_directory(core_dir, &walk))
    {
-      const char *file_path = path_list->dir_list->elems[i].data;
-      const char *filename  = NULL;
-      const char *file_ext  = NULL;
-
-      if (   (!file_path || !*file_path)
-          || !(filename = path_basename_nocompression(file_path))
-          || !(file_ext = path_get_extension(filename)))
-         continue;
-
-      /* Check whether this is a core, lock or
-       * 'standalone exempt' file */
-      if (string_list_find_elem(core_ext_list, file_ext))
-      {
-         path_list->core_list->list[
-               path_list->core_list->size].path     = file_path;
-         path_list->core_list->list[
-               path_list->core_list->size].filename = filename;
-         path_list->core_list->size++;
-      }
-      else if (memcmp(file_ext, FILE_PATH_LOCK_EXTENSION_NO_DOT, sizeof(FILE_PATH_LOCK_EXTENSION_NO_DOT)) == 0)
-      {
-         path_list->lock_list->list[
-               path_list->lock_list->size].filename = filename;
-         path_list->lock_list->list[
-               path_list->lock_list->size].hash     = core_info_hash_string(filename);
-         path_list->lock_list->size++;
-      }
-#if defined(HAVE_DYNAMIC)
-      else if (memcmp(file_ext, FILE_PATH_STANDALONE_EXEMPT_EXTENSION_NO_DOT, sizeof(FILE_PATH_STANDALONE_EXEMPT_EXTENSION_NO_DOT) - 1) == 0)
-      {
-         path_list->standalone_exempt_list->list[
-               path_list->standalone_exempt_list->size].filename = filename;
-         path_list->standalone_exempt_list->list[
-               path_list->standalone_exempt_list->size].hash     = core_info_hash_string(filename);
-         path_list->standalone_exempt_list->size++;
-      }
-#endif
+      core_info_path_list_free(walk.paths);
+      return NULL;
    }
-
-   string_list_free(core_ext_list);
-   return path_list;
-
-error:
-   string_list_free(core_ext_list);
-   core_info_path_list_free(path_list);
-   return NULL;
+#endif
+   return walk.paths;
 }
 
-static bool core_info_path_is_locked(
-      core_aux_file_path_list_t *lock_list,
-      const char *core_file_name)
+static bool core_info_has_aux_file(const struct core_aux_paths *list,
+      const char *names, const char *core_file_name, const char *suffix)
 {
    size_t i;
    uint32_t hash;
-   char lock_filename[NAME_MAX_LENGTH];
-
-   if (lock_list->size < 1)
+   char filename[NAME_MAX_LENGTH];
+   if (!list->size.count)
       return false;
-
-   fill_pathname(lock_filename, core_file_name,
-         ".lck", sizeof(lock_filename));
-
-   hash = core_info_hash_string(lock_filename);
-
-   for (i = 0; i < lock_list->size; i++)
-   {
-      core_aux_file_path_t *lock_file = &lock_list->list[i];
-
-      if (  (lock_file->hash == hash)
-          && string_is_equal(lock_file->filename, lock_filename))
+   fill_pathname(filename, core_file_name, suffix, sizeof(filename));
+   hash = core_info_hash_string(filename);
+   for (i = 0; i < list->size.count; i++)
+      if (list->items[i].hash == hash &&
+            string_is_equal(names + list->items[i].offset, filename))
          return true;
-   }
-
-   return false;
-}
-
-static bool core_info_path_is_standalone_exempt(
-      core_aux_file_path_list_t *exempt_list,
-      const char *core_file_name)
-{
-   size_t i;
-   uint32_t hash;
-   char exempt_filename[NAME_MAX_LENGTH];
-
-   if (exempt_list->size < 1)
-      return false;
-
-   fill_pathname(exempt_filename, core_file_name,
-         ".lsae", sizeof(exempt_filename));
-
-   hash = core_info_hash_string(exempt_filename);
-
-   for (i = 0; i < exempt_list->size; i++)
-   {
-      core_aux_file_path_t *exempt_file = &exempt_list->list[i];
-
-      if (  (exempt_file->hash == hash)
-          && string_is_equal(exempt_file->filename, exempt_filename))
-         return true;
-   }
-
    return false;
 }
 
@@ -1744,6 +1571,9 @@ static void core_info_resolve_firmware(
       strlcpy_lit(key + _len2, "desc", sizeof(key) - _len2);
 
       firmware[i].desc = config_take_string(conf, key);
+
+      strlcpy_lit(key + _len2, "url", sizeof(key) - _len2);
+      firmware[i].url = config_take_string(conf, key);
    }
 
    info->firmware_count = firmware_count;
@@ -1783,75 +1613,19 @@ static void core_info_parse_config_file(
 
    info->supported_extensions = config_take_string(conf, "supported_extensions");
 
-   if (info->supported_extensions)
-   {
-
-      info->supported_extensions_list =
-            string_split(info->supported_extensions, "|");
-   }
-
    info->authors = config_take_string(conf, "authors");
-
-   if (info->authors)
-   {
-
-      info->authors_list =
-            string_split(info->authors, "|");
-   }
 
    info->permissions = config_take_string(conf, "permissions");
 
-   if (info->permissions)
-   {
-
-      info->permissions_list =
-            string_split(info->permissions, "|");
-   }
-
    info->licenses = config_take_string(conf, "license");
-
-   if (info->licenses)
-   {
-
-      info->licenses_list =
-            string_split(info->licenses, "|");
-   }
 
    info->categories = config_take_string(conf, "categories");
 
-   if (info->categories)
-   {
-
-      info->categories_list =
-            string_split(info->categories, "|");
-   }
-
    info->databases = config_take_string(conf, "database");
-
-   if (info->databases)
-   {
-
-      info->databases_list =
-            string_split(info->databases, "|");
-   }
 
    info->notes = config_take_string(conf, "notes");
 
-   if (info->notes)
-   {
-
-      info->note_list =
-            string_split(info->notes, "|");
-   }
-
-   info->required_hw_api = config_take_string(conf, "required_hw_api");
-
-   if (info->required_hw_api)
-   {
-
-      info->required_hw_api_list =
-            string_split(info->required_hw_api, "|");
-   }
+   core_info_split_notes(info);
 
    info->description = config_take_string(conf, "description");
 
@@ -2143,16 +1917,7 @@ static void core_info_free(core_info_t* info)
    free(info->categories);
    free(info->databases);
    free(info->notes);
-   free(info->required_hw_api);
    free(info->description);
-   string_list_free(info->supported_extensions_list);
-   string_list_free(info->authors_list);
-   string_list_free(info->note_list);
-   string_list_free(info->permissions_list);
-   string_list_free(info->licenses_list);
-   string_list_free(info->categories_list);
-   string_list_free(info->databases_list);
-   string_list_free(info->required_hw_api_list);
 
    for (i = 0; i < info->firmware_count; i++)
    {
@@ -2160,6 +1925,8 @@ static void core_info_free(core_info_t* info)
          free(info->firmware[i].path);
       if (info->firmware[i].desc)
          free(info->firmware[i].desc);
+      free(info->firmware[i].url);
+      info->firmware[i].url  = NULL;
       info->firmware[i].path = NULL;
       info->firmware[i].desc = NULL;
    }
@@ -2186,6 +1953,29 @@ static void core_info_list_free(core_info_list_t *core_info_list)
 
    free(core_info_list->all_ext);
    free(core_info_list);
+}
+
+/* True when a core was cached without an info file that exists now */
+static bool core_info_cache_entry_missed_info(const core_info_t *info_cache,
+      const char *core_file_id, size_t len, const char *info_dir)
+{
+   char info_name[256];
+   char info_path[PATH_MAX_LENGTH];
+
+   if (info_cache->flags & CORE_INFO_FLAG_HAS_INFO)
+      return false;
+
+   strlcpy(info_name, core_file_id, sizeof(info_name));
+   strlcpy(info_name + len, FILE_PATH_CORE_INFO_EXTENSION,
+         sizeof(info_name) - len);
+
+   if (info_dir && *info_dir)
+      fill_pathname_join_special(info_path, info_dir, info_name,
+            sizeof(info_path));
+   else
+      strlcpy(info_path, info_name, sizeof(info_path));
+
+   return path_is_valid(info_path);
 }
 
 static core_info_list_t *core_info_list_new(const char *path,
@@ -2216,8 +2006,9 @@ static core_info_list_t *core_info_list_new(const char *path,
    core_info_list->count      = 0;
    core_info_list->info_count = 0;
    core_info_list->all_ext    = NULL;
+   core_info_list->all_ext_len = 0;
 
-   if (!(core_info = (core_info_t*)calloc(path_list->core_list->size,
+   if (!(core_info = (core_info_t*)calloc(path_list->cores_size.count,
          sizeof(*core_info))))
    {
       core_info_list_free(core_info_list);
@@ -2226,7 +2017,7 @@ static core_info_list_t *core_info_list_new(const char *path,
    }
 
    core_info_list->list  = core_info;
-   core_info_list->count = path_list->core_list->size;
+   core_info_list->count = path_list->cores_size.count;
 
 #ifdef HAVE_CORE_INFO_CACHE
    /* Read core info cache, if enabled */
@@ -2238,14 +2029,13 @@ static core_info_list_t *core_info_list_new(const char *path,
    }
 #endif
 
-   for (i = 0; i < path_list->core_list->size; i++)
+   for (i = 0; i < path_list->cores_size.count; i++)
    {
       char core_file_id[256];
       config_file_t *conf         = NULL;
       core_info_t *info           = &core_info[i];
-      core_file_path_t *core_file = &path_list->core_list->list[i];
-      const char *base_path       = core_file->path;
-      const char *core_filename   = core_file->filename;
+      char **core_path = &path_list->cores[i];
+      const char *core_filename   = path_basename_nocompression(*core_path);
       size_t _len = core_info_get_file_id(core_filename, core_file_id,
                sizeof(core_file_id));
       if (_len == 0)
@@ -2258,6 +2048,15 @@ static core_info_list_t *core_info_list_new(const char *path,
          core_info_t *info_cache = core_info_cache_find(
                core_info_cache_list, core_file_id);
 
+         /* Info file added after caching: parse it, drop the stale entry */
+         if (     info_cache
+               && core_info_cache_entry_missed_info(info_cache,
+                     core_file_id, _len, info_dir))
+         {
+            info_cache->flags &= ~CORE_INFO_FLAG_IS_INSTALLED;
+            info_cache         = NULL;
+         }
+
          if (info_cache)
          {
             /* MEM-3: Transfer ownership instead of deep-copy
@@ -2269,12 +2068,13 @@ static core_info_list_t *core_info_list_new(const char *path,
              * change between runs) */
             if (info->path)
                free(info->path);
-            info->path = strdup(base_path);
+            info->path        = *core_path;
+            *core_path = NULL;
 
             /* Core lock status is 'dynamic', and
              * cannot be cached */
-            if (core_info_path_is_locked(
-                  path_list->lock_list, core_filename))
+            if (core_info_has_aux_file(&path_list->locks,
+                  path_list->aux_names, core_filename, ".lck"))
                info->flags |= CORE_INFO_FLAG_IS_LOCKED;
             else
                info->flags &= ~CORE_INFO_FLAG_IS_LOCKED;
@@ -2284,9 +2084,8 @@ static core_info_list_t *core_info_list_new(const char *path,
              * > It is also dependent upon whether the core
              *   supports contentless operation */
             if ((info->flags & CORE_INFO_FLAG_SUPPORTS_NO_GAME) &&
-                  core_info_path_is_standalone_exempt(
-                        path_list->standalone_exempt_list,
-                        core_filename))
+                  core_info_has_aux_file(&path_list->exempt,
+                  path_list->aux_names, core_filename, ".lsae"))
                info->flags |= CORE_INFO_FLAG_IS_STANDALONE_EXEMPT;
             else
                info->flags &= ~CORE_INFO_FLAG_IS_STANDALONE_EXEMPT;
@@ -2303,11 +2102,12 @@ static core_info_list_t *core_info_list_new(const char *path,
       }
 
       /* Cache core path */
-      info->path              = strdup(base_path);
+      info->path              = *core_path;
+      *core_path       = NULL;
 
       /* Get core lock status */
-      if (core_info_path_is_locked(
-            path_list->lock_list, core_filename))
+      if (core_info_has_aux_file(&path_list->locks,
+                  path_list->aux_names, core_filename, ".lck"))
          info->flags |= CORE_INFO_FLAG_IS_LOCKED;
 
       /* Cache core file 'id' */
@@ -2334,25 +2134,18 @@ static core_info_list_t *core_info_list_new(const char *path,
 
       /* Get core 'standalone exempt' status */
       if ((info->flags & CORE_INFO_FLAG_SUPPORTS_NO_GAME) &&
-            core_info_path_is_standalone_exempt(
-                  path_list->standalone_exempt_list,
-                  core_filename))
+            core_info_has_aux_file(&path_list->exempt,
+                  path_list->aux_names, core_filename, ".lsae"))
          info->flags |= CORE_INFO_FLAG_IS_STANDALONE_EXEMPT;
 
       info->flags |= CORE_INFO_FLAG_IS_INSTALLED;
 
-      /* If info cache is enabled and we reach this
-       * point, current core is uncached
-       * > Add it to the list, and trigger a cache
-       *   refresh */
+      /* Uncached core: the cache is rewritten from the list */
       if (core_info_cache_list)
-      {
-         core_info_cache_add(core_info_cache_list, info, false);
          core_info_cache_list->refresh = true;
-      }
    }
 
-   core_info_list_resolve_all_extensions(core_info_list);
+   core_info_list->all_ext_len = core_info_list_resolve_all_extensions(core_info_list);
 
    /* If info cache is enabled
     * > Check whether any cached cores have been
@@ -2367,7 +2160,7 @@ static core_info_list_t *core_info_list_new(const char *path,
 
       if (core_info_cache_list->refresh)
          *cache_supported = core_info_cache_write(
-               core_info_cache_list, info_dir);
+               core_info_list->list, core_info_list->count, info_dir);
 
       core_info_cache_list_free(core_info_cache_list);
       free(core_info_cache_list);
@@ -2402,18 +2195,43 @@ bool core_info_list_get_info(core_info_list_t *core_info_list,
 }
 
 #ifdef HAVE_COMPRESSION
-static bool core_info_does_support_any_file(const core_info_t *core,
-      const struct string_list *list)
+struct core_archive_matches
 {
-   size_t i;
-   if (!list || !core || !core->supported_extensions_list)
-      return false;
+   const core_info_t *cores;
+   size_t count;
+   size_t remaining;
+   uint8_t *supported;
+};
 
-   for (i = 0; i < list->size; i++)
-      if (string_list_find_elem_prefix(core->supported_extensions_list,
-               ".", path_get_extension(list->elems[i].data)))
-         return true;
-   return false;
+static void core_info_match_member(const char *name, void *ctx)
+{
+   struct core_archive_matches *matches = (struct core_archive_matches*)ctx;
+   const char *ext;
+   size_t i, ext_len;
+   if (!matches->remaining)
+      return;
+   ext = path_get_extension(name);
+   ext_len = strlen(ext);
+   for (i = 0; i < matches->count; i++)
+   {
+      const char *cursor = matches->cores[i].supported_extensions;
+      const char *token;
+      size_t len;
+      if (matches->supported[i])
+         continue;
+      while ((token = core_info_next_token(&cursor, &len)))
+      {
+         /* The dotted lookup historically used a 255-byte buffer. */
+         if (core_info_equal_token(token, len, ext, ext_len)
+               || (*token == '.' && core_info_equal_token(token + 1, len - 1,
+                        ext, ext_len > 253 ? 253 : ext_len)))
+         {
+            matches->supported[i] = 1;
+            matches->remaining--;
+            break;
+         }
+      }
+   }
 }
 #endif
 
@@ -2421,37 +2239,24 @@ static bool core_info_does_support_file(
       const core_info_t *core, const char *path)
 {
    const char *ext;
-   if (!core || !core->supported_extensions_list)
+   if (!core || !core->supported_extensions)
       return false;
    if (!path || !*path)
       return false;
    ext = strrchr(path, '.');
    if (!ext)
-      return string_list_find_elem(core->supported_extensions_list, "/");
+      return core_info_has_token(core->supported_extensions, "/");
    if (!ext[1])
       return false;
-   return string_list_find_elem(core->supported_extensions_list, ext + 1);
+   return core_info_has_token(core->supported_extensions, ext + 1);
 }
 
-/* qsort_r() is not in standard C, sadly. */
-
-static int core_info_qsort_cmp(const void *a_, const void *b_)
+/* Orders the supported and unsupported halves of a partitioned
+ * list by display name; entries without one go first. */
+static int core_info_qsort_cmp_display_name(const void *a_, const void *b_)
 {
-   core_info_state_t *p_coreinfo = &core_info_st;
-   const core_info_t          *a = (const core_info_t*)a_;
-   const core_info_t          *b = (const core_info_t*)b_;
-   int support_a                 = core_info_does_support_file(a,
-         p_coreinfo->tmp_path);
-   int support_b                 = core_info_does_support_file(b,
-         p_coreinfo->tmp_path);
-#ifdef HAVE_COMPRESSION
-   if (!support_a)
-      support_a = core_info_does_support_any_file(a, p_coreinfo->tmp_list);
-   if (!support_b)
-      support_b = core_info_does_support_any_file(b, p_coreinfo->tmp_list);
-#endif
-   if (support_a != support_b)
-      return support_b - support_a;
+   const core_info_t *a = (const core_info_t*)a_;
+   const core_info_t *b = (const core_info_t*)b_;
    if (!a->display_name)
       return b->display_name ? -1 : 0;
    if (!b->display_name)
@@ -2707,6 +2512,27 @@ bool core_info_find(const char *core_path,
    return true;
 }
 
+core_info_t *core_info_find_path(const char *path)
+{
+   core_info_list_t *list = core_info_st.curr_list;
+   size_t i;
+   if (!list || !path || !*path)
+      return NULL;
+   for (i = 0; i < list->count; i++)
+   {
+      core_info_t *info = &list->list[i];
+      if (     info->path
+#ifdef _WIN32
+            && string_is_equal_noncase(path, info->path)
+#else
+            && string_is_equal(path, info->path)
+#endif
+         )
+         return info;
+   }
+   return NULL;
+}
+
 core_info_t *core_info_get(core_info_list_t *list, size_t i)
 {
    core_info_t *info = NULL;
@@ -2723,12 +2549,12 @@ core_info_t *core_info_get(core_info_list_t *list, size_t i)
 void core_info_list_get_supported_cores(core_info_list_t *core_info_list,
       const char *path, const core_info_t **infos, size_t *num_infos)
 {
-   size_t i;
+   size_t i, count;
    size_t supported              = 0;
 #ifdef HAVE_COMPRESSION
-   struct string_list *list      = NULL;
+   struct core_archive_matches matches = {0};
 #endif
-   core_info_state_t *p_coreinfo = &core_info_st;
+   core_info_t *cores;
    char dir_path[PATH_MAX_LENGTH];
 
    if (!core_info_list)
@@ -2742,40 +2568,53 @@ void core_info_list_get_supported_cores(core_info_list_t *core_info_list,
       path = dir_path;
    }
 
-   p_coreinfo->tmp_path          = path;
-
+   cores = core_info_list->list;
+   count = core_info_list->count;
 #ifdef HAVE_COMPRESSION
-   if (path_is_compressed_file(path))
-      list                       = file_archive_get_file_list(path, NULL);
-   p_coreinfo->tmp_list          = list;
-#endif
-
-   /* Let supported core come first in list so we can return
-    * a pointer to them. */
-   qsort(core_info_list->list, core_info_list->count,
-         sizeof(core_info_t), core_info_qsort_cmp);
-
-   for (i = 0; i < core_info_list->count; i++, supported++)
+   if (count && path_is_compressed_file(path))
    {
-      const core_info_t *core = &core_info_list->list[i];
-
-      if (core_info_does_support_file(core, path))
-         continue;
-
-#ifdef HAVE_COMPRESSION
-      if (core_info_does_support_any_file(core, list))
-         continue;
+      matches.cores     = cores;
+      matches.count     = count;
+      matches.remaining = count;
+      matches.supported = (uint8_t*)calloc(count, sizeof(uint8_t));
+      if (matches.supported && !file_archive_visit_names(path,
+               core_info_match_member, &matches))
+      {
+         free(matches.supported);
+         matches.supported = NULL;
+      }
+   }
 #endif
 
-      break;
+   for (i = 0; i < count; i++)
+   {
+      if (     !core_info_does_support_file(&cores[i], path)
+#ifdef HAVE_COMPRESSION
+            && !(matches.supported && matches.supported[i])
+#endif
+         )
+         continue;
+      if (i != supported)
+      {
+         core_info_t tmp   = cores[supported];
+         cores[supported]  = cores[i];
+         cores[i]          = tmp;
+      }
+      supported++;
    }
 
 #ifdef HAVE_COMPRESSION
-   if (list)
-      string_list_free(list);
+   free(matches.supported);
 #endif
 
-   *infos     = core_info_list->list;
+   if (supported > 1)
+      qsort(cores, supported, sizeof(core_info_t),
+            core_info_qsort_cmp_display_name);
+   if (count - supported > 1)
+      qsort(cores + supported, count - supported, sizeof(core_info_t),
+            core_info_qsort_cmp_display_name);
+
+   *infos     = cores;
    *num_infos = supported;
 }
 
@@ -2811,11 +2650,11 @@ bool core_info_core_file_id_is_equal(const char *core_path_a,
    return !strcmp(core_file_id_a, core_file_id_b);
 }
 
-struct string_list *core_info_database_claim(
+char *core_info_database_claim(
       const char *database_path, bool *match_archive_member)
 {
-   union string_list_elem_attr attr;
-   struct string_list *exts      = NULL;
+   char *exts = NULL;
+   size_t used = 0;
    char *database                = NULL;
    const char *new_path          = path_basename_nocompression(
          database_path);
@@ -2830,7 +2669,6 @@ struct string_list *core_info_database_claim(
    if (!(database = strdup(new_path)))
       return NULL;
    path_remove_extension(database);
-   attr.i                        = 0;
 
    /* On a task thread, while the main thread may take the list down. */
 #ifdef CORE_INFO_LOCK_FREE
@@ -2847,28 +2685,42 @@ struct string_list *core_info_database_claim(
 
       for (i = 0; i < list->count; i++)
       {
-         size_t j;
          const core_info_t *info = &list->list[i];
-         const struct string_list *core_exts =
-            info->supported_extensions_list;
+         const char *cursor = info->supported_extensions;
+         const char *token;
+         size_t len;
 
-         if (!string_list_find_elem(info->databases_list, database))
+         if (!core_info_has_token(info->databases, database))
             continue;
 
          if (info->flags & CORE_INFO_FLAG_DATABASE_MATCH_ARCHIVE_MEMBER)
             *match_archive_member = true;
 
-         if (!core_exts || !core_exts->size)
-            continue;
-
-         if (!exts && !(exts = string_list_new()))
-            break;
-
-         for (j = 0; j < core_exts->size; j++)
-            if (!string_list_find_elem(exts, core_exts->elems[j].data))
-               string_list_append(exts, core_exts->elems[j].data, attr);
+         if (cursor && *cursor)
+         {
+            size_t bytes = strlen(cursor);
+            char *grown;
+            if (used > SIZE_MAX - 2 || bytes > SIZE_MAX - used - 2)
+               goto done;
+            grown = (char*)realloc(exts, used + bytes + 2);
+            if (!grown)
+               goto done;
+            exts = grown;
+            exts[used] = '\0';
+         }
+         while ((token = core_info_next_token(&cursor, &len)))
+         {
+            if (core_info_has_token_n(exts, token, len))
+               continue;
+            if (used)
+               exts[used++] = '|';
+            memcpy(exts + used, token, len);
+            used += len;
+            exts[used] = '\0';
+         }
       }
    }
+done:
 #ifdef CORE_INFO_LOCK_FREE
    retro_retire_leave(&core_info_retire, core_info_retired_free);
 #else
@@ -2876,6 +2728,11 @@ struct string_list *core_info_database_claim(
 #endif
 
    free(database);
+   if (!used)
+   {
+      free(exts);
+      return NULL;
+   }
    return exts;
 }
 
@@ -2894,33 +2751,24 @@ size_t core_info_list_get_display_name(
    return 0;
 }
 
-/* Returns core_info parameters required for
- * core updater tasks, read from specified file.
- * Returned core_updater_info_t object must be
- * freed using core_info_free_core_updater_info().
- * Returns NULL if 'path' is invalid. */
-core_updater_info_t *core_info_get_core_updater_info(
-      const char *info_path)
+/* Reads the core_info parameters core updater tasks need from
+ * @info_path into the caller's @info, which needs no allocation of
+ * its own: the strings it is given are the config file's, taken
+ * rather than copied, and the caller may take them in turn, leaving
+ * NULL.  core_info_clear_core_updater_info() frees what is left.
+ * Returns false, with @info zeroed, if the file cannot be read. */
+bool core_info_get_core_updater_info(const char *info_path,
+      core_updater_info_t *info)
 {
-   bool tmp_bool             = false;
-   core_updater_info_t *info = NULL;
-   config_file_t *conf       = NULL;
-   if (!info_path || !*info_path)
-      return NULL;
-   /* Read config file */
-   if (!(conf = config_file_new_from_path_to_string(info_path)))
-      return NULL;
-   /* Create info struct */
-   if (!(info = (core_updater_info_t*)malloc(sizeof(*info))))
-   {
-      config_file_free(conf);
-      return NULL;
-   }
+   bool tmp_bool       = false;
+   config_file_t *conf = NULL;
 
-   info->is_experimental     = false;
-   info->display_name        = NULL;
-   info->description         = NULL;
-   info->licenses            = NULL;
+   memset(info, 0, sizeof(*info));
+
+   if (!info_path || !*info_path)
+      return false;
+   if (!(conf = config_file_new_from_path_to_string(info_path)))
+      return false;
 
    /* Fetch required parameters */
 
@@ -2937,28 +2785,72 @@ core_updater_info_t *core_info_get_core_updater_info(
    /* > licenses */
    info->licenses = config_take_string(conf, "license");
 
+   /* > supported_extensions */
+   info->supported_extensions = config_take_string_cached(conf,
+         "supported_extensions", &info->supported_extensions_len);
+
+   /* > system_name: the manufacturer goes in front unless it says
+    *   nothing ("N/A", "Various", in any case), lists several makers,
+    *   or the system name already names it anywhere ("Atari 2600",
+    *   "ColecoVision", "Super Nintendo Entertainment System",
+    *   "SEGA Visual Memory Unit").  The join grows the manufacturer's
+    *   own buffer rather than allocating a third string. */
+   {
+      char *maker  = config_take_string(conf, "manufacturer");
+      char *system = config_take_string(conf, "systemname");
+
+      if (system && *system)
+      {
+         if (      maker
+               && *maker
+               && !string_is_equal_case_insensitive(maker, "N/A")
+               && !string_is_equal_case_insensitive(maker, "Various")
+               && !strchr(maker, '|')
+               && !compat_strcasestr(system, maker))
+         {
+            size_t maker_len  = strlen(maker);
+            size_t system_len = strlen(system);
+            char *joined      = (char*)realloc(maker,
+                  maker_len + 1 + system_len + 1);
+
+            if (joined)
+            {
+               joined[maker_len] = ' ';
+               memcpy(joined + maker_len + 1, system, system_len + 1);
+               info->system_name = joined;
+               maker             = NULL;
+            }
+         }
+         else
+         {
+            info->system_name = system;
+            system            = NULL;
+         }
+      }
+
+      free(maker);
+      free(system);
+   }
+
    /* Clean up */
    config_file_free(conf);
 
-   return info;
+   return true;
 }
 
-void core_info_free_core_updater_info(core_updater_info_t *info)
+void core_info_clear_core_updater_info(core_updater_info_t *info)
 {
-   if (!info)
-      return;
-
-   if (info->display_name)
-      free(info->display_name);
-
-   if (info->description)
-      free(info->description);
-
-   if (info->licenses)
-      free(info->licenses);
-
-   free(info);
-   info = NULL;
+   free(info->display_name);
+   free(info->description);
+   free(info->licenses);
+   free(info->supported_extensions);
+   free(info->system_name);
+   info->display_name         = NULL;
+   info->description          = NULL;
+   info->licenses             = NULL;
+   info->supported_extensions = NULL;
+   info->supported_extensions_len = 0;
+   info->system_name          = NULL;
 }
 
 static int core_info_qsort_func_path(const core_info_t *a,
@@ -2970,12 +2862,11 @@ static int core_info_qsort_func_path(const core_info_t *a,
    return strcasecmp(a->path, b->path);
 }
 
-static int core_info_qsort_func_display_name(const core_info_t *a,
-      const core_info_t *b)
+static int core_info_qsort_func_display_name(const void *lhs, const void *rhs)
 {
-   if (     !a
-         || !b
-         || (!a->display_name || !*a->display_name)
+   const core_info_t *a = (const core_info_t*)lhs;
+   const core_info_t *b = (const core_info_t*)rhs;
+   if (     (!a->display_name || !*a->display_name)
          || (!b->display_name || !*b->display_name))
       return 0;
    return strcasecmp(a->display_name, b->display_name);
@@ -3023,12 +2914,22 @@ void core_info_qsort(core_info_list_t *core_info_list,
                core_info_qsort_func_path);
          break;
       case CORE_INFO_LIST_SORT_DISPLAY_NAME:
+      {
+         size_t i;
+         /* Reopening a core picker often finds the same order. Leave
+          * ties and missing names to qsort as before. */
+         for (i = 1; i < core_info_list->count; i++)
+            if (core_info_qsort_func_display_name(&core_info_list->list[i - 1],
+                     &core_info_list->list[i]) >= 0)
+               break;
+         if (i == core_info_list->count)
+            return;
          qsort(core_info_list->list,
                core_info_list->count,
                sizeof(core_info_t),
-               (int (*)(const void *, const void *))
                core_info_qsort_func_display_name);
          break;
+      }
       case CORE_INFO_LIST_SORT_CORE_NAME:
          qsort(core_info_list->list,
                core_info_list->count,

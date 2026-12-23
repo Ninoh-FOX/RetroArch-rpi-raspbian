@@ -111,14 +111,16 @@ having to write the command's own line by hand:
   "arguments": { "core": "/path/to/core.so", "content": "/games/a.rom" } }
 ```
 
-`STATE` takes an `action`, and a `slot` number for `save` and `load`,
-`GET_PLAYLIST` takes
-`playlist` and an optional `first`, `OPTION` takes an `action`, an
-`option` and a `state` of `on` or `off` - which the schema gives as the
-only two values it accepts. `tools/list` describes every one of them.
+`STATE` takes an `action`, a `slot` number for `save` and `load` and
+the `seconds` for `rewind`, `GET_PLAYLIST` takes
+`playlist` and an optional `first` and `search`, `OPTION` takes an
+`action`, an `option` and a `state` of `on` or `off` - which the schema
+gives as the only two values it accepts - or, for `volume`, a `value`
+in decibels, a JSON number that may hold a fraction. `tools/list`
+describes every one of them.
 
 A parameter that is needed and left out, one that should be an integer
-and is not, one the tool does not take, a value outside the set a
+or a number and is not, one the tool does not take, a value outside the set a
 parameter offers, one sent as `true`, `false`, `null`, an object or an
 array - no tool takes those - and a tool that does not exist are
 answered before
@@ -142,6 +144,15 @@ game's name stays in it. A read that runs past the end of one region
 goes on into the next; where nothing maps the rest it stops there and
 says so, `TRUNCATED 2` after the bytes, given as `truncated: true,
 read: 2`.
+
+`READ_CORE_MEMORY 47e 18 4a2 18 568 18` reads several ranges in one
+request (`more: "4a2 18 568 18"` over MCP), up to sixteen and 16384
+bytes in all: a line for each, in the order asked, each with its own
+`TRUNCATED` after it where it was cut short. The record's fields are
+the first range's, and `ranges` gives every one, the first too, as
+`{"address", "bytes"}` with `truncated` and `read` where cut short.
+Where nothing maps one of them, its line alone is the answer, as a
+single range's is.
 
 ## Results that are rows
 
@@ -279,7 +290,7 @@ commands sent by name answer as they always have. `DISK` is refused on
 a core with no disk control, where the hotkeys would do nothing. A word
 the tool does not take is invalid params naming the ones it does; on
 the line interfaces it is `STATE ERROR one of
-save|load|checkpoint|rollback`, and so is
+save|load|checkpoint|rollback|rewind`, and so is
 anything after a word that takes nothing. `REPLAY`'s slot or frame is its `number` parameter.
 
 `SAVE_FILES` and `LOAD_FILES` are not tools: the core writes its save
@@ -364,6 +375,12 @@ can be asked and told:
 - `OPTION set <option> on|off` puts an option in a state. Asking for the
   state it is already in changes nothing and succeeds, so the same
   request twice is one change.
+- `OPTION set volume <decibels>` sets the volume outright, where the
+  hotkeys step it half a decibel at a time. It is a gain from -80 to
+  12, as the audio settings show it: 0 leaves the content as loud as it
+  is, and `OPTION show volume` reports where it stands. The decimal
+  point is `.` whatever the locale. As a tool it is the `value`
+  parameter, a number, so `state` keeps to `on` and `off`.
 
 Each option is read where its state lives rather than from the setting
 behind it, so `OPTION show` reports what is true now and not what was
@@ -446,7 +463,9 @@ its place in the list when its address changes; with nothing watched
 it answers `WATCH none`. Values are decimal, 0 to 255 - or to 65535
 for a `high:low` watch - as `RUN_UNTIL` takes them; addresses are hexadecimal. A label is up to 15 characters,
 with no tab or newline in it. `x 6d:86` watches two bytes as one value,
-high:low, as conditions read them. Sixteen at once. Each is checked when it is
+high:low, as conditions read them. Sixteen at once, counted on the
+list the request leaves: `WATCH lives 4d e13h off` with sixteen watched
+adds one and drops one. Each is checked when it is
 set - an address nothing maps is refused there -
 and read afresh on every reply, so a core that moves its memory is
 followed; one that stops mapping a watched address answers `none` for
@@ -473,6 +492,14 @@ x	7e0086	52
 VALUE 5
 ```
 
+`<address> - <address>` compares the first's value less the second's,
+signed, each one byte or `high:low`: `485 - 47e <= 32` waits until an
+enemy at x `485` is no more than 32 to the right of the player at
+`47e`, walking in until it is in range. The value may be below zero, from -255 to 255, or -65535 to
+65535 where either side is `high:low`, and `VALUE` answers the
+difference, `VALUE -12`. Both addresses must be mapped, and a mask is
+refused on one.
+
 Where a client would otherwise run a few frames, read the byte and go
 round again, this is one request. The address is the kind
 `GET_MEMORY_MAP` gives and `READ_CORE_MEMORY` takes, and one nothing
@@ -493,7 +520,11 @@ told it failed.
 step is `run <frames>`, `press <player> <controls> <frames>`, `until
 <condition>` or `checkpoint`, in order; up to four `stop <condition>`
 entries anywhere in the list end it after any frame where one holds - a
-death, the level's end - so neither plays out the rest. `checkpoint`
+death, the level's end - so neither plays out the rest. `stop becomes
+<condition>` ends it only after a frame where the condition starts to
+hold: one already true when the list starts - `stop becomes 412 == 4`
+while the player is still reeling - waits for it to stop holding and
+hold again, rather than ending the list at its first frame. `checkpoint`
 keeps the state `STATE rollback` returns to, where the list has got to,
 so a stretch can mark its own retry point:
 
@@ -623,6 +654,23 @@ argument for the next page, as in `Nintendo - SNES.lpl 200`), and loads
 an entry with `LOAD_CONTENT <core path>|<content path>`. `LIST_CORES`
 gives the installed cores and their paths.
 
+A playlist can hold thousands of entries, and a game is rarely on the
+first page. `GET_PLAYLIST`'s `search` gives only the entries whose label
+holds the text, in any case - on the line interfaces it follows a `|`,
+as in `Nintendo - SNES.lpl 0|metroid` - so a game is found in one
+request, by a reply a few lines long. An entry with no label is matched
+by its file's name. The rows keep their numbers in the playlist, a page
+is still 200 of them, and `first` is the entry the reading starts at.
+
+The history of what was played and the favourites are playlists as
+well, kept beside the configuration rather than in the playlist
+directory. `LIST_PLAYLISTS` gives them after the rest, by their file
+names - `content_history.lpl` and `content_favorites.lpl` unless
+configured otherwise, and only once they exist - and `GET_PLAYLIST`
+reads them like any other. The history is newest first and names the
+core each entry ran with, so its first entry and `LOAD_CONTENT` resume
+the last game played. What the running session has played is in it.
+
 An entry with no core of its own gives `DETECT` as its core path, and
 `LOAD_CONTENT` takes an entry as it reads: `DETECT`, or no `core` at
 all, loads the content with an installed core that supports it. Both
@@ -665,7 +713,14 @@ the reason:
   replaying the level took a dozen. What `INPUT set` holds stays held
   through it; a queued `STEPS` ends, as it does on any load. The
   checkpoint lives as long as the content does; a rollback is refused
-  while a replay records, as a load from a slot is.
+  while a replay records, as a load from a slot is. `STATE rewind
+  <seconds>` goes back through the rewind buffer in one request, where
+  the rewind hotkey goes back a state for each frame it is held. It
+  needs `OPTION set rewind on`, and the buffer fills as the content
+  runs: asked for more than it holds, it goes back to the oldest state
+  and answers with how far that was, in seconds and frames. It is
+  refused under netplay, in hardcore mode and while a replay is open.
+  As a tool the seconds are the `seconds` parameter.
 - `RESET`: once the content is reset; with `paused` on, paused after
   it before any frame runs, so the game has not set up its RAM yet. A
   queued `STEPS` ends.

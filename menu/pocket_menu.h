@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <boolean.h>
 #include <retro_common_api.h>
+#include <libretro.h>
 
 RETRO_BEGIN_DECLS
 
@@ -39,7 +40,7 @@ enum pocket_perf_profile
 };
 
 #define POCKET_SENSE_MAX     2
-#define POCKET_SENSE_DEFAULT 1
+#define POCKET_SENSE_DEFAULT 0
 
 /* True when the Pocket Menu should replace the Quick Menu: the feature
  * is on and content (not the dummy core) is running. */
@@ -71,6 +72,11 @@ void pocket_menu_frame(void);
 void pocket_menu_slots_invalidate(void);
 void pocket_menu_slot_value(int slot, char *s, size_t len);
 int  pocket_menu_slot_run(bool save, int slot);
+/* Whether the save being pushed for @slot is one of those, which carry
+ * a capture whatever Savestate Thumbnails is set to. Asked once. */
+bool pocket_menu_take_capture(int slot);
+/* Changes with every save, whose capture replaces the slot's file. */
+uint32_t pocket_menu_save_count(void);
 
 /* For the menu drivers' savestate thumbnail code: the slot an entry of
  * a Pocket slot list stands for, or -1 when it is not one. */
@@ -100,6 +106,37 @@ void pocket_menu_badge_preview_update(void);
 void pocket_menu_badge_preview_draw(void *userdata, unsigned video_dims,
       float right, float bottom);
 void pocket_menu_badge_preview_reset(void);
+/* Blank space the open list ends in, so its last entries can scroll
+ * clear of that badge; 0 for any other list */
+unsigned pocket_menu_badge_list_space(unsigned video_dims);
+
+/* List badges for the software drivers, decoded by the image task and
+ * scaled once */
+#define POCKET_BADGE_MAX_PX 48
+
+typedef struct pocket_badge_icon
+{
+   retro_time_t tried;              /* when a missing one was looked for */
+   unsigned serial;                 /* load the pixels are awaited from */
+   int      offset;                 /* menu offset, -1 = free */
+   uint8_t  size;                   /* 0 = not loaded */
+   bool     pending;
+   uint8_t  opaque[POCKET_BADGE_MAX_PX * POCKET_BADGE_MAX_PX];
+   uint16_t px[POCKET_BADGE_MAX_PX * POCKET_BADGE_MAX_PX];
+} pocket_badge_icon_t;
+
+/* Whether the entry of this type is an achievement with a badge: the
+ * section headers share the achievements' type range */
+bool pocket_menu_row_has_badge(unsigned type);
+/* The badge of that entry at @size pixels, or NULL until it is loaded */
+const pocket_badge_icon_t *pocket_menu_badge_icon(unsigned type,
+      unsigned size, uint16_t (*conv)(uint32_t argb));
+/* True once when a badge arrived or a missing one is due another look:
+ * redraw */
+bool pocket_menu_badge_icons_due(void);
+/* The list changed: types name other entries now */
+void pocket_menu_badge_icons_reset(void);
+void pocket_menu_badge_icons_free(void);
 
 RETRO_END_DECLS
 

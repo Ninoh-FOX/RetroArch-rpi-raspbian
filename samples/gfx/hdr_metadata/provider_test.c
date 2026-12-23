@@ -11,7 +11,7 @@
 typedef struct
 {
    struct { float video_hdr_paper_white_nits; } floats;
-   struct { unsigned video_hdr_expand_gamut, video_hdr_mode; } uints;
+   struct { unsigned video_hdr_expand_gamut; } uints;
    struct { char video_driver[32]; } arrays;
 } settings_t;
 static settings_t settings;
@@ -20,11 +20,23 @@ static bool configured_10bit;
 static settings_t *config_get_ptr(void) { return &settings; }
 static void *video_driver_get_ptr(void) { return active ? &settings : NULL; }
 static bool video_driver_supports_10bit_source(void) { return configured_10bit; }
+static video_hdr_values_t wanted;
+static void video_driver_hdr_main_wanted(video_hdr_values_t *out) { *out = wanted; }
+/* The running driver's values, when a check gives them their own */
+static video_hdr_values_t running;
+static bool running_own;
+static void video_driver_hdr_main_now(video_hdr_values_t *out)
+{
+   *out = running_own ? running : wanted;
+}
 #define HAVE_D3D11
 #define HAVE_D3D12
 #define HAVE_VULKAN
 #define HAVE_OPENGL_CORE
+#define HAVE_GLSL
+static retro_atomic_int_t video_hdr_display_found;
 static retro_atomic_int_t video_hdr_output_mode;
+unsigned video_driver_hdr_display(void);
 static bool string_is_equal(const char *a, const char *b)
 {
    return a && b && strcmp(a, b) == 0;
@@ -33,6 +45,60 @@ static bool string_is_equal(const char *a, const char *b)
 static float video_driver_get_hdr_max_nits(void) { return 600.0f; }
 
 #include "provider.inc"
+
+static struct
+{
+   retro_atomic_int_t hdr_main_read;
+   video_hdr_values_t hdr_main;
+} video_driver_st;
+#include "hdr_values.inc"
+
+static unsigned main_outcome;
+static void video_driver_set_hdr_main_outcome(unsigned word)
+{
+   main_outcome = word;
+}
+
+static unsigned video_driver_get_disp_flags(void) { return 0; }
+
+#define VIDEO_FLAG_HDR_SUPPORT 1
+static void report_wayland_sdr(void)
+{
+   struct { struct { unsigned flags; } color; } output = {{0}}, *wl = &output;
+#define WL_COLOR_FP16 1
+#include "wayland_outcome.inc"
+#undef WL_COLOR_FP16
+}
+
+static void report_drm_sdr(void)
+{
+   struct { bool hdr10; bool hdr_capable; } output = {false, false}, *drm = &output;
+#include "drm_outcome.inc"
+}
+
+static void check_reporting_does_not_enable_hdr_restarts(void)
+{
+   bool wayland_read, drm_read;
+   video_driver_st.hdr_main.mode = 1;
+   retro_atomic_store_release_int(&video_driver_st.hdr_main_read, 0);
+   report_wayland_sdr();
+   wayland_read = retro_atomic_load_acquire_int(&video_driver_st.hdr_main_read);
+   CHECK(VIDEO_HDR_OUTCOME_ASKED(main_outcome) == 1);
+   CHECK(VIDEO_HDR_OUTCOME_MADE(main_outcome) == 0);
+   CHECK(VIDEO_HDR_OUTCOME_REASON(main_outcome, 1) == VIDEO_HDR_REASON_NOT_SUPPORTED);
+
+   retro_atomic_store_release_int(&video_driver_st.hdr_main_read, 0);
+   main_outcome = 0;
+   report_drm_sdr();
+   drm_read = retro_atomic_load_acquire_int(&video_driver_st.hdr_main_read);
+   CHECK(VIDEO_HDR_OUTCOME_ASKED(main_outcome) == 1);
+   CHECK(VIDEO_HDR_OUTCOME_MADE(main_outcome) == 0);
+   CHECK(VIDEO_HDR_OUTCOME_REASON(main_outcome, 1) == VIDEO_HDR_REASON_DISPLAY_SDR);
+   CHECK(!wayland_read && !drm_read);
+
+   CHECK(video_driver_hdr_main()->mode == 1);
+   CHECK(retro_atomic_load_acquire_int(&video_driver_st.hdr_main_read));
+}
 
 typedef unsigned UINT;
 typedef unsigned short UINT16;
@@ -115,6 +181,15 @@ static int submit(DXGISwapChain chain, unsigned type, unsigned size, const void 
 }
 #include "dxgi.inc"
 
+/* The word dxgi_hdr_outcome_publish() gives the main window */
+static unsigned outcome_of(bool hdr_on, int wanted, int made,
+      unsigned asked)
+{
+   main_outcome = 0;
+   dxgi_hdr_outcome_publish(hdr_on, wanted, made, asked);
+   return main_outcome;
+}
+
 static void publish(void *unused)
 {
    unsigned i;
@@ -140,11 +215,13 @@ int main(void)
    sthread_t *worker;
    unsigned i;
    int cached_space = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+   check_reporting_does_not_enable_hdr_restarts();
    memset(&a, 0, sizeof(a));
    memset(&b, 0, sizeof(b));
    a.lpVtbl = b.lpVtbl = &table;
    a.have_v3 = a.support = true;
    settings.floats.video_hdr_paper_white_nits = 203.0f;
+   wanted.paper_white_nits = 350.0f;
    settings.uints.video_hdr_expand_gamut = 2;
    configured_10bit = true;
    hdr.version = 1;
@@ -153,13 +230,26 @@ int main(void)
    CHECK(video_driver_get_display_metadata(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr));
    CHECK(hdr.output_mode == 0 && (hdr.source_formats & RETRO_HDR_SOURCE_FORMAT_HDR10_2101010));
    CHECK(hdr.source_formats == RETRO_HDR_SOURCE_FORMAT_HDR10_2101010);
-   settings.uints.video_hdr_mode = 2;
+   /* The main window's display's, not Video > HDR's */
+   CHECK(hdr.paper_white_nits == 350.0f);
+   wanted.mode = 2;
    strcpy(settings.arrays.video_driver, "d3d12");
    CHECK(video_driver_supports_fp16_source());
    CHECK(video_driver_get_display_metadata(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr));
    CHECK(hdr.source_formats == (RETRO_HDR_SOURCE_FORMAT_HDR10_2101010
             | RETRO_HDR_SOURCE_FORMAT_SCRGB_RGBA16F));
-   settings.uints.video_hdr_mode = 0;
+   /* A display found SDR takes no HDR frames from a core */
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   CHECK(!video_driver_supports_fp16_source());
+   CHECK(!video_driver_hdr10_source_allowed());
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   CHECK(video_driver_supports_fp16_source());
+   CHECK(video_driver_hdr10_source_allowed());
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_UNKNOWN);
+   CHECK(video_driver_supports_fp16_source());
+   CHECK(video_driver_hdr10_source_allowed());
+   wanted.mode = 0;
+   CHECK(!video_driver_hdr10_source_allowed());
    active = true;
    retro_atomic_store_release_int(&video_hdr_source_10bpc, 1);
    CHECK(video_driver_get_display_metadata(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr));
@@ -176,7 +266,7 @@ int main(void)
                : (hdr.output_mode == 2 ? 8u : 0u)));
    }
    sthread_join(worker);
-   settings.uints.video_hdr_mode = 2;
+   wanted.mode = 2;
    video_driver_set_hdr_output_mode(1);
    CHECK(!video_driver_supports_fp16_source());
    video_driver_set_hdr_output_mode(2);
@@ -189,7 +279,22 @@ int main(void)
    CHECK(video_driver_supports_fp16_source());
    strcpy(settings.arrays.video_driver, "sdl2");
    CHECK(!video_driver_supports_fp16_source());
-   settings.uints.video_hdr_mode = 0;
+   /* SET_PIXEL_FORMAT answers for the session a core starts, the mode
+    * asked; GET_HDR_METADATA for the one running */
+   strcpy(settings.arrays.video_driver, "vulkan");
+   running_own  = true;
+   wanted.mode  = 1;
+   running.mode = 2;
+   CHECK(!video_driver_supports_fp16_source());
+   CHECK(video_driver_get_display_metadata(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr));
+   CHECK(hdr.source_formats & RETRO_HDR_SOURCE_FORMAT_SCRGB_RGBA16F);
+   wanted.mode  = 2;
+   running.mode = 1;
+   CHECK(video_driver_supports_fp16_source());
+   CHECK(video_driver_get_display_metadata(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr));
+   CHECK(!(hdr.source_formats & RETRO_HDR_SOURCE_FORMAT_SCRGB_RGBA16F));
+   running_own = false;
+   wanted.mode = 0;
 
    video_driver_set_hdr_output_mode(0);
    CHECK(video_driver_get_display_metadata(RETRO_ENVIRONMENT_GET_HDR_METADATA, &hdr));
@@ -262,6 +367,43 @@ int main(void)
    CHECK(b.type == DXGI_HDR_METADATA_TYPE_HDR10);
    CHECK(b.metadata.MaxContentLightLevel == 600);
    CHECK(b.metadata.MaxFrameAverageLightLevel == 400);
+
+   /* Windows HDR off on the window's display */
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_SDR);
+   CHECK(outcome_of(false, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 1)
+         == video_hdr_outcome_table(0, 1, 1, 2,
+            VIDEO_HDR_REASON_DISPLAY_SDR));
+   CHECK(outcome_of(false, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 0)
+         == video_hdr_outcome_table(0, 0, 1, 2,
+            VIDEO_HDR_REASON_DISPLAY_SDR));
+   /* No IDXGIOutput6 to ask */
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_UNKNOWN);
+   CHECK(outcome_of(false, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 1)
+         == video_hdr_outcome_table(0, 1, 1, 2,
+            VIDEO_HDR_REASON_NOT_SUPPORTED));
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_HDR);
+   /* A colour space the chain did not take */
+   CHECK(outcome_of(true, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 1)
+         == video_hdr_outcome_table(0, 1, 1, 2,
+            VIDEO_HDR_REASON_NOT_SUPPORTED));
+   CHECK(outcome_of(true, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 2)
+         == video_hdr_outcome_table(1, 2, 1, 2,
+            VIDEO_HDR_REASON_NOT_SUPPORTED));
+   CHECK(outcome_of(true, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, 1)
+         == video_hdr_outcome_table(1, 1, 1, 2, VIDEO_HDR_REASON_NONE));
+   CHECK(outcome_of(true, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 2)
+         == video_hdr_outcome_table(2, 2, 1, 2, VIDEO_HDR_REASON_NONE));
+   CHECK(outcome_of(true, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, 0)
+         == video_hdr_outcome_table(0, 0, 1, 2, VIDEO_HDR_REASON_NONE));
+   video_driver_set_hdr_display(VIDEO_HDR_DISPLAY_UNKNOWN);
    puts("PASS: shipping provider publication and independent DXGI metadata ownership");
    return 0;
 }

@@ -64,6 +64,12 @@ typedef struct gdi
    uint16_t *temp_buf;
    uint8_t *menu_frame;
    size_t menu_frame_cap;
+   const uint8_t *menu_source;
+#ifdef HAVE_THREADS
+#define GDI_MENU_MEM_MAX 6
+   void *menu_mem[GDI_MENU_MEM_MAX];
+   size_t menu_mem_size[GDI_MENU_MEM_MAX];
+#endif
 
    /* Backing bitmap for the menu/widget compositing surface.
     * Distinct from gdi->bmp (which is a DDB sized to the core
@@ -200,7 +206,8 @@ typedef struct gdi
       video_viewport_t      vp;
       unsigned              frame_dims;
       /* For get_flags on the main thread: whether views may be drawn,
-       * and whether the last frame with a map drew it whole */
+       * and whether a map is drawn whole: the last frame's, or with
+       * none what one would get */
       retro_atomic_int_t    allowed;
       retro_atomic_int_t    fallback;
       bool                  active;

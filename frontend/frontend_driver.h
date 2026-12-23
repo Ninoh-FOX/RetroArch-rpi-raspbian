@@ -22,12 +22,16 @@
 
 #include <boolean.h>
 #include <retro_common_api.h>
-#include <lists/string_list.h>
 
 #include <libretro.h>
 #include "../gfx/video_defines.h"
 
 RETRO_BEGIN_DECLS
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+int frontend_win32_main(int argc, char *argv[],
+      int (*entry)(int, char *[], void *));
+#endif
 
 enum frontend_powerstate
 {
@@ -107,6 +111,8 @@ typedef struct frontend_ctx_driver
     * root the drive list does not offer. */
    bool (*root_in_drive_list)(void);
    bool (*set_power_plan)(bool on, bool idle_disable);
+   /* Core extension filter, or the Salamander executable name when requested. */
+   const char *(*get_core_name)(bool salamander);
 } frontend_ctx_driver_t;
 
 typedef struct

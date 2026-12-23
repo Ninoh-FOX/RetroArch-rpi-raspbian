@@ -19,8 +19,8 @@
 
 #include <boolean.h>
 #include <retro_common_api.h>
+#include "subsystem_paths.h"
 
-#include <lists/string_list.h>
 
 RETRO_BEGIN_DECLS
 
@@ -76,7 +76,7 @@ bool path_set(enum rarch_path_type type, const char *path);
 
 size_t path_get_realsize(enum rarch_path_type type);
 
-struct string_list *path_get_subsystem_list(void);
+struct subsystem_paths *path_get_subsystem_list(void);
 
 char *path_get_ptr(enum rarch_path_type type);
 
@@ -87,6 +87,11 @@ void path_clear(enum rarch_path_type type);
 bool path_is_empty(enum rarch_path_type type);
 
 enum rarch_content_type path_is_media_type(const char *path);
+
+/* path_is_media_type() with @path's path_get_extension() already in
+ * hand */
+enum rarch_content_type path_is_media_type_ext(const char *path,
+      const char *ext);
 
 RETRO_END_DECLS
 

@@ -57,7 +57,7 @@ static void check(bool cond, const char *what)
 /* Written by the autoconfig callbacks, on the main thread. */
 static char port_names[MAX_INPUT_DEVICES][128];
 
-const char* const input_builtin_autoconfs[] = { NULL };
+const struct input_builtin_autoconf input_builtin_autoconfs[] = {{NULL, NULL, 0, 0, 0}};
 
 uint32_t djb2_calculate(const char *str)
 {
@@ -103,6 +103,11 @@ bool config_file_write(config_file_t *conf, const char *path, bool val)
 }
 struct config_entry_list *config_get_entry(const config_file_t *conf,
       const char *key)
+{
+   return NULL;
+}
+struct config_entry_list *config_get_entry_len(const config_file_t *conf,
+      const char *key, size_t key_len)
 {
    return NULL;
 }
@@ -152,6 +157,8 @@ const char *input_config_get_device_name(unsigned port)
 {
    return port_names[port];
 }
+retro_atomic_int_t input_binds_generation;
+void input_binds_kept_invalidate(void) { }
 void input_config_clear_device_config_name(unsigned port) { }
 void input_config_clear_device_display_name(unsigned port) { }
 void input_config_clear_device_joypad_driver(unsigned port) { }
@@ -162,6 +169,14 @@ const char *input_config_get_device_joypad_driver(unsigned port) { return ""; }
 const char *input_config_get_device_phys(unsigned port) { return ""; }
 uint16_t input_config_get_device_pid(unsigned port) { return 0; }
 uint16_t input_config_get_device_vid(unsigned port) { return 0; }
+bool input_config_parse_vid_pid(const char *s, unsigned long *vid,
+      unsigned long *pid, const char **name) { return false; }
+void input_config_plays_as_max_users_changed(uint8_t *again) { }
+bool input_config_plays_as_place(unsigned slot,
+      bool connect) { return false; }
+void input_config_plays_as_release(unsigned slot) { }
+void input_config_plays_as_reread(const uint8_t *before,
+      uint8_t *again) { }
 void input_config_reset_autoconfig_binds(unsigned port) { }
 bool input_config_sanitize_joypad_indices(void) { return false; }
 void input_config_set_autoconfig_binds(unsigned port, void *data) { }
@@ -174,10 +189,16 @@ void input_config_set_device_display_name(unsigned port, const char *name) { }
 void input_config_set_device_joypad_driver(unsigned port,
       const char *driver) { }
 void input_config_set_device_phys(unsigned port, const char *phys) { }
+void input_config_set_device_ident(unsigned port, uint32_t ident,
+      const char *tag) { }
+uint32_t input_config_get_device_ident(unsigned port) { return 0; }
+const char *input_config_get_device_ident_tag(unsigned port) { return ""; }
 void input_config_set_device_pid(unsigned port, uint16_t pid) { }
 void input_config_set_device_vid(unsigned port, uint16_t vid) { }
 unsigned input_config_shared_ports(uint8_t *leader) { return 0; }
 void input_driver_deadzones_refresh(void) { }
+bool input_driver_ports_runtime(void) { return false; }
+void input_driver_ports_runtime_moved(void) { }
 void input_driver_registry_connect(unsigned slot, const char *provider,
       const char *name, const char *phys, uint16_t vid, uint16_t pid) { }
 void input_driver_registry_disconnect(unsigned slot) { }
@@ -286,6 +307,10 @@ static void lanes(bool threaded)
       { NULL, 0, 0, false } };
    static const report_t dropped[] = {
       { "pad E", 5, 5, true }, { NULL, 0, 0, false } };
+   static char long_a[130], long_b[130];
+   static const report_t long_names[] = {
+      { long_a, 1, 1, true }, { long_b, 1, 1, true },
+      { long_b, 1, 1, true }, { NULL, 0, 0, false } };
    bool reported;
 
    printf("reports from another thread, %s queue\n",
@@ -308,6 +333,17 @@ static void lanes(bool threaded)
    check(     retro_atomic_load_acquire_int(&pushes_off_main) == 2
          && pushes_on_main == 1,
          "and queues one connect, on the main thread");
+
+   memset(long_a, 'x', sizeof(long_a) - 1);
+   memcpy(long_b, long_a, sizeof(long_a));
+   long_b[127] = 'y';
+   pushes_reset();
+   reported = report_from_thread(long_names);
+   memset(long_a, 0, sizeof(long_a));
+   memset(long_b, 0, sizeof(long_b));
+   check(reported && settle() && pushes_on_main == 2
+         && strlen(port_names[1]) == 127 && strspn(port_names[1], "x") == 127,
+         "full names distinguish connects and suppress a repeat after truncation");
 
    check(report_from_thread(swapped) && settle()
          && !strcmp(port_names[2], "pad B"),

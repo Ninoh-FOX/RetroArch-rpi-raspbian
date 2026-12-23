@@ -14,6 +14,7 @@
  */
 
 #include <stdint.h>
+#include <math.h>
 #include "../../apple_runtime.h"
 #include <stddef.h>
 #include <stdlib.h>
@@ -118,43 +119,39 @@
 static void ui_companion_cocoatouch_event_command(
       void *data, enum event_command cmd) { }
 
-static struct string_list *ui_companion_cocoatouch_get_app_icons(void)
+/* Built once from the bundle. Settings may borrow these UTF-8 bytes
+ * across autorelease pools, including in the non-ARC build. */
+static NSData *ui_companion_cocoatouch_icon_names(void)
 {
-   static struct string_list *list = NULL;
+   static NSMutableData *names;
    static dispatch_once_t onceToken;
-
    dispatch_once(&onceToken, ^{
-         union string_list_elem_attr attr;
-         attr.i = 0;
          NSDictionary *iconfiles = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIcons"];
-         NSString *primary;
-         const char *cstr;
 #if TARGET_OS_TV
-         primary = iconfiles[@"CFBundlePrimaryIcon"];
+         NSString *primary = [iconfiles objectForKey:@"CFBundlePrimaryIcon"];
+         NSArray *alts = [iconfiles objectForKey:@"CFBundleAlternateIcons"];
 #else
-         primary = iconfiles[@"CFBundlePrimaryIcon"][@"CFBundleIconName"];
+         NSString *primary = [[iconfiles objectForKey:@"CFBundlePrimaryIcon"] objectForKey:@"CFBundleIconName"];
+         NSArray *alts = [[iconfiles objectForKey:@"CFBundleAlternateIcons"] allKeys];
 #endif
-         list = string_list_new();
-         cstr = [primary cStringUsingEncoding:NSUTF8StringEncoding];
-         if (cstr)
-            string_list_append(list, cstr, attr);
-
-         NSArray<NSString *> *alts;
-#if TARGET_OS_TV
-         alts = iconfiles[@"CFBundleAlternateIcons"];
-#else
-         alts = [iconfiles[@"CFBundleAlternateIcons"] allKeys];
-#endif
-         NSArray<NSString *> *sorted = [alts sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
-         for (NSString *str in sorted)
+         const char *name = [primary UTF8String];
+         names = [[NSMutableData alloc] init];
+         if (name)
+            [names appendBytes:name length:strlen(name) + 1];
+         for (NSString *alt in [alts sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)])
          {
-            cstr = [str cStringUsingEncoding:NSUTF8StringEncoding];
-            if (cstr)
-               string_list_append(list, cstr, attr);
+            name = [alt UTF8String];
+            if (name)
+               [names appendBytes:name length:strlen(name) + 1];
          }
       });
+   return names;
+}
 
-   return list;
+static bool ui_companion_cocoatouch_has_app_icons(void)
+{
+   NSData *names = ui_companion_cocoatouch_icon_names();
+   return names.length && strlen((const char *)names.bytes) + 1 < names.length;
 }
 
 /* nil restores the primary icon, which is what "Default" means here, so
@@ -252,18 +249,25 @@ bool ios_running_on_ipad(void)
 }
 
 /* Input helpers: This is kept here because it needs ObjC */
+/* Main thread only; the next layout pass applies the current settings */
+void cocoa_request_layout(void)
+{
+   [[CocoaView get].view setNeedsLayout];
+}
+
 static void handle_touch_event(NSArray* touches)
 {
 #if !TARGET_OS_TV
    unsigned i;
-   float scale               = cocoa_screen_get_native_scale();
+   UIView *renderView        = [apple_platform renderView];
+   float scale               = [renderView contentScaleFactor];
 
    cocoa_input_touches_begin();
 
    for (i = 0; i < touches.count; i++)
    {
       UITouch      *touch = [touches objectAtIndex:i];
-      CGPoint       coord = [touch locationInView:[touch view]];
+      CGPoint       coord = [touch locationInView:renderView];
       if (touch.phase != UITouchPhaseEnded && touch.phase != UITouchPhaseCancelled)
          if (!cocoa_input_touch_add((int16_t)(coord.x * scale),
                   (int16_t)(coord.y * scale)))
@@ -337,7 +341,7 @@ enum
     if (!event._hidEvent)
        return [super handleKeyUIEvent:event];
 
-    /* apple_input_keyboard_event() indexes apple_key_state with the
+    /* apple_input_keyboard_event() indexes its key state with the
      * keycode and ignores anything outside it. */
     code = event._keyCode;
     if (code <= 0 || code >= MAX_KEYS)
@@ -375,9 +379,10 @@ enum
         unsigned i;
         character = [ch characterAtIndex:0];
 
-        apple_input_keyboard_event(event._isKeyDown,
-              (uint32_t)code, 0, mod,
-              RETRO_DEVICE_KEYBOARD);
+        if (!(mod & RETROKMOD_META))
+           apple_input_keyboard_event(event._isKeyDown,
+                 (uint32_t)code, 0, mod,
+                 RETRO_DEVICE_KEYBOARD);
 
         for (i = 1; i < ch.length; i++)
             apple_input_keyboard_event(event._isKeyDown,
@@ -400,7 +405,7 @@ enum
     * given iOS version. */
    static double   last_time_stamp;
    static uint32_t seen[2][MAX_KEYS / 32];
-   NSString       *ch;
+   NSString       *ch = nil;
    uint32_t       *row;
    NSUInteger      mods;
    long long       code;
@@ -448,9 +453,10 @@ enum
       unsigned i;
       character = [ch characterAtIndex:0];
 
-      apple_input_keyboard_event(event._isKeyDown,
-            (uint32_t)code, 0, mod,
-            RETRO_DEVICE_KEYBOARD);
+      if (!(mod & RETROKMOD_META))
+         apple_input_keyboard_event(event._isKeyDown,
+               (uint32_t)code, 0, mod,
+               RETRO_DEVICE_KEYBOARD);
 
       for (i = 1; i < ch.length; i++)
          apple_input_keyboard_event(event._isKeyDown,
@@ -467,7 +473,7 @@ enum
 #else
 - (void)handleUIPress:(UIPress *)press withEvent:(UIPressesEvent *)event down:(BOOL)down
 {
-   NSString       *ch;
+   NSString       *ch = nil;
    uint32_t character = 0;
    uint32_t mod       = 0;
    NSUInteger mods    = 0;
@@ -496,9 +502,10 @@ enum
       unsigned i;
       character = [ch characterAtIndex:0];
 
-      apple_input_keyboard_event(down,
-                                 (uint32_t)press.key.keyCode, 0, mod,
-                                 RETRO_DEVICE_KEYBOARD);
+      if (!(mod & RETROKMOD_META))
+         apple_input_keyboard_event(down,
+                                    (uint32_t)press.key.keyCode, 0, mod,
+                                    RETRO_DEVICE_KEYBOARD);
 
       for (i = 1; i < ch.length; i++)
          apple_input_keyboard_event(down,
@@ -541,7 +548,7 @@ enum
    /* UIKit delivers pressesCancelled instead of pressesEnded when the
     * system interrupts a press (incoming call, app switcher, keyboard
     * shortcut HUD, ...). Without treating it as a release the key stays
-    * latched in apple_key_state until it is pressed again. */
+    * latched in the input driver's key state until it is pressed again. */
    if (ios_keyboard_active())
       return [super pressesCancelled:presses withEvent:event];
 
@@ -640,9 +647,29 @@ API_AVAILABLE(ios(13.0), tvos(13.0))
 @implementation RetroArchSceneDelegate
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
-   RetroArch_iOS *app = [RetroArch_iOS get];
-   app.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+   RetroArch_iOS *app      = [RetroArch_iOS get];
+   UIWindowScene *ws       = (UIWindowScene *)scene;
+   UIWindow      *previous = app.window;
 
+   /* The window made at launch, before any scene existed, does not
+    * follow the scene's interface orientation: in landscape it still
+    * reports the portrait safe area (a bar across the top, nothing
+    * clear at the sides). Give the scene a window of its own and move
+    * the game view onto it, so what was running carries over; the
+    * same happens when the scene reconnects with a new window scene. */
+   if (!previous || previous.windowScene != ws)
+   {
+      UIViewController *root = previous ? previous.rootViewController : nil;
+      UIWindow         *win  = [[UIWindow alloc] initWithWindowScene:ws];
+      RARCH_AUTORELEASE(win);
+      if (previous)
+      {
+         previous.rootViewController = nil;
+         previous.hidden             = YES;
+      }
+      win.rootViewController = root;
+      app.window             = win;
+   }
    [app.window makeKeyAndVisible];
 
    /* A URL that launched the app comes here, not to
@@ -690,11 +717,8 @@ API_AVAILABLE(ios(13.0), tvos(13.0))
  * is also accepted by the pre-ARC compiler - so the file remains
  * buildable under MRR without a separate code path. */
 @property (nonatomic, retain) UITextField *keyboardTextField;
-@property (nonatomic, copy) void(^keyboardCompletionCallback)(const char *);
-@property (nonatomic, assign) char **keyboardBufferPtr;
-@property (nonatomic, assign) size_t *keyboardSizePtr;
-@property (nonatomic, assign) size_t *keyboardPtrPtr;
-@property (nonatomic, assign) char *keyboardAllocatedBuffer;
+/* Borrowed until completion. The input driver owns the line and buffer. */
+@property (nonatomic, assign) struct input_keyboard_line *keyboardLine;
 @end
 
 @implementation RetroArch_iOS
@@ -787,6 +811,10 @@ API_AVAILABLE(ios(13.0), tvos(13.0))
       _renderView.userInteractionEnabled = YES;
    }
 #endif
+#if TARGET_OS_IOS
+   _renderView.autoresizingMask = UIViewAutoresizingNone;
+   [self layoutRenderView];
+#else
    /* Layout anchors are iOS 9; the view is asked whether it has them
     * and pinned to the container's edges either way. The anchors, the
     * constraint between them and its activation (iOS 8) go by selector,
@@ -812,8 +840,50 @@ API_AVAILABLE(ios(13.0), tvos(13.0))
       _renderView.frame            = rootView.bounds;
       _renderView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
    }
+#endif
    [_renderView layoutIfNeeded];
 }
+
+#if TARGET_OS_IOS
+/* Whole device pixels, so the layer is not resampled at a fractional
+ * position or size. Config files are not range checked; clamp here. */
+static CGFloat cocoa_margin_points(float percent, CGFloat extent, CGFloat scale)
+{
+   return round(extent * fminf(fmaxf(percent, 0), 25) / 100 * scale) / scale;
+}
+
+- (void)layoutRenderView
+{
+   CGRect bounds;
+   UIEdgeInsets safe;
+   CGFloat scale, left, right, top, bottom;
+   settings_t *settings = config_get_ptr();
+   CocoaView *cv        = [CocoaView get];
+   if (!_renderView || !settings)
+      return;
+   /* The root view fills the window; the render view keeps clear of
+    * the notch / Dynamic Island, and the screen margins are taken
+    * from what is left */
+   bounds = cv.view.bounds;
+   safe   = [cv renderViewSafeAreaInsets];
+   bounds.origin.x    += safe.left;
+   bounds.origin.y    += safe.top;
+   bounds.size.width  -= safe.left + safe.right;
+   bounds.size.height -= safe.top  + safe.bottom;
+   if (bounds.size.width <= 0 || bounds.size.height <= 0)
+      return;
+   scale  = [_renderView contentScaleFactor];
+   if (scale <= 0)
+      scale = 1;
+   left   = cocoa_margin_points(settings->floats.video_ios_margin_left,   bounds.size.width,  scale);
+   right  = cocoa_margin_points(settings->floats.video_ios_margin_right,  bounds.size.width,  scale);
+   top    = cocoa_margin_points(settings->floats.video_ios_margin_top,    bounds.size.height, scale);
+   bottom = cocoa_margin_points(settings->floats.video_ios_margin_bottom, bounds.size.height, scale);
+   _renderView.frame = CGRectMake(bounds.origin.x + left,
+         bounds.origin.y + top, bounds.size.width - left - right,
+         bounds.size.height - top - bottom);
+}
+#endif
 
 - (apple_view_type_t)viewType { return _vt; }
 
@@ -1165,37 +1235,37 @@ bool cocoa_audio_session_begin_record(unsigned preferred_rate,
    [self processKSCrashReports];
 #endif
 
-   uico_driver_state_t *uico_st     = uico_state_get_ptr();
    rarch_setting_t *appicon_setting = menu_setting_find_enum(MENU_ENUM_LABEL_APPICON_SETTINGS);
-   struct string_list *icons;
-   if (               appicon_setting
-           && uico_st->drv
-           && uico_st->drv->get_app_icons
-           && (icons = uico_st->drv->get_app_icons())
-           && icons->size > 1)
+   uico_driver_state_t *uico_st = uico_state_get_ptr();
+   if (appicon_setting && uico_st->drv && uico_st->drv->has_app_icons
+         && uico_st->drv->has_app_icons())
    {
-      int i;
-      size_t _len    = 0;
-      char *options = NULL;
-      const char *icon_name;
-
-      appicon_setting->default_value.string = icons->elems[0].data;
-      /* need to ask uico_st for this; alternate icons are iOS 10.3 / tvOS 10.2 */
-      icon_name = apple_runtime_available(0, APPLE_RUNTIME_VER(10, 3, 0), APPLE_RUNTIME_VER(10, 2, 0))
-         ? [(NSString *)apple_rt_get_id(application, sel_registerName("alternateIconName"))
-               cStringUsingEncoding:NSUTF8StringEncoding]
+      NSData *names = ui_companion_cocoatouch_icon_names();
+      const char *first = (const char *)names.bytes;
+      const char *end = first + names.length;
+      const char *name;
+      char *options = (char *)malloc(names.length);
+      const char *active = apple_runtime_available(0, APPLE_RUNTIME_VER(10, 3, 0), APPLE_RUNTIME_VER(10, 2, 0))
+         ? [(NSString *)apple_rt_get_id(application, sel_registerName("alternateIconName")) UTF8String]
          : NULL;
-      for (i = 0; i < (int)icons->size; i++)
+
+      appicon_setting->data.string = first;
+      if (options)
+         memcpy(options, first, names.length);
+      for (name = first; name < end; name += strlen(name) + 1)
       {
-         _len += strlen(icons->elems[i].data) + 1;
-         if (string_is_equal(icon_name, icons->elems[i].data))
-            appicon_setting->value.target.string = icons->elems[i].data;
+         if (options && name != first)
+            options[name - first - 1] = '|';
+         if (active && string_is_equal(active, name))
+            strlcpy(appicon_setting->value.target.string, name, appicon_setting->size);
       }
-      options = (char*)calloc(_len, sizeof(char));
-      string_list_join_concat(options, _len, icons, "|");
-      if (appicon_setting->aux.values)
-         free((void*)appicon_setting->aux.values);
-      appicon_setting->aux.values = options;
+      if (options)
+      {
+         if (appicon_setting->free_flags & SD_FREE_FLAG_VALUES)
+            free((void*)appicon_setting->aux.values);
+         appicon_setting->aux.values = options;
+         appicon_setting->free_flags |= SD_FREE_FLAG_VALUES;
+      }
    }
 
 #if TARGET_OS_TV
@@ -1604,83 +1674,71 @@ bool cocoa_audio_session_begin_record(unsigned preferred_rate,
                           defaultRegion:(UIPointerRegion *)defaultRegion API_AVAILABLE(ios(13.4))
 {
    CGPoint location;
+   CGFloat scale;
    if (cocoa_input_mouse_grabbed())
       return nil;
-   location = [apple_platform.renderView convertPoint:[request location] fromView:nil];
+   location = [request location];
+   scale    = [apple_platform.renderView contentScaleFactor];
    cocoa_input_pointer_at(
-         (int16_t)(location.x * [[UIScreen mainScreen] scale]),
-         (int16_t)(location.y * [[UIScreen mainScreen] scale]));
+         (int16_t)(location.x * scale),
+         (int16_t)(location.y * scale));
    return [UIPointerRegion regionWithRect:[apple_platform.renderView bounds] identifier:@"game view"];
 }
 #endif
 
 #pragma mark - UITextFieldDelegate (iOS/tvOS Native Keyboard Support)
 
+static void ios_keyboard_update_line(struct input_keyboard_line *line,
+      const char *text)
+{
+   if (text && line->fixed && line->buffer)
+   {
+      size_t len = strlcpy(line->buffer, text, line->capacity + 1);
+      line->size = len > line->capacity ? line->capacity : len;
+      line->ptr  = line->size;
+      input_driver_keyboard_line_changed();
+   }
+}
+
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string
 {
-   if (textField != self.keyboardTextField || !self.keyboardAllocatedBuffer || !self.keyboardSizePtr)
-      return YES;
-
-   /* Calculate new text */
-   NSString *newText = [textField.text stringByReplacingCharactersInRange:range withString:string];
-
-   /* Update the RetroArch buffer in real-time so the menu can display it */
-   const char *utf8Text = [newText UTF8String];
-   if (utf8Text)
+   struct input_keyboard_line *line = self.keyboardLine;
+   if (textField == self.keyboardTextField && line)
    {
-      size_t newLen;
-      strlcpy(self.keyboardAllocatedBuffer, utf8Text, INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
-      newLen = strlen(self.keyboardAllocatedBuffer);
-      *self.keyboardSizePtr = newLen;
-      /* Keep ptr in sync with size to prevent buffer overrun when appending */
-      if (self.keyboardPtrPtr)
-         *self.keyboardPtrPtr = newLen;
+      NSString *newText = [textField.text stringByReplacingCharactersInRange:range withString:string];
+      ios_keyboard_update_line(line, [newText UTF8String]);
    }
-
    return YES;
+}
+
+- (void)finishKeyboardLine:(BOOL)cancel
+{
+   struct input_keyboard_line *line = self.keyboardLine;
+   if (!line)
+      return;
+
+   /* The callback can dismiss the field and reenter textFieldDidEndEditing. */
+   self.keyboardLine = NULL;
+   if (!line->fixed || !line->buffer)
+      return;
+   if (line->cb)
+      line->cb(line->userdata, cancel ? NULL : line->buffer);
+
+   /* A callback may already have opened another line. */
+   if (!self.keyboardLine && line->fixed)
+      input_driver_keyboard_line_end();
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField
 {
    if (textField == self.keyboardTextField)
    {
-      /* Update buffer with final text before calling callback */
-      if (self.keyboardAllocatedBuffer && self.keyboardSizePtr)
-      {
-         const char *finalText = [textField.text UTF8String];
-         if (finalText)
-         {
-            size_t finalLen;
-            strlcpy(self.keyboardAllocatedBuffer, finalText, INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
-            finalLen = strlen(self.keyboardAllocatedBuffer);
-            *self.keyboardSizePtr = finalLen;
-            if (self.keyboardPtrPtr)
-               *self.keyboardPtrPtr = finalLen;
-         }
-      }
-
-      /* Store callback and buffer before clearing callback reference */
-      void(^callback)(const char *) = self.keyboardCompletionCallback;
-      char *buffer = self.keyboardAllocatedBuffer;
-
-      /* Clear callback to prevent double-invoke, but keep buffer references
-       * since the callback will free the buffer via input_keyboard_line_free() */
-      self.keyboardCompletionCallback = nil;
-
-      /* DON'T dismiss keyboard here - let menu_input_dialog_end() -> ios_keyboard_end() do it
-       * This ensures ios_keyboard_active() returns true when the callback checks it */
-
-      /* Call completion callback with buffer pointer
-       * The callback will call menu_input_dialog_end() which will call ios_keyboard_end() */
-      if (callback && buffer)
-         callback(buffer);
-      /* Clear our references after callback completes */
-      self.keyboardBufferPtr = NULL;
-      self.keyboardSizePtr = NULL;
-      self.keyboardPtrPtr = NULL;
-      self.keyboardAllocatedBuffer = NULL;
-
-      return NO;  /* Return NO to prevent UIKit from processing the return key event further */
+      struct input_keyboard_line *line = self.keyboardLine;
+      if (line)
+         ios_keyboard_update_line(line, [textField.text UTF8String]);
+      /* Leave dismissal to menu_input_dialog_end() in the callback. */
+      [self finishKeyboardLine:NO];
+      return NO;
    }
    return YES;
 }
@@ -1688,28 +1746,7 @@ bool cocoa_audio_session_begin_record(unsigned preferred_rate,
 - (void)textFieldDidEndEditing:(UITextField *)textField
 {
    if (textField == self.keyboardTextField)
-   {
-      /* Only call callback if it wasn't already called (by textFieldShouldReturn) */
-      if (self.keyboardCompletionCallback)
-      {
-         /* User dismissed keyboard without hitting return - treat as cancel */
-         void(^callback)(const char *) = self.keyboardCompletionCallback;
-
-         /* Clear callback to prevent double-invoke, but keep buffer references
-          * since the callback will free the buffer via input_keyboard_line_free() */
-         self.keyboardCompletionCallback = nil;
-
-         /* Call callback with NULL to indicate cancel
-          * The callback will handle cleanup via input_keyboard_line_free() */
-         callback(NULL);
-
-         /* Clear our references after callback completes */
-         self.keyboardBufferPtr = NULL;
-         self.keyboardSizePtr = NULL;
-         self.keyboardPtrPtr = NULL;
-         self.keyboardAllocatedBuffer = NULL;
-      }
-   }
+      [self finishKeyboardLine:YES];
 }
 
 #if !__has_feature(objc_arc)
@@ -1728,7 +1765,6 @@ bool cocoa_audio_session_begin_record(unsigned preferred_rate,
    RARCH_RELEASE(_documentsDirectory);
    RARCH_RELEASE(_bgDate);
    RARCH_RELEASE(_keyboardTextField);
-   RARCH_RELEASE(_keyboardCompletionCallback);
    RARCH_SUPER_DEALLOC();
 }
 #endif
@@ -1742,12 +1778,15 @@ ui_companion_driver_t ui_companion_cocoatouch = {
    NULL, /* iterate */
    ui_companion_cocoatouch_event_command,
    NULL, /* notify_refresh */
+   NULL, /* notify_thumbnails */
+   NULL, /* notify_core_updater_list */
+   NULL, /* notify_core_options */
    NULL, /* msg_queue_push */
    NULL, /* render_messagebox */
    NULL, /* get_main_window */
    NULL, /* log_msg */
    NULL, /* is_active */
-   ui_companion_cocoatouch_get_app_icons,
+   ui_companion_cocoatouch_has_app_icons,
    ui_companion_cocoatouch_set_app_icon,
    ui_companion_cocoatouch_get_app_icon_texture,
    NULL, /* browser_window */
@@ -1758,58 +1797,23 @@ ui_companion_driver_t ui_companion_cocoatouch = {
 };
 
 /* C interface for iOS/tvOS native keyboard support */
-bool ios_keyboard_start(char **buffer_ptr, size_t *size_ptr, size_t *ptr_ptr,
-                       const char *label,
-                       input_keyboard_line_complete_t callback, void *userdata)
+bool ios_keyboard_start(struct input_keyboard_line *line,
+      const char *label, const char *initial_text)
 {
    size_t len;
    RetroArch_iOS *app = [RetroArch_iOS get];
-   if (!app || !app.keyboardTextField || !buffer_ptr || !size_ptr)
+   if (!app || !app.keyboardTextField || !line
+         || !input_keyboard_line_init_native(line, initial_text))
       return false;
 
-   /* Allocate a fixed-size buffer for keyboard input */
-   char *allocated_buffer = (char *)malloc(INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
-   if (!allocated_buffer)
-      return false;
-
-   /* Initialize buffer with existing content if any */
-   if (*buffer_ptr && **buffer_ptr)
-      strlcpy(allocated_buffer, *buffer_ptr, INPUT_NATIVE_KEYBOARD_BUFFER_SIZE);
-   else
-      allocated_buffer[0] = '\0';
-
-   free(*buffer_ptr);
-
-   /* Update the keyboard_line buffer pointer to point to our allocated buffer */
-   *buffer_ptr = allocated_buffer;
-   len = strlen(allocated_buffer);
-   *size_ptr = len;
-   if (ptr_ptr)
-      *ptr_ptr = len;
-
-   /* Store pointers so we can update them as user types */
-   app.keyboardBufferPtr = buffer_ptr;
-   app.keyboardSizePtr = size_ptr;
-   app.keyboardPtrPtr = ptr_ptr;
-   app.keyboardAllocatedBuffer = allocated_buffer;
-
-   /* Set up the text field with initial text from the buffer */
-   app.keyboardTextField.text = (allocated_buffer[0] != '\0') ?
-      [NSString stringWithUTF8String:allocated_buffer] : @"";
+   len = line->size;
+   app.keyboardLine = line;
+   app.keyboardTextField.text = len ?
+      [NSString stringWithUTF8String:line->buffer] : @"";
 
    /* Optionally set placeholder from label */
    if (label)
       app.keyboardTextField.placeholder = [NSString stringWithUTF8String:label];
-
-   /* Store the completion callback */
-   app.keyboardCompletionCallback = ^(const char *text) {
-      if (callback)
-         callback(userdata, text);
-
-      /* Clean up RetroArch's keyboard state, mirroring what the built-in keyboard does */
-      RARCH_LOG("[iOS KB] cleaning up input state\n");
-      input_driver_keyboard_line_end();
-   };
 
    /* Show the keyboard */
    [app.keyboardTextField becomeFirstResponder];
@@ -1830,7 +1834,8 @@ void ios_keyboard_end(void)
    if (app && app.keyboardTextField)
    {
       [app.keyboardTextField resignFirstResponder];
-      app.keyboardCompletionCallback = nil;
+      if (![app.keyboardTextField isFirstResponder])
+         app.keyboardLine = NULL;
 
       /* Reset keyboard state to ensure keys aren't stuck after dialog closes */
       apple_input_keyboard_reset();

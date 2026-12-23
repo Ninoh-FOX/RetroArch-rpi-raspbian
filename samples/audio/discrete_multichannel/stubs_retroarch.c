@@ -169,6 +169,12 @@ void audio_mixer_mix_s16(int16_t *buffer, size_t num_frames,
 {
    (void)buffer; (void)num_frames; (void)gain_override; (void)override;
 }
+void audio_mixer_mix_s16_over(int16_t *dst, const int16_t *base,
+      size_t num_frames, int32_t gain_override, bool override)
+{
+   memcpy(dst, base, num_frames * 2 * sizeof(int16_t));
+   audio_mixer_mix_s16(dst, num_frames, gain_override, override);
+}
 
 void audio_mixer_voice_set_volume(audio_mixer_voice_t *voice, float val)
 {
@@ -234,7 +240,7 @@ void *task_push_audio_mixer_load(const char *path,
 #include "../../../msg_hash.h"
 #include "../../../audio/audio_thread_wrapper.h"
 
-const char *char_list_new_special(enum string_list_type type, void *data)
+const char *char_list_new_special(enum driver_option_type type, void *data)
 {
    (void)type; (void)data;
    return NULL;
@@ -246,11 +252,14 @@ int driver_find_index(const char *label, const char *drv)
    return -1;
 }
 
-bool midi_driver_synth_active(void) { return false; }
+bool test_silent_synth;
+unsigned test_synth_renders;
+bool midi_driver_synth_active(void) { return test_silent_synth; }
 
 bool midi_driver_render_audio(float *out, size_t frames, unsigned rate)
 {
    (void)out; (void)frames; (void)rate;
+   test_synth_renders++;
    return false;
 }
 
@@ -300,6 +309,11 @@ const char *msg_hash_to_str(enum msg_hash_enums msg)
 audio_mixer_sound_t *audio_mixer_load_ac3(void *buffer, size_t size)
 { (void)buffer; (void)size; return NULL; }
 
+/* Its MP4 loader, which carries AC-3 too: the same dispatch */
+audio_mixer_sound_t *audio_mixer_load_m4a_track_avail(void *buffer,
+      size_t size, size_t avail, int track)
+{ (void)buffer; (void)size; (void)avail; (void)track; return NULL; }
+
 /* The platform's audio defaults: audio_driver_device_block_frames()
  * reads the device's transfer granularity from here, and no platform
  * in a harness reports one. */
@@ -325,6 +339,9 @@ bool content_serialize_state_rewind(void *data, size_t size)
    memcpy(data, &test_rewind_core_frame, size);
    return true;
 }
+const void *content_rewind_state_core(const void *state, size_t len,
+      size_t *core_size)
+{ *core_size = len; return state; }
 bool content_deserialize_state(const void *data, size_t size)
 {
    if (!data || size != sizeof(test_rewind_core_frame)) return false;
@@ -371,6 +388,13 @@ bool audio_mixer_voice_clock(audio_mixer_voice_t *voice,
    if (serial) *serial = voice ? 1 : 0;
    return voice != NULL;
 }
+void audio_mixer_sound_set_observer(audio_mixer_sound_t *sound,
+      const audio_mixer_observer_t *observer)
+{
+   (void)sound;
+   if (observer) abort();
+}
+
 void audio_mixer_sound_set_tag(audio_mixer_sound_t *sound, unsigned tag)
 { (void)sound; (void)tag; }
 unsigned audio_mixer_sound_tag(const audio_mixer_sound_t *sound)

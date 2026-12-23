@@ -20,17 +20,21 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-/* rwav -- minimal RIFF WAVE reader.
+/* rwav -- RIFF/RF64/BW64 WAVE reader.
  *
- * What it implements: WAV files holding integer PCM at 8, 16 or 24
- * bits, IEEE float at 32, G.711 a-law or mu-law at 8, or MS or IMA/DVI
+ * What it implements: WAV files holding integer PCM at 8, 16, 24 or 32
+ * bits, IEEE float at 32/64, G.711 a-law or mu-law at 8, or MS or IMA/DVI
  * ADPCM at 4 - any channel count and sample rate.  The RIFF chunk list
  * is walked, so 'fmt ' and 'data' are found wherever they sit and the
- * chunks writers put between them - LIST, fact, cue, JUNK and the rest
+ * unneeded chunks between them - LIST, cue, JUNK and the rest
  * - are stepped over; a fmt chunk longer than 16 bytes is accepted for
  * its standard first 16, and read further where the format states more
  * (a block size and a frame count for the ADPCM pair, and predictor
  * coefficients for the MS one).
+ * RF64/BW64 resolve 64-bit container and first-data sizes from a mandatory
+ * leading ds64 chunk. ADPCM excludes tail padding using a leading fact
+ * count, or RF64 sampleCount when fact is absent or uses the sentinel.
+ * Zero counts are treated as unknown; counts never extend the payload.
  *
  * Three ways in.
  *
@@ -52,8 +56,9 @@
  * rwav_load and the resumable iterator behind it copy the payload
  * whole into a buffer this file owns, in native memory order where
  * that means anything: unsigned bytes for 8-bit, host-endian int16 for
- * 16-bit, host-endian float words for 32-bit, byte order fixed up from
- * the file's little-endian layout on big-endian hosts.  24-bit is
+ * 16-bit, host-endian integer or float words for 32-bit, with byte order
+ * fixed up on big-endian hosts, and host-endian doubles for 64-bit float.
+ * 24-bit is
  * handed over packed as the file stores it, three little-endian bytes
  * a sample, since no host type is that wide; rwav.h carries the
  * accessors.  The companded and coded payloads are copied verbatim and
@@ -65,7 +70,8 @@
  * channels reads as the plain PCM or float it actually holds, and one
  * naming a compressed format reads as that.
  *
- * What it does not implement: writing, and any format not listed above
+ * What it does not implement: writing, multiple data chunks, 64-bit-sized
+ * non-audio chunks, and any format not listed above
  * - which now means the rarer codecs a WAV can nominally carry, GSM
  * and the like, rather than the common compressed ones.  A declared
  * data size larger than the buffer is taken as the buffer's worth
@@ -104,7 +110,8 @@ enum
    ITER_BEGIN,
    ITER_COPY_SAMPLES_8,
    ITER_COPY_SAMPLES_16,
-   ITER_COPY_SAMPLES_32
+   ITER_COPY_SAMPLES_32,
+   ITER_COPY_SAMPLES_64
 };
 
 struct rwav_iterator
@@ -130,17 +137,55 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
    size_t   data_off   = 0;
    size_t   data_size  = 0;
    int      found_data = 0;
+   int      extended;
+   uint64_t extended_data = 0;
+   uint64_t extended_frames = 0;
+   uint64_t frame_limit = 0;
+   uint32_t fact_frames = 0;
+   int      have_fact = 0;
    size_t   blockalign, avail;
    unsigned tag, channels, bits, rate;
 
    if (len < 12)
       return RWAV_ITERATE_ERROR;
-   if (data[0] != 'R' || data[1] != 'I' || data[2] != 'F' || data[3] != 'F')
+   extended = !memcmp(data, "RF64", 4) || !memcmp(data, "BW64", 4);
+   if (!extended && memcmp(data, "RIFF", 4))
       return RWAV_ITERATE_ERROR;
    if (data[8] != 'W' || data[9] != 'A' || data[10] != 'V' || data[11] != 'E')
       return RWAV_ITERATE_ERROR;
 
-   while (off + 8 <= len)
+   if (extended)
+   {
+      uint32_t size, count;
+      uint64_t riff_size;
+      if (len < 48 || memcmp(data + 12, "ds64", 4))
+         return RWAV_ITERATE_ERROR;
+      size = rwav_u32(data + 16);
+      if (size < 28 || (size_t)size > len - 20)
+         return RWAV_ITERATE_ERROR;
+      count = rwav_u32(data + 44);
+      if (count > (size - 28) / 12)
+         return RWAV_ITERATE_ERROR;
+      extended_data = rwav_u64(data + 28);
+      if (!memcmp(data, "RF64", 4))
+         extended_frames = rwav_u64(data + 36); /* BW64 calls this dummy. */
+      off = 20 + (size_t)size;
+      if (size & 1)
+      {
+         if (off == len)
+            return RWAV_ITERATE_ERROR;
+         off++;
+      }
+      riff_size = rwav_u32(data + 4);
+      if (riff_size == 0xFFFFFFFFu)
+         riff_size = rwav_u64(data + 20);
+      if (riff_size < (uint64_t)(off - 8))
+         return RWAV_ITERATE_ERROR;
+      if (riff_size < (uint64_t)(len - 8))
+         len = (size_t)riff_size + 8;
+   }
+
+   while (len - off >= 8)
    {
       uint32_t csize = rwav_u32(data + off + 4);
       size_t   body  = off + 8;
@@ -148,10 +193,16 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
       if (!memcmp(data + off, "data", 4))
       {
          data_off   = body;
-         data_size  = (size_t)csize;
+         if (extended && csize == 0xFFFFFFFFu)
+            data_size = extended_data > (uint64_t)(len - body)
+                  ? len - body : (size_t)extended_data;
+         else
+            data_size = (size_t)csize;
          found_data = 1;
          break;                     /* the payload starts here          */
       }
+      if (extended && csize == 0xFFFFFFFFu)
+         return RWAV_ITERATE_ERROR; /* Non-audio size-table overrides. */
       if (!memcmp(data + off, "fmt ", 4))
       {
          fmt_off  = body;
@@ -159,7 +210,18 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
       }
       if ((size_t)csize > len - body)
          break;                     /* body runs off the end            */
-      off = body + (size_t)csize + (csize & 1);
+      if (!have_fact && csize >= 4 && !memcmp(data + off, "fact", 4))
+      {
+         fact_frames = rwav_u32(data + body);
+         have_fact = 1;
+      }
+      off = body + (size_t)csize;
+      if (csize & 1)
+      {
+         if (off == len)
+            break;
+         off++;
+      }
    }
 
    if (!found_data || !fmt_off || fmt_size < 16 || fmt_size > len - fmt_off)
@@ -217,12 +279,12 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
    {
       case 1:
          out->format = RWAV_FORMAT_PCM;
-         if (bits != 8 && bits != 16 && bits != 24)
+         if (bits != 8 && bits != 16 && bits != 24 && bits != 32)
             return RWAV_ITERATE_ERROR;
          break;
       case 3:
          out->format = RWAV_FORMAT_FLOAT;
-         if (bits != 32)
+         if (bits != 32 && bits != 64)
             return RWAV_ITERATE_ERROR;
          break;
       case 6:
@@ -261,7 +323,7 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
       /* fmt_off is the chunk body: nBlockAlign at 12, and the
        * extension past cbSize at 18, where both layouts state the
        * frames a block holds. */
-      unsigned spb;
+      unsigned spb, max_spb;
       blockalign = (size_t)rwav_u16(data + fmt_off + 12);
       spb        = (fmt_size >= 20)
                  ? (unsigned)rwav_u16(data + fmt_off + 18) : 0;
@@ -284,13 +346,20 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
                   (short)rwav_u16(data + fmt_off + 24 + i * 4);
          }
          out->numcoef = n;
-         if (!spb)
-            spb = (unsigned)((blockalign - 7 * channels) * 2 / channels
-                  + 2);
+         max_spb = (unsigned)((blockalign - 7 * channels) * 2 / channels
+               + 2);
       }
-      else if (!spb)
-         spb = (unsigned)((blockalign - 4 * channels) * 2 / channels + 1);
+      else
+         max_spb = (unsigned)((blockalign - 4 * channels) * 2 / channels
+               + 1);
       if (!spb)
+         spb = max_spb;
+      /* samples-per-block comes from the file, but a coded block can
+       * only hold as many frames as remain after its per-channel
+       * predictor header.  Trusting a larger declaration lets a small
+       * payload expand the frame count enough to wrap callers' output
+       * allocations. */
+      if (!spb || spb > max_spb)
          return RWAV_ITERATE_ERROR;
       out->samplesperblock = spb;
    }
@@ -311,8 +380,25 @@ static enum rwav_state rwav_walk(rwav_t *out, const uint8_t *data,
    out->samplerate    = rate;
    out->subchunk2size = data_size;
    out->blockalign    = (unsigned)blockalign;
-   out->numsamples    = (data_size / blockalign)
-                      * (size_t)out->samplesperblock;
+   avail = data_size / blockalign;
+   if (out->format == RWAV_FORMAT_MS_ADPCM
+         || out->format == RWAV_FORMAT_IMA_ADPCM)
+   {
+      frame_limit = have_fact ? (uint64_t)fact_frames : extended_frames;
+      if (have_fact && fact_frames == 0xFFFFFFFFu && !memcmp(data, "RF64", 4))
+         frame_limit = extended_frames;
+   }
+   /* Compare in blocks before multiplying, so a valid fact limit can
+    * also bound a coded payload whose padded frame count would overflow. */
+   if (frame_limit && frame_limit <= (uint64_t)SIZE_MAX
+         && avail > (size_t)frame_limit / out->samplesperblock)
+      out->numsamples = (size_t)frame_limit;
+   else
+   {
+      if (avail > SIZE_MAX / (size_t)out->samplesperblock)
+         return RWAV_ITERATE_ERROR;
+      out->numsamples = avail * (size_t)out->samplesperblock;
+   }
    out->dataoffset    = data_off;
    out->samples       = NULL;
    return RWAV_ITERATE_DONE;
@@ -348,7 +434,7 @@ void rwav_init(rwav_iterator_t* iter, rwav_t* out, const void *s, size_t len)
  * the payload is allocated, which reads as what it is.
  *
  * Which copy an payload gets follows its format, not its sample
- * width.  Sixteen-bit PCM and 32-bit float are little-endian words
+ * width. Sixteen/32-bit PCM and 32/64-bit float are little-endian words
  * that need assembling into host order; everything else is bytes -
  * eight- and 24-bit PCM the host reads as stored, and the companded
  * and block-coded payloads, which stay coded here and are decoded by
@@ -387,8 +473,10 @@ enum rwav_state rwav_iterate(rwav_iterator_t *iter)
          if (rwav->format == RWAV_FORMAT_PCM
                && rwav->bitspersample == 16)
             iter->step = ITER_COPY_SAMPLES_16;
-         else if (rwav->format == RWAV_FORMAT_FLOAT)
+         else if (rwav->bitspersample == 32)
             iter->step = ITER_COPY_SAMPLES_32;
+         else if (rwav->bitspersample == 64)
+            iter->step = ITER_COPY_SAMPLES_64;
          else
             iter->step = ITER_COPY_SAMPLES_8;
          return RWAV_ITERATE_MORE;
@@ -450,6 +538,25 @@ enum rwav_state rwav_iterate(rwav_iterator_t *iter)
          break;
 #endif
 
+      case ITER_COPY_SAMPLES_64:
+         s = rwav->subchunk2size - iter->i;
+         if (s > RWAV_ITERATE_BUF_SIZE)
+            s = RWAV_ITERATE_BUF_SIZE;
+#ifndef MSB_FIRST
+         memcpy((uint8_t*)rwav->samples + iter->i,
+               iter->data + rwav->dataoffset + iter->i, s & ~(size_t)7);
+         iter->i += s & ~(size_t)7;
+#else
+         while (s >= 8)
+         {
+            uint64_t value = rwav_u64(iter->data + rwav->dataoffset + iter->i);
+            memcpy((uint8_t*)rwav->samples + iter->i, &value, sizeof(value));
+            iter->i += 8;
+            s -= 8;
+         }
+#endif
+         break;
+
       default:
          return RWAV_ITERATE_ERROR;
    }
@@ -495,32 +602,10 @@ void rwav_free(rwav_t *rwav)
  * predictor state that only a block's own preamble establishes.
  */
 
-static short rwav_alaw_to_s16(unsigned char a)
-{
-   int t, seg;
-   a  ^= 0x55;
-   t   = (a & 0x0f) << 4;
-   seg = (a & 0x70) >> 4;
-   if (seg == 0)
-      t += 8;
-   else
-   {
-      t += 0x108;
-      t <<= seg - 1;
-   }
-   return (short)((a & 0x80) ? t : -t);
-}
-
-static short rwav_mulaw_to_s16(unsigned char u)
-{
-   int t;
-   u = (unsigned char)~u;
-   t = (((u & 0x0f) << 3) + 0x84) << ((u & 0x70) >> 4);
-   t -= 0x84;
-   return (short)((u & 0x80) ? (0x84 - (t + 0x84)) : t);
-}
-
-static short rwav_clamp16(int v)
+/* Selects rather than branches, so compilers emit conditional moves:
+ * the ADPCM decoders run it once a sample on a dependency chain, where
+ * a mispredicted branch costs several times the arithmetic. */
+static INLINE short rwav_clamp16(int v)
 {
    if (v >  32767)
       return  32767;
@@ -529,178 +614,184 @@ static short rwav_clamp16(int v)
    return (short)v;
 }
 
-/* IMA step and index tables (IMA ADPCM, ANSI/IEEE). */
-static const short rwav_ima_step[89] = {
-   7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,
-   73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,
-   408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,
-   1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,
-   7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,
-   22385,24623,27086,29794,32767
-};
+/* IMA index table (IMA ADPCM, ANSI/IEEE); the step table is folded
+ * into rwav_ima_diff below. */
 static const signed char rwav_ima_index[16] = {
    -1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8
+};
+/* The signed difference each nibble makes at each step index,
+ * ((2*(nib & 7) + 1) * step) >> 3 negated for the upper eight: the
+ * product, the shift and the sign are a lookup, done once here instead
+ * of once a sample. */
+static const int rwav_ima_diff[89 * 16] = {
+   0,2,4,6,7,9,11,13,0,-2,-4,-6,-7,-9,-11,-13,
+   1,3,5,7,9,11,13,15,-1,-3,-5,-7,-9,-11,-13,-15,
+   1,3,5,7,10,12,14,16,-1,-3,-5,-7,-10,-12,-14,-16,
+   1,3,6,8,11,13,16,18,-1,-3,-6,-8,-11,-13,-16,-18,
+   1,4,6,9,12,15,17,20,-1,-4,-6,-9,-12,-15,-17,-20,
+   1,4,7,10,13,16,19,22,-1,-4,-7,-10,-13,-16,-19,-22,
+   1,4,8,11,14,17,21,24,-1,-4,-8,-11,-14,-17,-21,-24,
+   1,5,8,12,15,19,22,26,-1,-5,-8,-12,-15,-19,-22,-26,
+   2,6,10,14,18,22,26,30,-2,-6,-10,-14,-18,-22,-26,-30,
+   2,6,10,14,19,23,27,31,-2,-6,-10,-14,-19,-23,-27,-31,
+   2,7,11,16,21,26,30,35,-2,-7,-11,-16,-21,-26,-30,-35,
+   2,7,13,18,23,28,34,39,-2,-7,-13,-18,-23,-28,-34,-39,
+   2,8,14,20,25,31,37,43,-2,-8,-14,-20,-25,-31,-37,-43,
+   3,9,15,21,28,34,40,46,-3,-9,-15,-21,-28,-34,-40,-46,
+   3,10,17,24,31,38,45,52,-3,-10,-17,-24,-31,-38,-45,-52,
+   3,11,19,27,34,42,50,58,-3,-11,-19,-27,-34,-42,-50,-58,
+   4,12,21,29,38,46,55,63,-4,-12,-21,-29,-38,-46,-55,-63,
+   4,13,23,32,41,50,60,69,-4,-13,-23,-32,-41,-50,-60,-69,
+   5,15,25,35,46,56,66,76,-5,-15,-25,-35,-46,-56,-66,-76,
+   5,16,28,39,50,61,73,84,-5,-16,-28,-39,-50,-61,-73,-84,
+   6,18,31,43,56,68,81,93,-6,-18,-31,-43,-56,-68,-81,-93,
+   6,20,34,48,61,75,89,103,-6,-20,-34,-48,-61,-75,-89,-103,
+   7,22,37,52,67,82,97,112,-7,-22,-37,-52,-67,-82,-97,-112,
+   8,24,41,57,74,90,107,123,-8,-24,-41,-57,-74,-90,-107,-123,
+   9,27,45,63,82,100,118,136,-9,-27,-45,-63,-82,-100,-118,-136,
+   10,30,50,70,90,110,130,150,-10,-30,-50,-70,-90,-110,-130,-150,
+   11,33,55,77,99,121,143,165,-11,-33,-55,-77,-99,-121,-143,-165,
+   12,36,60,84,109,133,157,181,-12,-36,-60,-84,-109,-133,-157,-181,
+   13,40,66,93,120,147,173,200,-13,-40,-66,-93,-120,-147,-173,-200,
+   14,44,73,103,132,162,191,221,-14,-44,-73,-103,-132,-162,-191,-221,
+   16,48,81,113,146,178,211,243,-16,-48,-81,-113,-146,-178,-211,-243,
+   17,53,89,125,160,196,232,268,-17,-53,-89,-125,-160,-196,-232,-268,
+   19,58,98,137,176,215,255,294,-19,-58,-98,-137,-176,-215,-255,-294,
+   21,64,108,151,194,237,281,324,-21,-64,-108,-151,-194,-237,-281,-324,
+   23,71,118,166,213,261,308,356,-23,-71,-118,-166,-213,-261,-308,-356,
+   26,78,130,182,235,287,339,391,-26,-78,-130,-182,-235,-287,-339,-391,
+   28,86,143,201,258,316,373,431,-28,-86,-143,-201,-258,-316,-373,-431,
+   31,94,158,221,284,347,411,474,-31,-94,-158,-221,-284,-347,-411,-474,
+   34,104,174,244,313,383,453,523,-34,-104,-174,-244,-313,-383,-453,-523,
+   38,115,191,268,345,422,498,575,-38,-115,-191,-268,-345,-422,-498,-575,
+   42,126,210,294,379,463,547,631,-42,-126,-210,-294,-379,-463,-547,-631,
+   46,139,231,324,417,510,602,695,-46,-139,-231,-324,-417,-510,-602,-695,
+   51,153,255,357,459,561,663,765,-51,-153,-255,-357,-459,-561,-663,-765,
+   56,168,280,392,505,617,729,841,-56,-168,-280,-392,-505,-617,-729,-841,
+   61,185,308,432,555,679,802,926,-61,-185,-308,-432,-555,-679,-802,-926,
+   68,204,340,476,612,748,884,1020,-68,-204,-340,-476,-612,-748,-884,-1020,
+   74,224,373,523,672,822,971,1121,-74,-224,-373,-523,-672,-822,-971,-1121,
+   82,246,411,575,740,904,1069,1233,-82,-246,-411,-575,-740,-904,-1069,-1233,
+   90,271,452,633,814,995,1176,1357,-90,-271,-452,-633,-814,-995,-1176,-1357,
+   99,298,497,696,895,1094,1293,1492,-99,-298,-497,-696,-895,-1094,-1293,-1492,
+   109,328,547,766,985,1204,1423,1642,-109,-328,-547,-766,-985,-1204,-1423,-1642,
+   120,361,601,842,1083,1324,1564,1805,-120,-361,-601,-842,-1083,-1324,-1564,-1805,
+   132,397,662,927,1192,1457,1722,1987,-132,-397,-662,-927,-1192,-1457,-1722,-1987,
+   145,437,728,1020,1311,1603,1894,2186,-145,-437,-728,-1020,-1311,-1603,-1894,-2186,
+   160,480,801,1121,1442,1762,2083,2403,-160,-480,-801,-1121,-1442,-1762,-2083,-2403,
+   176,529,881,1234,1587,1940,2292,2645,-176,-529,-881,-1234,-1587,-1940,-2292,-2645,
+   194,582,970,1358,1746,2134,2522,2910,-194,-582,-970,-1358,-1746,-2134,-2522,-2910,
+   213,640,1066,1493,1920,2347,2773,3200,-213,-640,-1066,-1493,-1920,-2347,-2773,-3200,
+   234,704,1173,1643,2112,2582,3051,3521,-234,-704,-1173,-1643,-2112,-2582,-3051,-3521,
+   258,774,1291,1807,2324,2840,3357,3873,-258,-774,-1291,-1807,-2324,-2840,-3357,-3873,
+   284,852,1420,1988,2556,3124,3692,4260,-284,-852,-1420,-1988,-2556,-3124,-3692,-4260,
+   312,937,1561,2186,2811,3436,4060,4685,-312,-937,-1561,-2186,-2811,-3436,-4060,-4685,
+   343,1030,1718,2405,3092,3779,4467,5154,-343,-1030,-1718,-2405,-3092,-3779,-4467,-5154,
+   378,1134,1890,2646,3402,4158,4914,5670,-378,-1134,-1890,-2646,-3402,-4158,-4914,-5670,
+   415,1247,2079,2911,3742,4574,5406,6238,-415,-1247,-2079,-2911,-3742,-4574,-5406,-6238,
+   457,1372,2287,3202,4117,5032,5947,6862,-457,-1372,-2287,-3202,-4117,-5032,-5947,-6862,
+   503,1509,2516,3522,4529,5535,6542,7548,-503,-1509,-2516,-3522,-4529,-5535,-6542,-7548,
+   553,1660,2767,3874,4981,6088,7195,8302,-553,-1660,-2767,-3874,-4981,-6088,-7195,-8302,
+   608,1826,3044,4262,5479,6697,7915,9133,-608,-1826,-3044,-4262,-5479,-6697,-7915,-9133,
+   669,2009,3348,4688,6027,7367,8706,10046,-669,-2009,-3348,-4688,-6027,-7367,-8706,-10046,
+   736,2210,3683,5157,6630,8104,9577,11051,-736,-2210,-3683,-5157,-6630,-8104,-9577,-11051,
+   810,2431,4052,5673,7294,8915,10536,12157,-810,-2431,-4052,-5673,-7294,-8915,-10536,-12157,
+   891,2674,4457,6240,8023,9806,11589,13372,-891,-2674,-4457,-6240,-8023,-9806,-11589,-13372,
+   980,2941,4903,6864,8825,10786,12748,14709,-980,-2941,-4903,-6864,-8825,-10786,-12748,-14709,
+   1078,3236,5393,7551,9708,11866,14023,16181,-1078,-3236,-5393,-7551,-9708,-11866,-14023,-16181,
+   1186,3559,5933,8306,10679,13052,15426,17799,-1186,-3559,-5933,-8306,-10679,-13052,-15426,-17799,
+   1305,3915,6526,9136,11747,14357,16968,19578,-1305,-3915,-6526,-9136,-11747,-14357,-16968,-19578,
+   1435,4307,7179,10051,12922,15794,18666,21538,-1435,-4307,-7179,-10051,-12922,-15794,-18666,-21538,
+   1579,4738,7896,11055,14214,17373,20531,23690,-1579,-4738,-7896,-11055,-14214,-17373,-20531,-23690,
+   1737,5212,8686,12161,15636,19111,22585,26060,-1737,-5212,-8686,-12161,-15636,-19111,-22585,-26060,
+   1911,5733,9555,13377,17200,21022,24844,28666,-1911,-5733,-9555,-13377,-17200,-21022,-24844,-28666,
+   2102,6306,10511,14715,18920,23124,27329,31533,-2102,-6306,-10511,-14715,-18920,-23124,-27329,-31533,
+   2312,6937,11562,16187,20812,25437,30062,34687,-2312,-6937,-11562,-16187,-20812,-25437,-30062,-34687,
+   2543,7631,12718,17806,22893,27981,33068,38156,-2543,-7631,-12718,-17806,-22893,-27981,-33068,-38156,
+   2798,8394,13990,19586,25183,30779,36375,41971,-2798,-8394,-13990,-19586,-25183,-30779,-36375,-41971,
+   3077,9233,15389,21545,27700,33856,40012,46168,-3077,-9233,-15389,-21545,-27700,-33856,-40012,-46168,
+   3385,10157,16928,23700,30471,37243,44014,50786,-3385,-10157,-16928,-23700,-30471,-37243,-44014,-50786,
+   3724,11172,18621,26069,33518,40966,48415,55863,-3724,-11172,-18621,-26069,-33518,-40966,-48415,-55863,
+   4095,12287,20479,28671,36862,45054,53246,61438,-4095,-12287,-20479,-28671,-36862,-45054,-53246,-61438
 };
 /* MS ADPCM adaptation table, and the coefficients a file may omit. */
 static const short rwav_ms_adapt[16] = {
    230,230,230,230,307,409,512,614,768,614,512,409,307,230,230,230
 };
 
-/* Decode one block into 'out', which must hold samplesperblock frames.
- * Returns frames produced, 0 on a malformed block. */
-/* Emit only the frames in [first, first + count) of the block, written
- * to @out relative to @first.  A block must still be decoded from its
- * start - the predictor state is what the samples continue from - but
- * nothing before @first has to be *stored*, so a window landing inside
- * a block needs no scratch buffer to be trimmed afterwards. */
-#define RWAV_PUT(idx, chan, v)                                          \
-   do {                                                                 \
-      unsigned rwav__i = (unsigned)(idx);                               \
-      if (rwav__i >= first && rwav__i - first < count)                   \
-         out[(rwav__i - first) * ch + (chan)] = (short)(v);              \
-   } while (0)
-
-static unsigned rwav_decode_block(const rwav_t *wav, const unsigned char *b,
-      size_t blen, unsigned first, unsigned count, short *out)
+/* MS ADPCM's step, kept inside an int.  The file states each block's
+ * opening delta, and a run of large nibbles grows it by 768/256 a
+ * sample without bound, so a crafted block overflows the multiply
+ * within a few dozen samples; the cap is the largest delta that the
+ * next adaptation and the nibble times delta (at most 8x) still hold,
+ * as reference decoders cap it.  No real encoder gets near it: past
+ * 32767 every sample already clamps. */
+#define RWAV_MS_DELTA_MAX (0x7FFFFFFF / 768)
+static int rwav_ms_adapt_delta(int nib, int delta)
 {
-   unsigned ch  = wav->numchannels;
-   unsigned spb = wav->samplesperblock;
-   unsigned c, i;
-   unsigned end;
-
-   if (wav->format == RWAV_FORMAT_IMA_ADPCM)
-   {
-      int pred[16], idx[16];
-      unsigned need = 4 * ch;
-      if (ch > 16 || blen < need)
-         return 0;
-      for (c = 0; c < ch; c++)
-      {
-         pred[c] = (short)rwav_u16(b + c * 4);
-         idx[c]  = b[c * 4 + 2];
-         if (idx[c] > 88)
-            idx[c] = 88;
-         RWAV_PUT(0, c, pred[c]);
-      }
-      /* After the preamble the nibbles come in eight-sample runs per
-       * channel: four bytes of one channel, then four of the next. */
-      i = 1;
-      {
-         size_t off = need;
-         while (i < spb && off + 4 * ch <= blen)
-         {
-            for (c = 0; c < ch; c++)
-            {
-               unsigned k;
-               for (k = 0; k < 8; k++)
-               {
-                  unsigned nib = (k & 1)
-                        ? (b[off + c * 4 + (k >> 1)] >> 4)
-                        : (b[off + c * 4 + (k >> 1)] & 0x0f);
-                  /* ((2*delta + 1) * step) >> 3, not the
-                   * shift-and-accumulate form.  The two disagree
-                   * once the step is small enough for the shifts to
-                   * truncate - step 7 gives 1 against 2 - and this
-                   * is the one every reference decoder uses. */
-                  int step  = rwav_ima_step[idx[c]];
-                  int delta = (int)(nib & 7);
-                  int diff  = ((2 * delta + 1) * step) >> 3;
-                  if (nib & 8)
-                     diff = -diff;
-                  pred[c] = rwav_clamp16(pred[c] + diff);
-                  idx[c] += rwav_ima_index[nib];
-                  if (idx[c] < 0)  idx[c] = 0;
-                  if (idx[c] > 88) idx[c] = 88;
-                  if (i + k < spb)
-                     RWAV_PUT(i + k, c, pred[c]);
-               }
-            }
-            off += 4 * ch;
-            i   += 8;
-         }
-      }
-      end = (spb < first + count) ? spb : first + count;
-      return (end > first) ? end - first : 0;
-   }
-
-   /* MS ADPCM: each channel states a coefficient index, a delta and
-    * two priming samples, and the nibbles follow interleaved. */
-   {
-      int co1[16], co2[16], delta[16], s1[16], s2[16];
-      unsigned need = 7 * ch;
-      size_t   off;
-      if (ch > 16 || blen < need || spb < 2)
-         return 0;
-      for (c = 0; c < ch; c++)
-      {
-         unsigned pi = b[c];
-         if (pi >= wav->numcoef)
-            return 0;
-         co1[c] = wav->coef[pi][0];
-         co2[c] = wav->coef[pi][1];
-      }
-      for (c = 0; c < ch; c++)
-         delta[c] = (short)rwav_u16(b + ch + c * 2);
-      for (c = 0; c < ch; c++)
-         s1[c] = (short)rwav_u16(b + ch * 3 + c * 2);
-      for (c = 0; c < ch; c++)
-         s2[c] = (short)rwav_u16(b + ch * 5 + c * 2);
-      for (c = 0; c < ch; c++)
-      {
-         RWAV_PUT(0, c, s2[c]);
-         RWAV_PUT(1, c, s1[c]);
-      }
-      off = need;
-      i   = 2;
-      while (i < spb && off < blen)
-      {
-         for (c = 0; c < ch && i < spb; c++)
-         {
-            unsigned byte = b[off];
-            int      nib  = (c & 1) ? (byte & 0x0f) : (byte >> 4);
-            int      sn   = (nib & 8) ? nib - 16 : nib;
-            int      p    = (s1[c] * co1[c] + s2[c] * co2[c]) / 256
-                          + sn * delta[c];
-            p        = rwav_clamp16(p);
-            s2[c]    = s1[c];
-            s1[c]    = p;
-            delta[c] = (rwav_ms_adapt[nib] * delta[c]) / 256;
-            if (delta[c] < 16)
-               delta[c] = 16;
-            RWAV_PUT(i, c, p);
-            if (c & 1)
-               off++;
-            if (c == ch - 1)
-               i++;
-         }
-         if (ch == 1)
-         {
-            /* one channel packs two samples per byte */
-            if (i < spb)
-            {
-               unsigned byte = b[off];
-               int nib = byte & 0x0f;
-               int sn  = (nib & 8) ? nib - 16 : nib;
-               int p   = (s1[0] * co1[0] + s2[0] * co2[0]) / 256
-                       + sn * delta[0];
-               p        = rwav_clamp16(p);
-               s2[0]    = s1[0];
-               s1[0]    = p;
-               delta[0] = (rwav_ms_adapt[nib] * delta[0]) / 256;
-               if (delta[0] < 16)
-                  delta[0] = 16;
-               RWAV_PUT(i, 0, p);
-               i++;
-            }
-            off++;
-         }
-      }
-      end = (spb < first + count) ? spb : first + count;
-      return (end > first) ? end - first : 0;
-   }
+   if (delta > RWAV_MS_DELTA_MAX)
+      delta = RWAV_MS_DELTA_MAX;
+   delta = (rwav_ms_adapt[nib] * delta) / 256;
+   return (delta < 16) ? 16 : delta;
 }
 
-#undef RWAV_PUT
+/* The prediction from the two previous samples.  Samples are 16-bit
+ * but the coefficients are the file's, so two products at -32768 each
+ * sum to 2^31: summed wide, then divided as before. */
+static int rwav_ms_predict(int s1, int co1, int s2, int co2)
+{
+   return (int)(((int64_t)s1 * co1 + (int64_t)s2 * co2) / 256);
+}
+
+/* MS ADPCM preamble: per channel a coefficient index, then per channel
+ * the step, the newer and the older priming sample, so each field is
+ * a run of all channels.  Returns 0 when a coefficient index is out of
+ * range. */
+static int rwav_ms_preamble(const rwav_t *wav, const unsigned char *b,
+      unsigned ch, unsigned c, int *co1, int *co2, int *delta,
+      int *s1, int *s2)
+{
+   unsigned pi = b[c];
+   if (pi >= wav->numcoef)
+      return 0;
+   *co1   = wav->coef[pi][0];
+   *co2   = wav->coef[pi][1];
+   *delta = (short)rwav_u16(b + ch + c * 2);
+   *s1    = (short)rwav_u16(b + ch * 3 + c * 2);
+   *s2    = (short)rwav_u16(b + ch * 5 + c * 2);
+   return 1;
+}
+
+/* Specialise only the destination and final store. Keep predictors
+ * integer in both versions, with no format branch inside the loop. */
+#define RWAV_FN(name) name##_s16
+#define RWAV_SAMPLE short
+#define RWAV_VALUE(x) ((short)(x))
+#include "rwav_adpcm.inc"
+#undef RWAV_FN
+#undef RWAV_SAMPLE
+#undef RWAV_VALUE
+
+#define RWAV_FN(name) name##_f32
+#define RWAV_SAMPLE float
+#define RWAV_VALUE(x) ((float)(x) * (1.0f / 32768.0f))
+#include "rwav_adpcm.inc"
+#undef RWAV_FN
+#undef RWAV_SAMPLE
+#undef RWAV_VALUE
+
+size_t rwav_decode_adpcm_f32(const rwav_t *wav, const void *base,
+      size_t frame, size_t frames, float *out)
+{
+   if (!wav || !base || !out || frame >= wav->numsamples
+         || (wav->format != RWAV_FORMAT_MS_ADPCM
+          && wav->format != RWAV_FORMAT_IMA_ADPCM))
+      return 0;
+   if (frames > wav->numsamples - frame)
+      frames = wav->numsamples - frame;
+   return rwav_adpcm_f32(wav, (const unsigned char*)base + wav->dataoffset,
+         frame, frames, out);
+}
 
 size_t rwav_decode_s16(const rwav_t *wav, const void *base, size_t frame,
       size_t frames, short *out)
@@ -741,28 +832,7 @@ size_t rwav_decode_s16(const rwav_t *wav, const void *base, size_t frame,
    if (   wav->format == RWAV_FORMAT_MS_ADPCM
        || wav->format == RWAV_FORMAT_IMA_ADPCM)
    {
-      /* Start at the block holding 'frame' and step forward within
-       * it: a block restates its own predictor, so nothing before it
-       * has to be decoded. */
-      unsigned spb = wav->samplesperblock;
-      while (done < frames)
-      {
-         size_t   f      = frame + done;
-         size_t   bidx   = f / spb;
-         unsigned within = (unsigned)(f % spb);
-         size_t   boff   = bidx * wav->blockalign;
-         unsigned got, take;
-         if (boff + wav->blockalign > wav->subchunk2size)
-            break;
-         take = (frames - done > (size_t)spb)
-            ? spb : (unsigned)(frames - done);
-         got  = rwav_decode_block(wav, d + boff, wav->blockalign,
-               within, take, out + done * ch);
-         if (!got)
-            break;
-         done += got;
-      }
-      return done;
+      return rwav_adpcm_s16(wav, d, frame, frames, out);
    }
 
    for (done = 0; done < frames; done++)
@@ -781,7 +851,13 @@ size_t rwav_decode_s16(const rwav_t *wav, const void *base, size_t frame,
                break;
             case RWAV_FORMAT_FLOAT:
             {
-               float v = rwav_f32(p + c * 4) * 32768.0f;
+               float v;
+               if (wav->bitspersample == 64)
+               {
+                  out[done * ch + c] = rwav_f64_to_s16(p + c * 8);
+                  break;
+               }
+               v = rwav_f32(p + c * 4) * 32768.0f;
                out[done * ch + c] = rwav_clamp16(
                      (int)(v >= 0.0f ? v + 0.5f : v - 0.5f));
                break;
@@ -797,6 +873,8 @@ size_t rwav_decode_s16(const rwav_t *wav, const void *base, size_t frame,
                         (short)(((int)p[c] - 128) * 256);
                else if (wav->bitspersample == 24)
                   out[done * ch + c] = rwav_s24_to_s16(p + c * 3);
+               else if (wav->bitspersample == 32)
+                  out[done * ch + c] = rwav_s32_to_s16(p + c * 4);
                else
                   out[done * ch + c] = rwav_s16(p + c * 2);
                break;

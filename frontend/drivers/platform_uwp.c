@@ -24,7 +24,7 @@
 #include <boolean.h>
 #include <compat/strl.h>
 #include <dynamic/dylib.h>
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #include <file/file_path.h>
 #include <string/stdstring.h>
 
@@ -190,7 +190,7 @@ static int frontend_uwp_parse_drive_list(void *data, bool load_content)
 #ifdef HAVE_MENU
    int i;
    char home_dir[DIR_MAX_LENGTH];
-   file_list_t            *list = (file_list_t*)data;
+   menu_rows_t            *list = (menu_rows_t*)data;
    enum msg_hash_enums enum_idx = load_content ?
          MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR :
          MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -323,6 +323,13 @@ static enum rarch_display_type frontend_uwp_get_display_type(void)
    return RARCH_DISPLAY_WIN32;
 }
 
+#ifdef HAVE_DYNAMIC
+static const char *frontend_uwp_core_name(bool salamander)
+{
+   return salamander ? NULL : "dll";
+}
+#endif
+
 frontend_ctx_driver_t frontend_ctx_uwp = {
    frontend_uwp_env_get,           /* env_get */
    frontend_uwp_init,              /* init    */
@@ -354,5 +361,10 @@ frontend_ctx_driver_t frontend_ctx_uwp = {
    NULL,                            /* set_gamemode        */
    frontend_uwp_get_display_type,
    "uwp",                           /* ident               */
-   NULL                             /* get_video_driver    */
+   NULL,                             /* get_video_driver    */
+   NULL, /* root_in_drive_list */
+   NULL, /* set_power_plan */
+#ifdef HAVE_DYNAMIC
+   frontend_uwp_core_name
+#endif
 };

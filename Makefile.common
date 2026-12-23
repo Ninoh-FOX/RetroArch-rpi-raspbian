@@ -131,7 +131,8 @@ ifneq ($(findstring Darwin,$(OS)),)
    OSX := 1
    # IOKit for the power-source query in platform_darwin.m, which every
    # macOS build makes; the HID driver adds nothing beyond it.
-   LIBS += -framework AppKit -framework IOKit
+   # CoreFoundation for the app bundle lookup in core_signature_io.c.
+   LIBS += -framework AppKit -framework IOKit -framework CoreFoundation
    ARCHFLAGS=
    MINVERFLAGS=
    ifeq ($(shell uname -p),arm)
@@ -242,8 +243,13 @@ ifeq ($(HAVE_RMP3), 1)
 endif
 
 OBJ += frontend/frontend_driver.o \
+       frontend/clipboard.o \
+       frontend/drivers/clipboard_desktop.o \
        retroarch.o \
        runloop.o \
+       core_instance.o \
+       core_session.o \
+       calendar_time.o \
        ui/ui_companion_driver.o \
        camera/camera_driver.o \
        record/record_driver.o \
@@ -277,6 +283,7 @@ OBJ += \
        tasks/task_content_prefetch.o \
        tasks/task_image.o \
        tasks/task_playlist_manager.o \
+       tasks/task_pl_thumbnail_match.o \
        tasks/task_core_backup.o \
        $(LIBRETRO_COMM_DIR)/encodings/encoding_utf.o \
        $(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.o \
@@ -290,8 +297,9 @@ endif
 OBJ += \
        $(LIBRETRO_COMM_DIR)/compat/fopen_utf8.o \
        $(LIBRETRO_COMM_DIR)/compat/compat_strldup.o \
-       $(LIBRETRO_COMM_DIR)/lists/file_list.o \
+       menu/menu_rows.o \
        $(LIBRETRO_COMM_DIR)/lists/dir_list.o \
+       $(LIBRETRO_COMM_DIR)/lists/retro_msort.o \
        $(LIBRETRO_COMM_DIR)/file/retro_dirent.o \
        $(LIBRETRO_COMM_DIR)/file/file_watch.o \
        $(LIBRETRO_COMM_DIR)/streams/stdin_stream.o \
@@ -316,7 +324,6 @@ OBJ += \
 
 OBJ += \
        $(LIBRETRO_COMM_DIR)/lists/linked_list.o \
-       $(LIBRETRO_COMM_DIR)/lists/nested_list.o \
        $(LIBRETRO_COMM_DIR)/queues/generic_queue.o
 
 OBJ += \
@@ -328,8 +335,6 @@ OBJ += \
        audio/audio_upmix.o \
        audio/audio_stretch.o \
        audio/audio_speed_lpf.o \
-       audio/audio_pipeline_stretch.o \
-       audio/audio_binaural.o \
        input/input_driver.o \
        input/input_driver_choice.o \
        input/input_overlay_textures.o \
@@ -339,16 +344,19 @@ OBJ += \
        gfx/video_driver.o \
        gfx/common/video_mode_select.o \
        gfx/video_views.o \
+       gfx/video_session_hw.o \
+       gfx/video_session_vulkan.o \
+       gfx/video_screen_prefs.o \
        gfx/gfx_display.o \
        gfx/gfx_animation.o \
        gfx/gfx_instrument.o \
        gfx/gfx_surface.o \
-       gfx/gfx_surface_player.o \
+       gfx/video_screen_images.o \
+       gfx/video_screen_shaders.o \
        gfx/gfx_thumbnail.o \
-       gfx/gfx_media_controls.o \
-       gfx/gfx_media_display.o \
-       gfx/gfx_media_player.o \
-       gfx/gfx_media_cpu.o \
+       gfx/gfx_thumbnail_match.o \
+       gfx/gfx_thumbnail_results.o \
+       gfx/gfx_media.o \
        gfx/gfx_anim_preview.o \
        configuration.o \
        $(LIBRETRO_COMM_DIR)/dynamic/dylib.o \
@@ -392,6 +400,28 @@ OBJ += \
        $(LIBRETRO_COMM_DIR)/file/config_file_userdata.o \
        runtime_file.o \
        disk_index_file.o
+
+# Core signatures: libretro's keys, the trust store and its warning.
+# HAVE_CORE_LOAD_CHECK adds the check at every core load.
+ifeq ($(HAVE_DYNAMIC), 1)
+   ifeq ($(HAVE_CRYPTO), 1)
+      ifeq ($(HAVE_CORE_SIGNATURES), 1)
+         DEFINES += -DHAVE_CORE_SIGNATURES
+         OBJ     += core_signature.o \
+                    core_signature_io.o \
+                    core_trust_runtime.o \
+                    core_install_check.o
+         ifeq ($(HAVE_CORE_LOAD_CHECK), 1)
+            DEFINES += -DHAVE_CORE_LOAD_CHECK
+            OBJ     += core_load_check.o \
+                       core_load_file.o
+         endif
+         ifeq ($(HAVE_CORE_SIGNING_TEST_KEY), 1)
+            DEFINES += -DHAVE_CORE_SIGNING_TEST_KEY
+         endif
+      endif
+   endif
+endif
 
 ifeq ($(HAVE_SCREENSHOTS), 1)
    DEFINES += -DHAVE_SCREENSHOTS
@@ -437,6 +467,7 @@ OBJ += \
        playlist.o \
        $(LIBRETRO_COMM_DIR)/features/features_cpu.o \
        $(LIBRETRO_COMM_DIR)/memory/mem_stats.o \
+       $(LIBRETRO_COMM_DIR)/memory/memdesc.o \
        $(LIBRETRO_COMM_DIR)/memory/mempool.o \
        verbosity.o \
        $(LIBRETRO_COMM_DIR)/playlists/label_sanitization.o \
@@ -478,6 +509,12 @@ ifeq ($(HAVE_AUDIOMIXER), 1)
    OBJ += tasks/task_audio_mixer.o \
           $(LIBRETRO_COMM_DIR)/audio/audio_mix.o \
           $(LIBRETRO_COMM_DIR)/audio/audio_mixer.o
+   ifeq ($(HAVE_MENU), 1)
+      OBJ += gfx/gfx_music_visualizer.o gfx/gfx_music_player.o gfx/gfx_music_gpu.o
+      ifneq ($(HAVE_STATIC_AUDIO_FILTERS), 1)
+         OBJ += $(LIBRETRO_COMM_DIR)/audio/dsp_filters/fft/fft.o
+      endif
+   endif
 endif
 
 ifeq ($(HAVE_BSV_MOVIE), 1)
@@ -504,6 +541,18 @@ ifeq ($(HAVE_RUNAHEAD), 1)
    OBJ     += runahead.o
 endif
 
+ifeq ($(HAVE_LINK), 1)
+   DEFINES += -DHAVE_LINK
+   OBJ     += $(LIBRETRO_COMM_DIR)/libco/libco.o \
+              $(LIBRETRO_COMM_DIR)/link/link_bus.o \
+              $(LIBRETRO_COMM_DIR)/link/link_sched.o \
+              core_session_bus.o
+   # libco's aarch64.c falls back to memalign(), which macOS lacks
+   ifeq ($(findstring Win32,$(OS)),)
+      $(OBJDIR)/$(LIBRETRO_COMM_DIR)/libco/libco.o: DEFINES += -DHAVE_POSIX_MEMALIGN=1
+   endif
+endif
+
 ifeq ($(HAVE_CC_RESAMPLER), 1)
    DEFINES += -DHAVE_CC_RESAMPLER
    OBJ += audio/drivers_resampler/cc_resampler.o
@@ -528,13 +577,22 @@ ifneq ($(HAVE_STRL), 1)
    OBJ += $(LIBRETRO_COMM_DIR)/compat/compat_strl.o
 endif
 
-OBJ += $(LIBRETRO_COMM_DIR)/formats/image_texture.o \
+OBJ += $(LIBRETRO_COMM_DIR)/formats/image_texture.o $(LIBRETRO_COMM_DIR)/streams/image_texture_file.o \
        $(LIBRETRO_COMM_DIR)/formats/image_texture_scale.o \
        $(LIBRETRO_COMM_DIR)/formats/image_texture_set.o \
        $(LIBRETRO_COMM_DIR)/formats/image/image_yuv_blit.o
 
 ifeq ($(HAVE_IMAGEVIEWER), 1)
    OBJ += cores/libretro-imageviewer/image_core.o
+endif
+ifneq ($(filter 1,$(HAVE_MENU) $(HAVE_IMAGEVIEWER)),)
+   HAVE_RPDF ?= 1
+   DEFINES += -DHAVE_RPDF=$(HAVE_RPDF)
+endif
+ifeq ($(HAVE_RPDF), 1)
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/jbig2/rjbig2.o
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/jpeg2000/rjp2.o
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/pdf/rpdf.o
 endif
 
 ifeq ($(HAVE_D3D9), 1)
@@ -600,12 +658,22 @@ endif
 
 # LibretroDB
 
+ifeq ($(HAVE_LIBRETRODB)$(HAVE_NETWORKING),11)
+   DEFINES += -DHAVE_ZIP_ASSETS
+   OBJ += $(LIBRETRO_COMM_DIR)/file/archive_mount.o
+endif
+
 ifeq ($(HAVE_LIBRETRODB), 1)
    OBJ += libretro-db/bintree.o \
           libretro-db/libretrodb.o \
           libretro-db/query.o \
           database_info.o \
-          tasks/task_database_cue.o
+          tasks/task_database_cue.o \
+          $(LIBRETRO_COMM_DIR)/formats/ciso/ciso.o \
+          $(LIBRETRO_COMM_DIR)/formats/xdvdfs/xdvdfs.o \
+          $(LIBRETRO_COMM_DIR)/formats/zar/zar.o \
+          $(LIBRETRO_COMM_DIR)/formats/wux/wux.o \
+          $(LIBRETRO_COMM_DIR)/formats/zip/rzip_archive.o
 
    ifeq ($(HAVE_MENU), 1)
       OBJ += menu/menu_explore.o \
@@ -629,6 +697,9 @@ endif
 ifeq ($(HAVE_RETROSSL), 1)
    HAVE_SSL = 1
    DEFINES += -DHAVE_SSL -DHAVE_RETROSSL
+   ifeq ($(HAVE_SYSTEM_CA), 1)
+      DEFINES += -DHAVE_SYSTEM_CA
+   endif
 else ifeq ($(HAVE_BEARSSL), 1)
    HAVE_SSL = 1
    DEFINES += -DHAVE_SSL -DHAVE_BEARSSL
@@ -663,6 +734,9 @@ ifeq ($(HAVE_STDIN_CMD), 1)
 endif
 
 ifeq ($(HAVE_EMSCRIPTEN), 1)
+   ifeq ($(HAVE_MICROPHONE), 1)
+      OBJ += audio/drivers/web_microphone.o
+   endif
    OBJ += frontend/drivers/platform_emscripten.o \
           input/drivers/rwebinput_input.o \
           input/drivers_joypad/rwebpad_joypad.o \
@@ -820,9 +894,9 @@ ifeq ($(HAVE_OSS_LIB), 1)
 endif
 
 ifeq ($(HAVE_RSOUND), 1)
-   OBJ += audio/drivers/rsound.o
+   OBJ += audio/librsound.o \
+          audio/drivers/rsound.o
    DEF_FLAGS += $(RSOUND_CFLAGS)
-   LIBS += $(RSOUND_LIBS)
 endif
 
 ifeq ($(HAVE_DSOUND), 1)
@@ -901,6 +975,13 @@ OBJ += $(LIBRETRO_COMM_DIR)/audio/conversion/s16_to_float.o \
        $(LIBRETRO_COMM_DIR)/audio/conversion/mono_to_stereo_float.o \
        $(LIBRETRO_COMM_DIR)/audio/conversion/stereo_to_mono_float.o \
 
+ifeq ($(HAVE_RWMA),1)
+DEFINES += -DHAVE_RWMA
+OBJ += $(LIBRETRO_COMM_DIR)/formats/wma/rwma_pro.o \
+       $(LIBRETRO_COMM_DIR)/formats/wma/rwma_standard.o \
+       $(LIBRETRO_COMM_DIR)/formats/wma/rwma_stream.o
+endif
+
 # AC-3: the frame layer, decoder and encoder from ATSC A/52 and the
 # IEC 61937 burst framing, no dependencies. The decoder is an arm of
 # audio_transfer (an .ac3 file in the mixer); the encoder and the
@@ -921,9 +1002,11 @@ DEFINES += -DHAVE_RLPCM -DHAVE_RDTS
 OBJ += $(LIBRETRO_COMM_DIR)/formats/lpcm/rlpcm.o \
        $(LIBRETRO_COMM_DIR)/formats/dts/rdts.o
 
-# The bitstream source: where a stream that arrived already coded
-# plugs into the output path, which the PCM pipeline has no place for.
-OBJ += audio/audio_bitstream.o
+# The larger GPL core decoder/codebooks are optional on small-memory targets.
+ifeq ($(HAVE_RDTS_DECODER), 1)
+DEFINES += -DHAVE_RDTS_DECODER
+OBJ += $(LIBRETRO_COMM_DIR)/formats/dts/rdts_decode.o
+endif
 
 ifeq ($(HAVE_RWAV), 1)
 DEFINES += -DHAVE_RWAV
@@ -963,11 +1046,16 @@ ifeq ($(HW_CONTEXT_MENU_DRIVERS), 1)
    ifeq ($(HAVE_OZONE),)
       HAVE_OZONE = 1
    endif
+
+   ifeq ($(HAVE_PIX16),)
+      HAVE_PIX16 = 1
+   endif
 else
    HAVE_RGUI        ?= 0
    HAVE_MATERIALUI  ?= 0
    HAVE_XMB         ?= 0
    HAVE_OZONE       ?= 0
+   HAVE_PIX16       ?= 0
 endif
 
 ifeq ($(HAVE_MENU), 1)
@@ -982,6 +1070,17 @@ ifeq ($(HAVE_MENU), 1)
       OBJ += menu/drivers/rgui.o \
              menu/drivers/rgui_bitmapfont.o
       DEFINES += -DHAVE_RGUI
+   endif
+
+   ifeq ($(HAVE_PIX16), 1)
+      OBJ += menu/drivers/pix16.o
+      DEFINES += -DHAVE_PIX16
+      # pix16 draws characters past ASCII with RGUI's bitmap fonts
+      ifeq ($(HAVE_LANGEXTRA), 1)
+         ifneq ($(HAVE_RGUI), 1)
+            OBJ += menu/drivers/rgui_bitmapfont.o
+         endif
+      endif
    endif
 
    ifeq ($(HAVE_MATERIALUI), 1)
@@ -1060,14 +1159,13 @@ endif
 ifeq ($(HAVE_MENU_COMMON), 1)
    OBJ += menu/menu_setting.o \
           menu/menu_driver.o \
+          menu/menu_timedate.o \
           menu/menu_media_controls.o \
           gfx/gfx_media_subtitle.o \
           tasks/task_subtitle.o \
+          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_ass.o \
           $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_srt.o \
           $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt.o \
-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt_css.o \
-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt_css_tree.o \
-          $(LIBRETRO_COMM_DIR)/formats/subtitle/rsubtitle_vtt_selector.o \
           menu/menu_media_browser.o \
           menu/menu_str.o \
           menu/cbs/menu_cbs_ok.o \
@@ -1104,6 +1202,7 @@ ifeq ($(HAVE_GFX_WIDGETS), 1)
 
    OBJ += \
           gfx/widgets/gfx_widget_volume.o \
+          gfx/widgets/gfx_widget_camera_pip.o \
           gfx/widgets/gfx_widget_generic_message.o \
           gfx/widgets/gfx_widget_libretro_message.o \
           gfx/widgets/gfx_widget_progress_message.o \
@@ -1116,11 +1215,17 @@ endif
 
 ifeq ($(HAVE_OVERLAY), 1)
    DEFINES += -DHAVE_OVERLAY
-   OBJ += tasks/task_overlay.o \
+   OBJ += input/overlay_v2_builtin.o \
+          input/overlay_v2_art.o \
+          tasks/task_overlay.o \
           led/drivers/led_overlay.o
+   ifeq ($(HAVE_MENU), 1)
+      OBJ += input/overlay_editor.o
+   endif
 endif
 
-OBJ += gfx/drivers_font_renderer/stb.o
+OBJ += gfx/drivers_font_renderer/stb.o \
+       $(LIBRETRO_COMM_DIR)/gfx/font/rtt.o
 
 ifeq ($(HAVE_FREETYPE), 1)
    OBJ += gfx/drivers_font_renderer/freetype.o
@@ -1220,7 +1325,6 @@ ifeq ($(TARGET), retroarch_wiiu)
 	   input/drivers_joypad/wiiu_joypad.o \
 	   input/drivers_joypad/wiiu/wpad_driver.o \
 	   input/drivers_joypad/wiiu/kpad_driver.o \
-	   input/drivers_joypad/wiiu/pad_functions.o \
 	   audio/drivers/wiiu_audio.o \
 	   frontend/drivers/platform_wiiu.o
 
@@ -1232,11 +1336,20 @@ ifeq ($(TARGET), retroarch_wiiu)
       endif
 endif
 
-ifeq ($(TARGET), retroarch_switch)
+ifeq ($(HAVE_SWITCH), 1)
    OBJ += gfx/drivers/switch_nx_gfx.o \
           audio/drivers/switch_libnx_audren_audio.o
    ifeq ($(HAVE_OPENGL), 1)
       OBJ += gfx/drivers_context/switch_ctx.o
+   endif
+   ifeq ($(HAVE_VULKAN), 1)
+      OBJ += gfx/drivers_context/switch_vk_ctx.o
+   endif
+   ifeq ($(TARGET), retroarch_switch)
+      ifeq ($(HAVE_DEKO3D), 1)
+         DEFINES += -DHAVE_DEKO3D
+         OBJ += gfx/drivers/deko3d.o
+      endif
    endif
    OBJ += audio/drivers/switch_audio.o \
           input/drivers/switch_input.o \
@@ -1269,6 +1382,7 @@ ifeq ($(HAVE_WAYLAND), 1)
         gfx/common/wayland/pointer-constraints-unstable-v1.o \
         gfx/common/wayland/presentation-time.o \
         gfx/common/wayland/relative-pointer-unstable-v1.o \
+        gfx/common/wayland/xdg-output-unstable-v1.o \
         gfx/common/wayland/cursor-shape-v1.o \
         gfx/common/wayland/tablet-unstable-v2.o \
         gfx/common/wayland/content-type-v1.o \
@@ -1366,6 +1480,7 @@ ifeq ($(HAVE_X11), 1)
    OBJ += input/common/input_x11_common.o \
           input/drivers/x11_input.o \
           gfx/common/x11_common.o \
+          gfx/common/x11_monitors.o \
           gfx/common/xinerama_common.o \
           gfx/display_servers/dispserv_x11.o
 
@@ -1378,9 +1493,6 @@ ifeq ($(HAVE_X11), 1)
    ifeq ($(HAVE_XI2),1)
       LIBS += -lXi
       DEFINES += -DHAVE_XI2
-   endif
-   ifeq ($(HAVE_XSCRNSAVER),1)
-      LIBS += -lXss
    endif
    ifneq ($(HAVE_OPENGLES), 1)
       OBJ += gfx/drivers_context/x_ctx.o
@@ -1503,6 +1615,10 @@ endif
 # Shared companion core (ui/companion/) is needed by every desktop
 # companion driver: Qt, native Win32, native Cocoa. Added once.
 ifneq ($(findstring Win32,$(OS)),)
+   ifneq ($(HAVE_MTP), 0)
+      DEFINES += -DHAVE_MTP_WIN32
+      OBJ += $(LIBRETRO_COMM_DIR)/vfs/vfs_mtp_win32.o
+   endif
    OBJ += ui/drivers/ui_win32.o \
           ui/drivers/ui_win32_companion.o
    # comctl32: InitCommonControls / list-view / status bar used by the
@@ -1514,7 +1630,7 @@ ifeq ($(HAVE_QT), 1)
    HAVE_COMPANION_CORE = 1
 endif
 ifeq ($(HAVE_COMPANION_CORE), 1)
-   OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o
+   OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o ui/companion/companion_controls.o ui/companion/companion_cheats.o
 endif
 
 # Video
@@ -1694,12 +1810,23 @@ ifeq ($(HAVE_METAL), 1)
              record/record_audio_queue.o \
              record/record_gpu_worker_vt.o \
              record/record_avfoundation_worker.o \
+             record/record_at_resample.o \
              record/record_avfoundation_session.o \
              record/record_gpu_capture_metal.o \
              record/record_mux_avfoundation.o \
              record/record_gpu_session_metal.o \
              record/record_gpu_dispatch_metal.o \
              $(LIBRETRO_COMM_DIR)/formats/h265/rh265_sps_crop.o
+      ifeq ($(HAVE_NETWORKING), 1)
+         ifeq ($(HAVE_RTMP), 1)
+            ifeq ($(HAVE_RFLV), 1)
+               OBJ += record/record_stream_vt.o \
+                      record/record_stream_output_vt.o \
+                      record/record_vt_packet.o \
+                      $(LIBRETRO_COMM_DIR)/net/net_wake.o
+            endif
+         endif
+      endif
       LIBS += -framework CoreMedia -framework VideoToolbox -framework AudioToolbox
    endif
 endif
@@ -1824,10 +1951,26 @@ ifeq ($(HAVE_VULKAN), 1)
 
    OBJ += gfx/drivers/vulkan.o \
           gfx/common/vulkan_common.o \
+          gfx/common/vulkan_encode_device.o \
           $(LIBRETRO_COMM_DIR)/vulkan/vulkan_symbol_wrapper.o
 
    ifeq ($(ANDROID)$(HAVE_THREADS), 11)
       OBJ += record/record_android_capture_device.o
+   endif
+
+   ifeq ($(HAVE_VAAPI), 1)
+      DEFINES += -DHAVE_VAAPI
+      OBJ += gfx/common/vaapi_frame.o \
+             gfx/common/vaapi_hevc.o \
+             gfx/common/vulkan_prime_image.o \
+             gfx/common/vaapi_hevc_vulkan.o \
+             gfx/common/vulkan_android_queue.o
+      ifeq ($(HAVE_RVP9), 1)
+         OBJ += gfx/common/vaapi_vp9.o
+      endif
+      ifeq ($(HAVE_RAV1), 1)
+         OBJ += gfx/common/vaapi_av1.o
+      endif
    endif
 
    # H.264/HEVC previews decoded on the GPU
@@ -1837,16 +1980,10 @@ ifeq ($(HAVE_VULKAN), 1)
 
    ifneq ($(filter 1,$(HAVE_RMP4) $(HAVE_RVP9) $(HAVE_RAV1) $(HAVE_RECORD_MEDIACODEC)),)
       ifeq ($(ANDROID), 1)
-         OBJ += gfx/common/vulkan_android_device.o \
+         OBJ += gfx/common/vulkan_android.o \
                 gfx/common/android_image_queue.o \
                 gfx/common/android_frame.o \
-                gfx/common/vulkan_android_image.o \
-                gfx/common/vulkan_android_sync.o \
-                gfx/common/vulkan_android_pipeline.o \
-                gfx/common/vulkan_android_submit.o \
-                gfx/common/vulkan_android_queue.o \
-                gfx/common/vulkan_android_cache_entry.o \
-                gfx/common/vulkan_android_cache.o
+                gfx/common/vulkan_android_queue.o
          ifeq ($(HAVE_THREADS), 1)
             OBJ += gfx/common/mediacodec_inventory.o \
                    gfx/common/android_image_ndk.o \
@@ -1854,17 +1991,13 @@ ifeq ($(HAVE_VULKAN), 1)
                    gfx/common/mediacodec_color.o \
                    gfx/common/mediacodec_frame_export.o
             ifeq ($(HAVE_RMP4), 1)
-               OBJ += gfx/common/mediacodec_hevc_packet.o \
-                      gfx/common/mediacodec_hevc_decoder.o \
-                      gfx/common/mediacodec_hevc_backend.o
+               OBJ += gfx/common/mediacodec_hevc.o
             endif
             ifeq ($(HAVE_RVP9), 1)
-               OBJ += gfx/common/mediacodec_vp9_decoder.o \
-                      gfx/common/mediacodec_vp9_backend.o
+               OBJ += gfx/common/mediacodec_vp9.o
             endif
             ifeq ($(HAVE_RAV1), 1)
-               OBJ += gfx/common/mediacodec_av1_decoder.o \
-                      gfx/common/mediacodec_av1_backend.o
+               OBJ += gfx/common/mediacodec_av1.o
             endif
          endif
       endif
@@ -1879,6 +2012,12 @@ ifeq ($(HAVE_VULKAN), 1)
    endif
    ifeq ($(HAVE_OPENXR), 1)
       OBJ += gfx/common/vulkan_openxr.o
+   endif
+   ifeq ($(HAVE_VULKAN_CUSTOM_DRIVER), 1)
+      OBJ += gfx/common/vulkan_custom_driver.o \
+             gfx/common/vulkan_custom_driver_glue.o \
+             gfx/common/vulkan_custom_driver_desktop.o
+      DEFINES += -DHAVE_VULKAN_CUSTOM_DRIVER
    endif
    NEED_CXX_LINKER = 1
    DEFINES += -DHAVE_VULKAN
@@ -1991,14 +2130,30 @@ ifeq ($(HAVE_D3D12), 1)
    OBJ += gfx/drivers/d3d12.o \
           gfx/common/nvenc_d3d12.o \
           record/record_gpu_queue.o \
-          record/record_gpu_capture_d3d12.o \
-          record/record_gpu_worker_d3d12.o \
+          record/record_gpu_d3d12.o \
           record/record_mux_mp4.o \
-          record/record_file_win32.o \
-          record/record_gpu_output_d3d12.o \
-          record/record_gpu_session_d3d12.o \
-          record/record_gpu_dispatch_d3d12.o
+          record/record_file_win32.o
    DEFINES += -DHAVE_D3D12
+endif
+
+ifeq ($(HAVE_MF_AUDIO), 1)
+   ifneq ($(findstring Win32,$(OS)),)
+      DEFINES += -DHAVE_MF_AUDIO
+      OBJ += record/record_mf_audio.o
+      ifeq ($(HAVE_RTMP), 1)
+         ifeq ($(HAVE_RFLV), 1)
+            ifneq ($(filter 1,$(HAVE_D3D12) $(HAVE_RECORD_VULKAN)),)
+               OBJ += record/record_stream_gpu.o record/record_aac_audio.o
+            endif
+            ifeq ($(HAVE_D3D12), 1)
+               OBJ += record/record_stream_d3d12.o
+            endif
+            ifeq ($(HAVE_RECORD_VULKAN), 1)
+               OBJ += record/record_stream_vulkan.o
+            endif
+         endif
+      endif
+   endif
 endif
 
 # H.264 previews decoded on the GPU, as rh264's backend; D3D12 imports
@@ -2012,6 +2167,7 @@ endif
 ifneq ($(findstring 1, $(HAVE_D3D10) $(HAVE_D3D11) $(HAVE_D3D12)),)
    INCLUDE_DIRS += -isystemgfx/include/dxsdk
    OBJ += gfx/common/d3dcompiler_common.o \
+          gfx/common/d3d_builtin.o \
           gfx/common/dxgi_common.o
    DEF_FLAGS += -Wno-unknown-pragmas
 endif
@@ -2117,14 +2273,8 @@ ifeq ($(HAVE_VIDEO_WINDOWS), 1)
 endif
 
 ifeq ($(HAVE_OPENXR), 1)
-   NEED_CXX_LINKER = 1
    DEFINES += -DHAVE_OPENXR
-   OBJ += gfx/common/openxr_runtime.o \
-          gfx/common/openxr_session.o \
-          gfx/common/openxr_tracking.o \
-          gfx/common/openxr_host.o \
-          gfx/common/openxr_swapchain.o \
-          gfx/common/openxr_frame.o \
+   OBJ += gfx/common/openxr.o \
           gfx/video_xr.o \
           input/common/input_openxr.o
 
@@ -2143,42 +2293,12 @@ ifeq ($(HAVE_OPENXR), 1)
       endif
    endif
    ifneq ($(findstring Win32,$(OS)),)
-      DEFINES += -DXR_OS_WINDOWS -DXR_USE_PLATFORM_WIN32
-   else ifneq ($(findstring Darwin,$(OS)),)
-      DEFINES += -DXR_OS_APPLE
-   else
-      DEFINES += -DXR_OS_LINUX
+      DEFINES += -DXR_USE_PLATFORM_WIN32
    endif
 
-   INCLUDE_DIRS += \
-      -I$(DEPS_DIR)/openxr/include \
-      -I$(DEPS_DIR)/openxr/src \
-      -I$(DEPS_DIR)/openxr/src/common \
-      -I$(DEPS_DIR)/openxr/src/loader
-
-   # Vendored Khronos OpenXR loader, built from the tree like every other
-   # dependency.  The Android-only pieces (android_utilities,
-   #) are pulled in by griffin on Android instead.
-   OPENXR_SOURCES := \
-      $(DEPS_DIR)/openxr/src/common/object_info.cpp \
-      $(DEPS_DIR)/openxr/src/common/filesystem_utils.cpp \
-      $(DEPS_DIR)/openxr/src/loader/api_layer_interface.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_core.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_init_data.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_json.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_instance.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_logger.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_logger_recorders.cpp \
-      $(DEPS_DIR)/openxr/src/loader/loader_properties.cpp \
-      $(DEPS_DIR)/openxr/src/loader/manifest_file.cpp \
-      $(DEPS_DIR)/openxr/src/loader/runtime_interface.cpp \
-      $(DEPS_DIR)/openxr/src/loader/xr_generated_loader.cpp
-
-   OBJ += $(OPENXR_SOURCES:.cpp=.o)
-   OBJ += $(DEPS_DIR)/openxr/src/xr_generated_dispatch_table_core.o
-
-   # The vendored loader is C++17 and built without exceptions.
-   $(addprefix $(OBJDIR)/,$(OPENXR_SOURCES:.cpp=.o)): CXXFLAGS += -std=gnu++17 -fno-exceptions
+   # The OpenXR loader, built from the tree like every other dependency.
+   INCLUDE_DIRS += -I$(DEPS_DIR)/openxr/include
+   OBJ += $(DEPS_DIR)/openxr/src/openxr_loader.o
 endif
 
 # glslang and SPIRV-Cross are the system's, and only when configure
@@ -2486,6 +2606,11 @@ ifeq ($(HAVE_RTGA), 1)
    OBJ += $(LIBRETRO_COMM_DIR)/formats/tga/rtga.o
 endif
 
+ifeq ($(HAVE_RGIF), 1)
+   DEFINES += -DHAVE_RGIF
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/gif/rgif.o
+endif
+
 ifeq ($(HAVE_RDDS), 1)
    DEFINES += -DHAVE_RDDS
    OBJ += $(LIBRETRO_COMM_DIR)/formats/dds/rdds.o
@@ -2501,12 +2626,20 @@ endif
 
 ifeq ($(HAVE_RJPEG), 1)
    DEFINES += -DHAVE_RJPEG
+endif
+ifneq ($(filter 1,$(HAVE_RJPEG) $(HAVE_RPDF)),)
    OBJ += $(LIBRETRO_COMM_DIR)/formats/jpeg/rjpeg.o
 endif
 
 ifeq ($(HAVE_RBMP), 1)
    DEFINES += -DHAVE_RBMP
    OBJ += $(LIBRETRO_COMM_DIR)/formats/bmp/rbmp.o
+endif
+
+# Colour spaces to sRGB, for rpng, rjpeg, rbmp and rwebp: once whichever
+# is built
+ifneq ($(filter 1,$(HAVE_RPNG) $(HAVE_RJPEG) $(HAVE_RBMP) $(HAVE_RWEBP) $(HAVE_RPDF)),)
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/image/image_cms.o
 endif
 
 ifeq ($(HAVE_RWEBP), 1)
@@ -2542,7 +2675,9 @@ ifeq ($(HAVE_RFLV), 1)
 endif
 
 ifeq ($(HAVE_RMP4), 1)
-   DEFINES += -DHAVE_RMP4
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_wmv.o
+   DEFINES += -DHAVE_RMP4 -DHAVE_RMPEG4 -DHAVE_RWMV3
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg4/rmpeg4_video.o
    OBJ += $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.o \
           $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_video.o \
           $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4_audio.o \
@@ -2581,15 +2716,19 @@ ifeq ($(HAVE_RMPEG1), 1)
    DEFINES += -DHAVE_RMPEG1
    OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_ps.o \
           $(LIBRETRO_COMM_DIR)/formats/mpeg1/rmpeg1_video.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_lpcm.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_ac3.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_demux.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_packet.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_spu.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_ifo.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_stream.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_source.o \
-          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_vfs.o
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_decoder.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_css.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_keycheck.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_vm.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_nav.o \
+          $(LIBRETRO_COMM_DIR)/formats/dvd/rdvd_overlay.o \
+          $(LIBRETRO_COMM_DIR)/streams/rdvd_css_disc.o \
+          $(LIBRETRO_COMM_DIR)/streams/rdvd_disc.o \
+          $(LIBRETRO_COMM_DIR)/formats/cdfs/cdfs.o \
+          $(LIBRETRO_COMM_DIR)/streams/cdfs_file.o \
+          $(LIBRETRO_COMM_DIR)/streams/rdvd_stream.o \
+          $(LIBRETRO_COMM_DIR)/streams/rdvd_vfs.o
    # MPEG-1 audio is layer II, which rmp3 already decodes; a consumer that
    # wants sound from an MPEG-1 stream needs HAVE_RMP3 as well.
 endif
@@ -2599,13 +2738,35 @@ ifeq ($(HAVE_WEBMPLAYER), 1)
    OBJ += cores/libretro-media/media_core.o
 endif
 
+ifeq ($(HAVE_RMP3), 1)
+ifneq ($(filter 1,$(HAVE_MENU) $(HAVE_WEBMPLAYER)),)
+   DEFINES += -DHAVE_RAVI
+   OBJ += $(LIBRETRO_COMM_DIR)/formats/avi/ravi.o \
+          $(LIBRETRO_COMM_DIR)/formats/avi/ravi_file.o
+   ifneq ($(HAVE_RMP4), 1)
+      OBJ += $(LIBRETRO_COMM_DIR)/formats/mpeg4/rmpeg4_video.o
+   endif
+endif
+endif
+
+ifeq ($(HAVE_RMPEG1)$(HAVE_THREADS), 11)
+ifneq ($(filter 1,$(HAVE_WEBMPLAYER) $(HAVE_MENU)),)
+   DEFINES += -DHAVE_RDVDPLAYER
+   OBJ += $(LIBRETRO_COMM_DIR)/media/dvd_media.o
+   ifeq ($(HAVE_MENU)$(HAVE_AUDIOMIXER), 11)
+      DEFINES += -DHAVE_MENU_DVD
+      OBJ += gfx/gfx_dvd_player.o
+   endif
+endif
+endif
+
 OBJ += $(LIBRETRO_COMM_DIR)/formats/bmp/rbmp_encode.o \
        $(LIBRETRO_COMM_DIR)/file/rbmp_file.o \
        $(LIBRETRO_COMM_DIR)/formats/json/rjson.o \
        $(LIBRETRO_COMM_DIR)/formats/image_transfer.o \
        $(LIBRETRO_COMM_DIR)/formats/video_player.o \
        $(LIBRETRO_COMM_DIR)/formats/audio_transfer.o \
-       $(LIBRETRO_COMM_DIR)/formats/data_transfer.o \
+       $(LIBRETRO_COMM_DIR)/formats/data_transfer.o $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.o \
        $(LIBRETRO_COMM_DIR)/memmap/memmap.o \
        $(LIBRETRO_COMM_DIR)/formats/m3u/rm3u.o
 
@@ -2616,6 +2777,14 @@ ifeq ($(HAVE_V4L2),1)
    ifeq ($(HAVE_VIDEOPROCESSOR),1)
       DEFINES += -DHAVE_VIDEOPROCESSOR
       OBJ += cores/libretro-video-processor/video_processor_v4l2.o
+      # ALSA capture waits for its last reader even without frontend threads.
+      ifeq ($(HAVE_ALSA),1)
+         ifneq ($(HAVE_THREADS),1)
+            OBJ += $(LIBRETRO_COMM_DIR)/rthreads/rthreads.o \
+                   $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.o
+            LIBS += -lpthread
+         endif
+      endif
    endif
    DEFINES += -DHAVE_V4L2
    LIBS += $(V4L2_LIBS)
@@ -2627,10 +2796,11 @@ endif
 # when HAVE_AVF is on.
 ifeq ($(HAVE_AVF), 1)
    DEFINES += -DHAVE_AVF
-   OBJ     += camera/drivers/avfoundation.o \
+   OBJ     += record/record_at_audio.o \
+              camera/drivers/avfoundation.o \
               record/drivers/record_avfoundation.o
    LIBS    += -framework AVFoundation -framework CoreVideo \
-              -framework CoreMedia   -framework Accelerate
+              -framework CoreMedia   -framework Accelerate -framework AudioToolbox
    ifeq ($(HAVE_COCOATOUCH), 1)
       LIBS += -framework UIKit
    endif
@@ -2710,25 +2880,63 @@ endif
 
 
 # Things that depend on network availability
+ifeq ($(HAVE_PYROWAVE), 1)
+   ifneq ($(HAVE_NETWORKING), 1)
+      $(error PyroWave streaming requires networking)
+   endif
+endif
 
 ifeq ($(HAVE_NETWORKING), 1)
    DEFINES += -DHAVE_NETWORKING
+   ifeq ($(HAVE_PYROWAVE), 1)
+      DEFINES += -DHAVE_PYROWAVE -DHAVE_MDNS
+      PYROWAVE_OBJ := $(LIBRETRO_COMM_DIR)/formats/pyrowave/rpyrowave.o \
+         $(LIBRETRO_COMM_DIR)/formats/pyrowave/rpyrowave_image.o \
+         $(LIBRETRO_COMM_DIR)/formats/pyrowave/rpyrowave_gpu.o \
+         $(LIBRETRO_COMM_DIR)/formats/pyrowave/rpyrowave_stream.o \
+         $(LIBRETRO_COMM_DIR)/net/rpyrowave_socket.o \
+         record/record_gpu_queue.o record/record_pyrowave_core.o
+      PYROWAVE_OBJ += $(LIBRETRO_COMM_DIR)/net/net_mdns.o $(LIBRETRO_COMM_DIR)/net/net_mdns_socket.o record/record_pyrowave_lan.o
+      PYROWAVE_OBJ += record/record_pyrowave_video_link.o
+      ifneq ($(HAVE_RECORD_MEDIACODEC), 1)
+         PYROWAVE_OBJ += record/record_audio_tap.o
+      endif
+      PYROWAVE_OBJ += record/drivers/record_pyrowave.o record/record_pyrowave_receiver.o
+      PYROWAVE_OBJ += record/record_pyrowave_source.o record/record_pyrowave_source_d3d12.o
+      PYROWAVE_OBJ += record/record_pyrowave_source_d3d11.o
+      ifeq ($(HAVE_OPENGLES), 1)
+         ifeq ($(HAVE_OPENGLES3), 1)
+            PYROWAVE_OBJ += record/record_pyrowave_gl.o
+         endif
+      else ifneq ($(filter 1,$(HAVE_OPENGL) $(HAVE_OPENGL_CORE)),)
+         PYROWAVE_OBJ += record/record_pyrowave_gl.o
+      endif
+      ifeq ($(HAVE_OPENGL_CORE), 1)
+         PYROWAVE_OBJ += record/record_pyrowave_source_gl.o
+      endif
+      ifeq ($(HAVE_VULKAN), 1)
+         PYROWAVE_OBJ += record/record_pyrowave_vulkan.o record/record_pyrowave_source_vulkan.o
+      endif
+      ifeq ($(HAVE_D3D12), 1)
+         PYROWAVE_OBJ += record/record_pyrowave_d3d12.o
+      endif
+      ifeq ($(HAVE_D3D11), 1)
+         PYROWAVE_OBJ += record/record_pyrowave_d3d11.o
+      endif
+      ifeq ($(HAVE_METAL), 1)
+         PYROWAVE_OBJ += record/record_pyrowave_metal.o record/record_pyrowave_metal_runtime.o
+      endif
+      OBJ += $(filter-out $(OBJ),$(PYROWAVE_OBJ))
+   endif
    ifeq ($(HAVE_RTMP), 1)
       DEFINES += -DHAVE_RTMP
-      OBJ += $(LIBRETRO_COMM_DIR)/net/net_rtmp_chunk.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_command.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_control.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_handshake.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_publish.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_receive.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_reply.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_session.o \
-             $(LIBRETRO_COMM_DIR)/net/net_rtmp_socket.o
+      OBJ += $(LIBRETRO_COMM_DIR)/net/net_rtmp.o
    endif
    OBJ += $(LIBRETRO_COMM_DIR)/net/net_compat.o \
           $(LIBRETRO_COMM_DIR)/net/net_http.o \
           $(LIBRETRO_COMM_DIR)/net/net_http_parse.o \
           $(LIBRETRO_COMM_DIR)/net/net_socket.o \
+          $(LIBRETRO_COMM_DIR)/net/net_resolve.o \
           core_updater_list.o \
           network/natt.o \
           network/natt_desc.o \
@@ -2806,19 +3014,15 @@ ifeq ($(HAVE_NETWORKING), 1)
    ifeq ($(HAVE_CHEEVOS), 1)
       DEFINES += -DHAVE_CHEEVOS -DRC_CLIENT_SUPPORTS_HASH
       INCLUDE_DIRS += -Ideps/rcheevos/include
-
-      # rc_compat carries native recursive mutexes for the consoles
-      # that build threaded, so only a thread-less build compiles
-      # the locks out.
-      ifneq ($(HAVE_THREADS), 1)
-         DEFINES += -DRC_NO_THREADS
+      ifneq ($(HAVE_RMPEG1), 1)
+         OBJ += $(LIBRETRO_COMM_DIR)/formats/cdfs/cdfs.o \
+                $(LIBRETRO_COMM_DIR)/streams/cdfs_file.o
       endif
 
       OBJ += cheevos/cheevos.o \
              cheevos/cheevos_client.o \
              cheevos/cheevos_menu.o \
              cheevos/cheevos_badge.o \
-             $(LIBRETRO_COMM_DIR)/formats/cdfs/cdfs.o \
              deps/rcheevos/src/rc_client.o \
              deps/rcheevos/src/rc_compat.o \
              deps/rcheevos/src/rc_libretro.o \
@@ -2859,9 +3063,6 @@ ifeq ($(HAVE_NETWORKING), 1)
          ifneq ($(HAVE_RBZIP2), 1)
             OBJ += $(LIBRETRO_COMM_DIR)/encodings/encoding_rbzip2.o
          endif
-         ifneq ($(HAVE_CRYPTO), 1)
-            OBJ += $(LIBRETRO_COMM_DIR)/crypto/crypto.o
-         endif
          # LZMA and LZMA2 groups, decoded as the 7z backend does
          ifneq ($(HAVE_7ZIP), 1)
             OBJ += $(LIBRETRO_COMM_DIR)/formats/7z/r7z_lzma_stream.o \
@@ -2869,12 +3070,17 @@ ifeq ($(HAVE_NETWORKING), 1)
          endif
       endif
 
-      # The hashes' AES (3DS titles) is the crypto library's wherever
-      # crypto.o is built, rcheevos' own elsewhere.
-      ifneq ($(filter 1,$(HAVE_CRYPTO) $(HAVE_CHEEVOS_RVZ)),)
-         OBJ += cheevos/cheevos_aes.o
-      else
-         OBJ += deps/rcheevos/src/rhash/aes.o
+      # CISO disc images for RetroAchievements; the scanner builds the
+      # reader with the database
+      OBJ += cheevos/cheevos_ciso.o
+      ifneq ($(HAVE_LIBRETRODB), 1)
+         OBJ += $(LIBRETRO_COMM_DIR)/formats/ciso/ciso.o
+      endif
+
+      OBJ += cheevos/cheevos_aes.o
+      ifneq ($(HAVE_CRYPTO), 1)
+         OBJ += $(LIBRETRO_COMM_DIR)/crypto/crypto.o
+         DEFINES += -DCRYPTO_AES_ONLY
       endif
 
       ifeq ($(HAVE_LUA), 1)
@@ -2986,8 +3192,11 @@ endif
 # Record
 
 ifeq ($(HAVE_FFMPEG), 1)
-   OBJ += record/drivers/record_ffmpeg.o \
-          cores/libretro-ffmpeg/ffmpeg_core.o
+   OBJ += record/drivers/record_ffmpeg.o
+   ifeq ($(HAVE_FFMPEG_CORE), 1)
+      OBJ += cores/libretro-ffmpeg/ffmpeg_core.o
+      DEFINES += -DHAVE_FFMPEG_CORE
+   endif
 
    LIBS += $(AVCODEC_LIBS) $(AVFORMAT_LIBS) $(AVUTIL_LIBS) $(SWSCALE_LIBS) $(SWRESAMPLE_LIBS) $(FFMPEG_LIBS) $(AVDEVICE_LIBS)
    DEFINES += -DHAVE_FFMPEG
@@ -3003,11 +3212,7 @@ endif
 ifeq ($(HAVE_MODELINE), 1)
    DEFINES += -DHAVE_MODELINE
    OBJ += gfx/video_crt_switch.o \
-          gfx/modeline/modeline_core.o \
-          gfx/modeline/modeline_monitor.o \
-          gfx/modeline/modeline_list.o \
-          gfx/modeline/modeline_ini.o \
-          gfx/modeline/modeline_edid.o
+          gfx/modeline/modeline.o
    ifneq ($(findstring Win32,$(OS)),)
       OBJ += gfx/display_servers/win32_modeline_resync.o \
              gfx/display_servers/win32_modeline_adl.o \
@@ -3018,7 +3223,8 @@ endif
 
 ifeq ($(HAVE_COMPRESSION), 1)
    DEFINES += -DHAVE_COMPRESSION
-   OBJ     += tasks/task_decompress.o
+   OBJ     += tasks/task_decompress_manifest.o \
+              tasks/task_decompress.o
 endif
 
 ifeq ($(HAVE_COCOA), 1)
@@ -3030,7 +3236,7 @@ ifeq ($(HAVE_COCOA), 1)
    # HAVE_COCOA_COMMON is only known here, after the companion-core
    # block above ran; add the shared core if Qt/Win32 did not already.
    ifneq ($(HAVE_COMPANION_CORE), 1)
-      OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o
+      OBJ += ui/companion/companion_core.o ui/companion/companion_thumbs.o ui/companion/companion_dock.o ui/companion/companion_controls.o ui/companion/companion_cheats.o
       HAVE_COMPANION_CORE = 1
    endif
    # RetroArchPlaylistManager uses Obj-C lightweight generics and
@@ -3332,20 +3538,43 @@ ifeq ($(HAVE_RECORD_MEDIACODEC), 1)
       $(error MediaCodec recording requires Android, Vulkan, threads and config files)
    endif
    DEFINES += -DHAVE_RECORD_MEDIACODEC
-   MEDIA_RECORD_OBJ := record/record_mediacodec_encoder.o \
+   MEDIA_RECORD_OBJ := record/record_mediacodec.o \
       record/record_audio_tap.o \
-      record/record_mux_mediacodec.o record/record_mediacodec_worker.o \
+      record/record_mux_mediacodec.o \
       record/record_aac_probe.o \
-      record/record_mp4_audio_edit.o record/record_mediacodec_file_edit.o \
-      record/record_mediacodec_surface.o record/record_mediacodec_file.o \
+      record/record_mp4_audio_edit.o \
+      record/record_mediacodec_file.o \
       record/record_session_mediacodec.o record/record_dispatch_mediacodec.o \
-      record/record_gpu_dispatch_mediacodec.o record/record_mediacodec_gpu_worker.o \
-      record/record_android_capture_config.o record/record_android_capture_request.o \
-      record/record_android_capture_images.o record/record_android_capture_submit.o \
-      record/record_android_capture_pipe.o record/record_android_capture_pool.o \
-      record/record_android_capture_ops.o record/record_android_capture_egl.o \
-      record/record_android_capture_gl.o record/record_android_capture_draw.o \
+      record/record_gpu_dispatch_mediacodec.o \
+      record/record_android_capture.o \
       record/record_gpu_queue.o record/record_audio_queue.o
    MEDIA_RECORD_OBJ := $(filter-out $(OBJ),$(MEDIA_RECORD_OBJ))
    OBJ += $(MEDIA_RECORD_OBJ)
+endif
+
+ifeq ($(HAVE_RECORD_VULKAN), 1)
+   ifneq ($(HAVE_VULKAN)$(HAVE_THREADS)$(HAVE_CONFIGFILE)$(HAVE_RMP4)$(HAVE_RSLC), 11111)
+      $(error Vulkan recording requires Vulkan, threads, config files, MP4, AC-3 and RSLC)
+   endif
+   ifeq ($(filter Linux Win32,$(OS)),)
+      $(error Vulkan recording requires desktop Linux or Windows)
+   endif
+   ifeq ($(ANDROID), 1)
+      $(error Android recording uses MediaCodec)
+   endif
+   DEFINES += -DHAVE_RECORD_VULKAN
+   VULKAN_RECORD_OBJ := record/drivers/record_vulkan.o \
+      gfx/common/vulkan_encode_h264.o gfx/common/vulkan_encode_pool.o \
+      gfx/common/vulkan_encode_hevc.o \
+      gfx/common/vulkan_encode_capture.o gfx/common/vulkan_encode_capture_shader.o \
+      record/record_gpu_vulkan.o record/record_gpu_queue.o \
+      record/record_mux_mp4.o record/record_file_posix.o record/record_mediacodec_file.o
+   OBJ += $(filter-out $(OBJ),$(VULKAN_RECORD_OBJ))
+   $(addprefix $(OBJDIR)/,$(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_front.o \
+      $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_ir.o $(LIBRETRO_COMM_DIR)/gfx/shaders/rslc_emit.o): DEFINES += -DRSLC_EXTENDED -DRSLC_NO_DXBC
+endif
+
+# Optional emergency alphabet for builds without usable font assets.
+ifeq ($(HAVE_STROKE_FALLBACK), 1)
+   DEFINES += -DHAVE_STROKE_FALLBACK
 endif

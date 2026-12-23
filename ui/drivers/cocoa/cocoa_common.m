@@ -126,6 +126,13 @@ id<ApplePlatform> apple_platform;
 
 static CocoaView* g_instance;
 
+#if TARGET_OS_IPHONE
+/* The window's screen, published by the main thread: on iPhone Duo
+ * mainScreen stays the outer display. 0 until the first layout. */
+static retro_atomic_int_t cocoa_window_screen_points; /* VIDEO_SCALE_PACK */
+static retro_atomic_int_t cocoa_window_screen_native; /* VIDEO_SCALE_PACK */
+#endif
+
 #ifdef HAVE_COCOATOUCH
 void *glkitview_init(void);
 void cocoa_file_load_with_detect_core(const char *filename);
@@ -191,7 +198,7 @@ static void rarch_draw_observer(CFRunLoopObserverRef observer,
       ui_companion_driver_wimp_quit();
       ui_companion_driver_wimp_deinit();
       main_exit(NULL);
-      exit(0);
+      exit((retroarch_get_flags() & RARCH_FLAGS_QUIT_FAILURE) ? 1 : 0);
       return;
    }
 
@@ -233,6 +240,14 @@ void rarch_stop_draw_observer(void)
     CFRelease(iterate_observer);
     iterate_observer = NULL;
 }
+
+#if TARGET_OS_OSX
+static NSArray *cocoa_drop_image_types(void)
+{
+   return [NSArray arrayWithObjects:@"public.png", @"public.jpeg",
+         @"com.compuserve.gif", @"org.webmproject.webp", NSTIFFPboardType, nil];
+}
+#endif
 
 @implementation CocoaView
 
@@ -415,7 +430,8 @@ retro_time_t cocoa_last_vblank_time(void)
 
 #if TARGET_OS_OSX
    [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
-   NSArray *array = [NSArray arrayWithObjects:RARCH_PBOARD_TYPE_COLOR, RARCH_PBOARD_TYPE_FILENAMES, nil];
+   NSArray *array = [cocoa_drop_image_types() arrayByAddingObjectsFromArray:
+         [NSArray arrayWithObjects:RARCH_PBOARD_TYPE_FILENAMES, @"public.url", NSStringPboardType, nil]];
    [self registerForDraggedTypes:array];
 
    video_driver_display_type_set(RARCH_DISPLAY_OSX);
@@ -739,7 +755,7 @@ retro_time_t cocoa_last_vblank_time(void)
     NSDragOperation sourceDragMask = [sender draggingSourceOperationMask];
     NSPasteboard           *pboard = [sender draggingPasteboard];
 
-    if ( [[pboard types] containsObject:RARCH_PBOARD_TYPE_FILENAMES] )
+    if ([pboard availableTypeFromArray:[self registeredDraggedTypes]])
     {
         if (sourceDragMask & NSDragOperationCopy)
             return NSDragOperationCopy;
@@ -751,28 +767,46 @@ retro_time_t cocoa_last_vblank_time(void)
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender
 {
 #ifdef HAVE_MENU
-    id files = [[sender draggingPasteboard]
-          propertyListForType:RARCH_PBOARD_TYPE_FILENAMES];
+    NSPasteboard *board = [sender draggingPasteboard];
+    NSPoint p = [self convertPoint:[sender draggingLocation] fromView:nil];
+    p = [self convertPointToBacking:p];
+    id files = [board propertyListForType:RARCH_PBOARD_TYPE_FILENAMES];
 
     if ([files isKindOfClass:[NSArray class]])
     {
         NSUInteger i;
-        union string_list_elem_attr attr;
-        struct string_list *list = string_list_new();
-        attr.i                   = 0;
+        struct menu_file_drop *list = menu_driver_drop_files_new((int)p.x, (int)p.y);
 
         for (i = 0; list && i < [files count]; i++)
         {
             id file = [files objectAtIndex:i];
             if (     [file isKindOfClass:[NSString class]]
-                  && !string_list_append(list, [file UTF8String], attr))
+                  && !menu_driver_drop_add_path(list, [file UTF8String]))
             {
-                string_list_free(list);
+                menu_driver_drop_discard(list);
                 list = NULL;
             }
         }
-        if (list && menu_driver_drop(list))
+        if (list && menu_driver_drop_files(list))
             return YES;
+    }
+    else
+    {
+        NSString *type = [board availableTypeFromArray:cocoa_drop_image_types()];
+        NSData *bytes = type ? [board dataForType:type] : nil;
+        if ([type isEqual:NSTIFFPboardType] && [bytes length] <= 64u * 1024u * 1024u)
+        {
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:bytes];
+            bytes = [rep representationUsingType:NSPNGFileType properties:[NSDictionary dictionary]];
+        }
+        if (bytes)
+            return menu_driver_drop_image([bytes bytes], [bytes length], (int)p.x, (int)p.y);
+        NSString *text = [board stringForType:@"public.url"];
+        if (!text)
+            text = [board stringForType:NSStringPboardType];
+        if (text)
+            return menu_driver_drop_text([text UTF8String],
+                  [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding], (int)p.x, (int)p.y);
     }
 #endif
     return NO;
@@ -801,126 +835,155 @@ retro_time_t cocoa_last_vblank_time(void)
     if (apple_runtime_available(0, APPLE_RUNTIME_VER(11, 0, 0), 0))
     {
         [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
-            [self adjustViewFrameForSafeArea];
+            /* Moves the render view inside the animation */
+            [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
         } completion:^(id<UIViewControllerTransitionCoordinatorContext>  _Nonnull context) {
         }];
     }
 }
 
--(void)adjustViewFrameForSafeArea
+/* The part of this view the render view keeps clear of: the notch or
+ * Dynamic Island and the corners, in points. UIKit owns this view's
+ * frame (it is the window's root view and always fills the window), so
+ * it is never resized; -[RetroArch_iOS layoutRenderView] insets the
+ * render view inside it instead. Main thread, from the layout pass. */
+-(UIEdgeInsets)renderViewSafeAreaInsets
 {
-   /* This is for adjusting the view frame to account for
-    * the notch in iPhone X phones. In multitasking mode,
-    * we should only adjust within the current view bounds,
-    * not force full screen dimensions. */
+   UIEdgeInsets clear = { 0, 0, 0, 0 };
    if (apple_runtime_available(0, APPLE_RUNTIME_VER(11, 0, 0), 0))
    {
-      /* Early return if core systems aren't initialized yet */
       settings_t *settings = config_get_ptr();
-      if (!settings)
-         return;
+      UIWindow *window;
+      if (!settings || settings->bools.video_notch_write_over_enable)
+         return clear;
 
-      /* Check if we're in multitasking mode (Split View or Slide Over)
-       * by comparing our view size to the full screen size */
-      RAScreen *screen     = (BRIDGE RAScreen*)cocoa_screen_get_chosen();
-      if (!screen)
-         return;
-
-      CGRect screenSize    = [screen bounds];
+      window               = self.view.window;
+      if (!window)
+         window = [[UIApplication sharedApplication] delegate].window;
+      if (!window)
+         return clear;
 
       if (ios_running_on_ipad())
       {
-         CGRect currentBounds = self.view.bounds;
-         bool isMultitasking  = (currentBounds.size.width < screenSize.size.width ||
-                                 currentBounds.size.height < screenSize.size.height);
-
-         /* In multitasking mode, don't override the frame - let iOS handle it */
-         if (isMultitasking)
-            return;
+         /* Split View, Slide Over and Stage Manager make the window
+          * smaller than the screen; the view always fills its window,
+          * so it is the window that has to be compared. iOS places
+          * those windows itself, so nothing is kept clear there. */
+         /* The window's own screen, borrowed: it is the one the
+          * window sits on, and no screen list is built per layout */
+         UIScreen *screen     = [window screen];
+         CGRect screenBounds  = screen ? [screen bounds] : window.bounds;
+         CGRect windowBounds  = window.bounds;
+         if (     windowBounds.size.width  < screenBounds.size.width
+               || windowBounds.size.height < screenBounds.size.height)
+            return clear;
       }
-
-      if (settings->bools.video_notch_write_over_enable)
-      {
-         self.view.frame = screenSize;
-         return;
-      }
-
-      /* Only apply safe area adjustments when in full screen mode */
-      UIWindow *window     = [[UIApplication sharedApplication] delegate].window;
-      if (!window)
-         return;
 
       /* -[UIView safeAreaInsets] (iOS 11); the struct is returned in
        * memory everywhere but arm64 */
-      UIEdgeInsets inset   = apple_rt_get_large_struct(UIEdgeInsets, window,
-            sel_registerName("safeAreaInsets"));
-      /* UIWindowScene.effectiveGeometry is an iOS 16 API that older
-       * SDKs do not declare, so it is resolved entirely at runtime via
-       * objc_msgSend - same cost as a compiled property access.
-       * Capability is checked once per process (-1 = not yet checked). */
-      static SEL sel_window_scene        = NULL;
-      static SEL sel_effective_geometry  = NULL;
-      static SEL sel_iface_orientation   = NULL;
-      static int has_scene_geometry      = -1;
-      UIInterfaceOrientation orientation = (UIInterfaceOrientation)0;
-      if (has_scene_geometry == -1)
-      {
-         Class cls              = NSClassFromString(@"UIWindowScene");
-         sel_window_scene       = sel_registerName("windowScene");
-         sel_effective_geometry = sel_registerName("effectiveGeometry");
-         sel_iface_orientation  = sel_registerName("interfaceOrientation");
-         has_scene_geometry     = (cls && [cls instancesRespondToSelector:
-               sel_effective_geometry]) ? 1 : 0;
-      }
-      if (has_scene_geometry)
-      {
-         id scene = ((id (*)(id, SEL))objc_msgSend)(window, sel_window_scene);
-         if (scene)
-         {
-            id geometry = ((id (*)(id, SEL))objc_msgSend)(scene,
-                  sel_effective_geometry);
-            if (geometry)
-               orientation = (UIInterfaceOrientation)
-                     ((NSInteger (*)(id, SEL))objc_msgSend)(geometry,
-                           sel_iface_orientation);
-         }
-      }
-      /* 0 == unknown */
-      if (orientation == (UIInterfaceOrientation)0)
-         orientation = (UIInterfaceOrientation)apple_rt_get_long(
-               [UIApplication sharedApplication],
-               sel_registerName("statusBarOrientation"));
+      static SEL sel_safe_area_insets = NULL;
+      UIEdgeInsets inset;
+      if (!sel_safe_area_insets)
+         sel_safe_area_insets = sel_registerName("safeAreaInsets");
+      inset                = apple_rt_get_large_struct(UIEdgeInsets, window,
+            sel_safe_area_insets);
+      /* The insets already follow the interface orientation, and on
+       * screens whose cutout is not at the top in portrait (the outer
+       * screen of the iPhone Duo) only they say which side to keep
+       * clear. The bottom is the home indicator, which is auto-hidden.
+       * The larger side goes on both sides, so the picture stays
+       * centred on the screen. */
+      clear.top   = inset.top;
+      clear.left  = (inset.left > inset.right) ? inset.left : inset.right;
+      clear.right = clear.left;
+   }
+   return clear;
+}
 
-      switch (orientation)
-      {
-         case UIInterfaceOrientationPortrait:
-            self.view.frame = CGRectMake(screenSize.origin.x,
-                  screenSize.origin.y + inset.top,
-                  screenSize.size.width,
-                  screenSize.size.height - inset.top);
-            break;
-         case UIInterfaceOrientationLandscapeLeft:
-            self.view.frame = CGRectMake(screenSize.origin.x + inset.right,
-                  screenSize.origin.y,
-                  screenSize.size.width - inset.right * 2,
-                  screenSize.size.height);
-            break;
-         case UIInterfaceOrientationLandscapeRight:
-            self.view.frame = CGRectMake(screenSize.origin.x + inset.left,
-                  screenSize.origin.y,
-                  screenSize.size.width - inset.left * 2,
-                  screenSize.size.height);
-            break;
-         default:
-            self.view.frame = screenSize;
-            break;
-      }
+#if defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 110000
+/* The window's safe area can arrive after the first layout (the scene
+ * attaches to a window made before it); lay the render view out again */
+- (void)viewSafeAreaInsetsDidChange API_AVAILABLE(ios(11.0))
+{
+   [super viewSafeAreaInsetsDidChange];
+   [self.view setNeedsLayout];
+}
+#endif
+
+- (void)publishWindowScreen
+{
+   CGRect points, native;
+   int native_dims;
+   UIScreen *screen = self.view.window.screen;
+   /* nativeBounds is iOS 8 / tvOS 9; a CGRect is returned in memory
+    * everywhere but arm64 */
+   if (!screen || !apple_runtime_available(0, APPLE_RUNTIME_VER(8, 0, 0),
+            APPLE_RUNTIME_VER(9, 0, 0)))
+      return;
+   points      = [screen bounds];
+   native      = apple_rt_get_large_struct(CGRect, screen,
+         sel_registerName("nativeBounds"));
+   native_dims = (int)VIDEO_SCALE_PACK((unsigned)native.size.width,
+         (unsigned)native.size.height);
+   retro_atomic_store_release_int(&cocoa_window_screen_points,
+         (int)VIDEO_SCALE_PACK((unsigned)points.size.width,
+            (unsigned)points.size.height));
+   if (native_dims != retro_atomic_load_acquire_int(&cocoa_window_screen_native))
+   {
+      retro_atomic_store_release_int(&cocoa_window_screen_native, native_dims);
+      video_driver_window_output_changed();
    }
 }
 
-- (void)viewWillLayoutSubviews
+/* Where the display folds across its width (iPhone Duo half open and
+ * held like a laptop); nothing when it folds like a book or lies flat */
+- (void)updateDisplayFold
 {
-   [self adjustViewFrameForSafeArea];
+#if defined(RARCH_MOBILE)
+   unsigned top = 0, bottom = 0;
+   UIView *render = [apple_platform renderView];
+   /* Reserved regions are iOS / tvOS 27.1; only active ones are listed,
+    * and a division is active only while half open */
+   if (render && apple_runtime_available(0, APPLE_RUNTIME_VER(27, 1, 0),
+            APPLE_RUNTIME_VER(27, 1, 0)))
+   {
+      id region;
+      float scale = [render contentScaleFactor];
+      id kind     = apple_rt_get_id(apple_rt_class("UIViewReservedRegionKind"),
+            sel_registerName("divisionRegionKind"));
+      NSArray *all = ((id (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+            self.view, sel_registerName("reservedRegionsOfKind:options:"),
+            kind, (NSUInteger)0);
+      for (region in all)
+      {
+         /* A CGRect is returned in memory everywhere but arm64 */
+         CGRect frame = [self.view convertRect:apple_rt_get_large_struct(
+               CGRect, region, sel_registerName("frame")) toView:render];
+         if (frame.size.width > frame.size.height && frame.origin.y > 0)
+         {
+            top    = (unsigned)(frame.origin.y * scale);
+            bottom = (unsigned)((frame.origin.y + frame.size.height) * scale);
+         }
+      }
+   }
+   video_driver_set_display_fold(top, bottom);
+#endif
+}
+
+/* UIKit runs this again when a region read here changes */
+- (void)updateViewConstraints
+{
+   [self updateDisplayFold];
+   [super updateViewConstraints];
+}
+
+- (void)viewDidLayoutSubviews
+{
+   [super viewDidLayoutSubviews];
+   [self publishWindowScreen];
+   [self updateDisplayFold];
+   [[RetroArch_iOS get] layoutRenderView];
 #if defined(HAVE_OPENGL)
    /* Runs on the main thread; refresh the published backing size so a
     * threaded-video worker observes orientation/safe-area changes. Safe
@@ -1123,15 +1186,28 @@ void osx_show_file_sheet(void)
 void *cocoa_screen_get_chosen(void)
 {
     unsigned monitor_index;
+    NSArray *screens;
     settings_t *settings = config_get_ptr();
-    NSArray *screens     = [RAScreen screens];
-    if (!screens || !settings)
+    if (!settings)
         return NULL;
 
     monitor_index        = settings->uints.video_monitor_index;
-
+#if TARGET_OS_IPHONE
+    /* +[UIScreen screens] always starts with the main screen; index 0
+     * is borrowed straight from UIKit, with no array built for it.
+     * (On macOS +[NSScreen mainScreen] is the key window's screen, not
+     * the first in the list, so the list is always read there.) */
+    if (monitor_index == 0)
+        return (BRIDGE void*)[RAScreen mainScreen];
+#endif
+    screens              = [RAScreen screens];
+    if (!screens || ![screens count])
+        return NULL;
+    /* An index past the end (a config saved with another display
+     * attached) falls back to the first screen. Returning the array
+     * itself, as before, sent screen messages to an NSArray. */
     if (monitor_index >= [screens count])
-        return (BRIDGE void*)screens;
+        monitor_index = 0;
     return ((BRIDGE void*)[screens objectAtIndex:monitor_index]);
 }
 
@@ -1650,7 +1726,11 @@ void cocoa_get_video_output_size(unsigned *dims,
 {
 #if TARGET_OS_IPHONE
    UIScreen *screen = [UIScreen mainScreen];
-   if (apple_runtime_available(0, APPLE_RUNTIME_VER(8, 0, 0), APPLE_RUNTIME_VER(9, 0, 0)))
+   unsigned native  = (unsigned)retro_atomic_load_acquire_int(
+         &cocoa_window_screen_native);
+   if (native)
+      *dims = native;
+   else if (apple_runtime_available(0, APPLE_RUNTIME_VER(8, 0, 0), APPLE_RUNTIME_VER(9, 0, 0)))
    {
       /* nativeBounds (iOS 8) is physical pixels, orientation-independent;
        * a CGRect is returned in memory everywhere but arm64. */
@@ -1788,9 +1868,13 @@ bool cocoa_get_metrics(
 {
    RAScreen *screen              = (BRIDGE RAScreen*)cocoa_screen_get_chosen();
    float   scale                 = cocoa_screen_get_native_scale();
+   unsigned points               = (unsigned)retro_atomic_load_acquire_int(
+         &cocoa_window_screen_points);
    CGRect  screen_rect           = [screen bounds];
-   float   physical_width        = screen_rect.size.width  * scale;
-   float   physical_height       = screen_rect.size.height * scale;
+   float   physical_width        = (points ? VIDEO_SCALE_W(points)
+         : screen_rect.size.width)  * scale;
+   float   physical_height       = (points ? VIDEO_SCALE_H(points)
+         : screen_rect.size.height) * scale;
    float   dpi                   = 160                     * scale;
    NSInteger idiom_type          = [[UIDevice currentDevice] userInterfaceIdiom];
 
@@ -1805,8 +1889,10 @@ bool cocoa_get_metrics(
       case UIUserInterfaceIdiomPhone:
          {
             CGFloat maxSize = fmaxf(physical_width, physical_height);
-            /* Larger iPhones: iPhone Plus, X, XR, XS, XS Max, 11, 11 Pro Max */
-            if (maxSize >= 2208.0)
+            CGFloat minSize = fminf(physical_width, physical_height);
+            /* Larger iPhones: iPhone Plus, X, XR, XS, XS Max, 11, 11 Pro Max;
+             * iPhone Duo's outer display is wide rather than tall */
+            if (maxSize >= 2208.0 || minSize >= 1242.0)
                dpi = 81 * scale;
             else
                dpi = 163 * scale;
@@ -2398,6 +2484,13 @@ bool cocoa_launch_game_by_filename(NSString *filename)
    }
 
    RARCH_LOG("Found %zu compatible core(s) for '%s'\n", list_size, full_path);
+
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (task_content_warning_waits(full_path))
+      return NO;
+#endif
+   if (task_content_session_load_pending())
+      return NO;
 
    path_set(RARCH_PATH_CONTENT, full_path);
 

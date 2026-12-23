@@ -35,6 +35,11 @@ bool rcheevos_set_serialized_data(const void* buffer, size_t size);
 
 bool rcheevos_unload(void);
 
+/* After rcheevos_load(): takes @data, which the loaded content would
+ * free, while the hasher may still read it. False leaves it with the
+ * caller. Main thread. */
+bool rcheevos_hash_data_take(void* data);
+
 void rcheevos_test(void);
 void rcheevos_idle(void);
 
@@ -64,15 +69,18 @@ int rcheevos_get_game_badge_url(char *s, size_t len);
 
 void rcheevos_get_local_badge_filename(char badge_file[], size_t badge_file_size, const char* badge, bool locked);
 
+/* The game whose folder achievement badges go to, by its badge name;
+ * NULL when it is unloaded. */
+void rcheevos_badge_set_game(const char *badge);
+
 /* Directory a badge lives in: an achievement's badge (numeric name) in
  * the running game's own folder, badges/i<game badge>/, so each game's
  * set can be browsed or removed on its own; game, subset, user and
- * placeholder badges in badges/ itself. @create makes the folder. */
+ * placeholder badges in badges/ itself. @badge may end in "_lock".
+ * @create makes the folder. */
 void rcheevos_get_local_badge_dir(char *s, size_t len, const char* badge,
       bool create);
-/* Full path of a badge file (see above). A badge still in badges/ from
- * before the folders is moved into its game's folder, not fetched
- * again. */
+/* Full path of a badge file (see above). */
 void rcheevos_get_local_badge_path(char *s, size_t len, const char* badge,
       bool locked);
 
@@ -95,8 +103,7 @@ struct gfx_surface *rcheevos_get_badge_texture_ex(const char* badge, bool locked
  * is lent: it stays the cache's, is good until the next
  * rcheevos_badge_cache_reset(), and the caller never frees it. */
 struct gfx_surface *rcheevos_get_default_badge_texture(void);
-/* Main thread, once a frame: start the loads asked for from other
- * threads. One atomic load when there are none. */
+/* Main thread, once a frame: drain requests and retire completed loads. */
 void rcheevos_badge_cache_service(void);
 void rcheevos_badge_cache_reset(void);
 void rcheevos_badge_request_download(const char* badge, bool locked);

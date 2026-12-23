@@ -29,7 +29,7 @@
 #endif
 
 #include <compat/strl.h>
-#include <lists/string_list.h>
+#include "../device_list.h"
 
 #include <retro_miscellaneous.h>
 #include "../audio_driver.h"
@@ -235,11 +235,9 @@ static bool audioio_use_float(void *data) { return false; }
 static void *audioio_device_list_new(void *data)
 {
    int i;
-   union string_list_elem_attr attr;
-   struct string_list *sl = string_list_new();
+   struct audio_device_list *sl = audio_device_list_new();
 
    (void)data;
-   attr.i = 0;
    if (!sl)
       return NULL;
 
@@ -270,12 +268,12 @@ static void *audioio_device_list_new(void *data)
          }
          close(fd);
       }
-      string_list_append(sl, label, attr);
+      audio_device_list_append(sl, label, 0);
    }
 
    if (!sl->size)
    {
-      string_list_free(sl);
+      audio_device_list_free(sl);
       return NULL;
    }
    return sl;
@@ -283,10 +281,10 @@ static void *audioio_device_list_new(void *data)
 
 static void audioio_device_list_free(void *data, void *array_list_data)
 {
-   struct string_list *sl = (struct string_list*)array_list_data;
+   struct audio_device_list *sl = (struct audio_device_list*)array_list_data;
    (void)data;
    if (sl)
-      string_list_free(sl);
+      audio_device_list_free(sl);
 }
 
 audio_driver_t audio_audioio = {
@@ -309,3 +307,61 @@ audio_driver_t audio_audioio = {
    audioio_buffer_size,
    NULL /* write_raw */
 };
+
+#ifdef HAVE_MICROPHONE
+#include "../common/fd_microphone.h"
+
+static unsigned audioio_mic_configure(int fd, unsigned rate)
+{
+   struct audio_info info;
+#if defined(AUDIO_ENCODING_SLINEAR_NE)
+   const unsigned encoding = AUDIO_ENCODING_SLINEAR_NE;
+#elif defined(AUDIO_ENCODING_SLINEAR)
+   const unsigned encoding = AUDIO_ENCODING_SLINEAR;
+#else
+   const unsigned encoding = AUDIO_ENCODING_LINEAR;
+#endif
+   AUDIO_INITINFO(&info);
+#ifdef AUMODE_RECORD
+   info.mode = AUMODE_RECORD;
+#endif
+   info.record.channels = 1;
+   info.record.precision = 16;
+   info.record.sample_rate = rate;
+   info.record.encoding = encoding;
+   info.record.pause = 1;
+   if (ioctl(fd, AUDIO_SETINFO, &info) < 0 || ioctl(fd, AUDIO_GETINFO, &info) < 0 ||
+         info.record.channels != 1 || info.record.precision != 16 ||
+         info.record.encoding != encoding)
+      return 0;
+   return info.record.sample_rate;
+}
+
+static bool audioio_mic_active(int fd, bool active)
+{
+   struct audio_info info;
+   AUDIO_INITINFO(&info);
+   info.record.pause = !active;
+   if (ioctl(fd, AUDIO_SETINFO, &info) < 0)
+      return false;
+#ifdef AUDIO_FLUSH
+   if (!active && ioctl(fd, AUDIO_FLUSH, NULL) < 0)
+      return false;
+#endif
+   return true;
+}
+
+static void *audioio_mic_init(void) { return &microphone_audioio; }
+static void *audioio_mic_open(void *ctx, const char *device, unsigned rate,
+      unsigned latency, unsigned *new_rate)
+{
+   return fd_mic_open(device, DEFAULT_DEV, rate, new_rate,
+         audioio_mic_configure, audioio_mic_active);
+}
+
+microphone_driver_t microphone_audioio = {
+   audioio_mic_init, fd_mic_free, fd_mic_read, "audioio", NULL, NULL,
+   audioio_mic_open, fd_mic_close, fd_mic_alive, fd_mic_start, fd_mic_stop,
+   NULL, fd_mic_wait, NULL, NULL, true
+};
+#endif

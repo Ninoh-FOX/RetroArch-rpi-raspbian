@@ -27,7 +27,6 @@
 #include <retro_miscellaneous.h>
 #include <file/config_file.h>
 #include <file/file_path.h>
-#include <lists/string_list.h>
 
 #include "../configuration.h"
 
@@ -76,7 +75,8 @@ enum gfx_scale_type
 {
    RARCH_SCALE_INPUT = 0,
    RARCH_SCALE_ABSOLUTE,
-   RARCH_SCALE_VIEWPORT
+   RARCH_SCALE_VIEWPORT,
+   RARCH_SCALE_ORIGINAL
 };
 
 enum
@@ -175,7 +175,7 @@ static INLINE void video_shader_param_set(
 
 struct rarch_dir_shader_list
 {
-   struct string_list *shader_list;
+   struct video_shader_path_index *shader_list;
    char *directory;
    char *failed_apply_loaded_path;
    size_t selection;
@@ -201,6 +201,7 @@ struct video_shader_pass
    char alias[64];
    bool mipmap;
    bool feedback;
+   bool use_simulated_res;
 };
 
 struct video_shader_lut
@@ -255,6 +256,8 @@ struct video_shader
     * VIDEO_SCALE_PACK, or 0 for the real one. Taken from the settings
     * when the preset is loaded. */
    unsigned sim_source_dims;
+   /* HDR inferred from the final Slang pass's format declaration. */
+   bool slang_final_hdr;
 };
 
 static INLINE int video_shader_get_hdr_mode(const struct video_shader *shader)
@@ -316,6 +319,11 @@ void video_shader_copy_for_menu(struct video_shader *dst,
       const struct video_shader *src);
 
 bool video_shader_load_preset_into_shader(const char *path, struct video_shader *shader);
+
+/* As video_shader_load_preset_into_shader, registering no file watch;
+ * parameters resolved. */
+bool video_shader_load_preset_unwatched(const char *path,
+      struct video_shader *shader);
 
 /**
  * video_shader_write_preset:

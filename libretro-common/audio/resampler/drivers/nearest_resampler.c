@@ -22,10 +22,12 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <math.h>
 #include <float.h>
 
 #include <audio/audio_resampler.h>
+#include <audio/float_to_s16_sat.h>
 
 typedef struct rarch_nearest_resampler
 {
@@ -67,6 +69,51 @@ static void resampler_nearest_process(
    data->output_frames = (outp - (audio_frame_float_t*)data->data_out);
 }
 
+size_t nearest_resampler_float_mono_s16(void *state, const float **input,
+      size_t *frames, double ratio, int16_t *dst, size_t capacity)
+{
+   rarch_nearest_resampler_t *re = (rarch_nearest_resampler_t*)state;
+   const float *in = *input;
+   const float *end = in + *frames;
+   size_t n = 0;
+   float step, fraction = re->fraction;
+
+   if (!(ratio > 0.0) || !(ratio <= NEAREST_RATIO_MAX))
+   {
+      *input = end;
+      *frames = 0;
+      return 0;
+   }
+   step = 1.0 / ratio;
+   for (; in != end; in++, fraction++)
+   {
+      if (fraction > 1)
+      {
+         int16_t sample;
+         if (!dst)
+         {
+            do
+               fraction -= step;
+            while (fraction > 1);
+            continue;
+         }
+         sample = (int16_t)audio_float_to_s16_sat(*in);
+         do
+         {
+            if (n == capacity)
+               goto done;
+            dst[n++] = sample;
+            fraction -= step;
+         } while (fraction > 1);
+      }
+   }
+done:
+   re->fraction = fraction;
+   *input = in;
+   *frames = end - in;
+   return n;
+}
+
 static void resampler_nearest_free(void *re_)
 {
    rarch_nearest_resampler_t *re = (rarch_nearest_resampler_t*)re_;
@@ -92,6 +139,23 @@ static void resampler_nearest_reset(void *re_)
    rarch_nearest_resampler_t *re = (rarch_nearest_resampler_t*)re_;
    if (re)
       re->fraction = 0;
+}
+
+static size_t resampler_nearest_state(void *re_, void *buf, size_t len,
+      int write)
+{
+   rarch_nearest_resampler_t *re = (rarch_nearest_resampler_t*)re_;
+   if (!re)
+      return 0;
+   if (!buf)
+      return sizeof(re->fraction);
+   if (len != sizeof(re->fraction))
+      return 0;
+   if (write)
+      memcpy(&re->fraction, buf, sizeof(re->fraction));
+   else
+      memcpy(buf, &re->fraction, sizeof(re->fraction));
+   return sizeof(re->fraction);
 }
 
 /* process()'s clock run without the copies. Exact only where float
@@ -139,5 +203,6 @@ retro_resampler_t nearest_resampler = {
    resampler_nearest_reset,
    0,
    NULL,
-   resampler_nearest_fit
+   resampler_nearest_fit,
+   resampler_nearest_state
 };

@@ -29,6 +29,11 @@
 
 RETRO_BEGIN_DECLS
 
+/* Internal font request, never opened as a file. */
+#define FONT_DRIVER_PARTICLES ":builtin:particles"
+#define FONT_DRIVER_PARTICLE_FACE 1u
+
+
 /* Moves @atlas's samples into storage the consumer makes with @storage
  * - memory it can sample them from in place - and keeps them there as
  * the atlas grows, each buffer it moves out of handed to
@@ -94,13 +99,15 @@ typedef struct font_renderer
 typedef struct font_rasterizer
 {
    /* Opens a face on @data, the bytes of the chosen font, at @font_size
-    * pixels to the em. A rasterizer with borrows_font_data set only
-    * reads the bytes, which outlive the face; one without owns them
-    * from the moment init() is called, success or not. NULL @data means
-    * no file was found: use an internal or system source if there is
-    * one (stb's built-in glyphs, the WiiU shared font), or fail. */
-   void *(*init)(uint8_t *data, size_t len, unsigned face_index,
-         float font_size);
+    * pixels to the em. The bytes are lent: they outlive the face and
+    * are never freed by it. @owner is the reference behind them; an
+    * API that keeps them past free() (CoreGraphics' data provider)
+    * gets a hold of its own from font_driver_data_hold(@owner). NULL
+    * @data (and @owner) means no file was found: use an internal or
+    * system source if there is one (stb's built-in glyphs, the WiiU
+    * shared font), or fail. */
+   void *(*init)(uint8_t *data, size_t len, void *owner,
+         unsigned face_index, float font_size);
 
    void (*free)(void *face);
 
@@ -113,6 +120,7 @@ typedef struct font_rasterizer
     * VIDEO_SCALE_PACK's layout, whose rows are @pitch samples apart,
     * covering the whole cell, and fills dims, draw_offset_x/y
     * and advance_x/y of @glyph, leaving its atlas offset alone.
+    * On entry, zero glyph dimensions indicate an already clear cell.
     * Returns false when nothing can be drawn for @gi; nothing is then
     * drawn from the cell until another glyph is put in it. */
    bool (*render_glyph)(void *face, uint32_t code, unsigned gi,
@@ -134,8 +142,27 @@ typedef struct font_rasterizer
 
    const char *ident;
 
-   bool borrows_font_data;
+   /* Optional. Where the atlas is, before each render_glyph(): its
+    * buffer, its size (VIDEO_SCALE_PACK) with rows that many samples
+    * wide, and its format. A rasterizer that draws through an object
+    * made over the samples (a CoreGraphics context) makes one for the
+    * atlas and keeps it until the atlas moves, rather than one per
+    * glyph. */
+   void (*atlas_bind)(void *face, uint8_t *buffer, unsigned dims,
+         enum font_atlas_format fmt);
 } font_rasterizer_t;
+
+/* A hold on the bytes lent to a rasterizer's init(), by the @owner it
+ * was given, for an API that keeps them past the face's free(). NULL
+ * (no @owner) declines the lend. Dropped from any thread. */
+void *font_driver_data_hold(void *owner);
+void font_driver_data_drop(void *hold);
+
+/* Load the bytes of up to two menu faces during video bring-up. No
+ * renderer calls are made on the worker. End after menu font creation. */
+typedef struct font_preload font_preload_t;
+font_preload_t *font_driver_preload_begin(const char *first, const char *second);
+void font_driver_preload_end(font_preload_t *job);
 
 /* NOTE: All functions are required to be implemented for font_renderer_driver */
 
@@ -153,9 +180,7 @@ typedef struct font_renderer_driver
     * within a collection. Renderers do no file I/O and are not given a
     * path: a NULL font_data means nothing usable was found and the
     * renderer should fall back to whatever internal or system source
-    * it has. On success a renderer with borrows_font_data set only
-    * reads font_data and never frees it; one without takes
-    * ownership, as the field below explains. */
+    * it has. A renderer only reads font_data and never frees it. */
    void *(*init)(uint8_t *font_data, size_t font_data_len,
          unsigned face_index,
          float font_size, enum font_atlas_format fmt);
@@ -184,19 +209,6 @@ typedef struct font_renderer_driver
    const char *ident;
 
    void (*get_line_metrics)(void* data, struct font_line_metrics **metrics);
-
-   /* True when the renderer only reads the bytes it is handed and
-    * never frees them.  font_renderer_create_default() can then give
-    * the same buffer to every font built from one path and free it
-    * once the last of them is gone - which is what turns nine reads
-    * of a menu face into one.
-    *
-    * False means the renderer takes the bytes and disposes of them on
-    * a schedule of its own, so it gets a private copy.  coretext is
-    * the case: it hands the buffer to CGDataProviderCreateWithData
-    * and CoreGraphics calls the release callback when it is finished,
-    * which is not necessarily when the font is freed. */
-   bool borrows_font_data;
 } font_renderer_driver_t;
 
 typedef struct font_data
@@ -219,6 +231,7 @@ typedef struct font_data
    bool is_threaded;
    /* A raster block is bound: text is gathered and drawn at flush */
    bool block_bound;
+   bool bloom;
    /* The threading_hint font_driver_init_first() was called with, so
     * a rebuild reaches the backend on the same thread as creation. */
    bool threading_hint;
@@ -269,6 +282,13 @@ int font_renderer_create_default(
       const char *font_path, unsigned font_size,
       enum font_atlas_format fmt);
 
+/* Renderers that upload the atlas on first draw can populate it
+ * on demand instead of rasterizing every printable ASCII glyph. */
+int font_renderer_create_with_preload(
+      const font_renderer_driver_t **drv,
+      void **handle, const char *font_path, unsigned font_size,
+      enum font_atlas_format fmt, bool preload_ascii);
+
 void font_driver_render_msg(void *data,
       const char *msg, size_t msg_len,
       const struct font_params *params, void *font_data);
@@ -289,6 +309,7 @@ typedef struct font_params_resolved
    float x;
    float y;
    float scale;
+   float x_scale;          /* Never 0 */
    float drop_mod;
    float drop_alpha;
    float color[4];         /* RGBA, 0..1, from the packed colour */
@@ -311,6 +332,34 @@ int font_renderer_get_message_width(
       const char *msg, size_t msg_len, float scale);
 
 int font_driver_get_message_width(void *font_data, const char *msg, size_t len, float scale);
+
+/* The x, from the left end of the drawn line, of a caret before byte at
+ * of the one-line text line, len bytes: where it lands among the glyphs
+ * as drawn, Hebrew and Arabic laid out right to left */
+int font_driver_get_caret_x(void *font_data, const char *line,
+      size_t len, size_t at, float scale);
+
+#ifdef HAVE_LANGEXTRA
+/* Presentation forms of the Arabic block, indexed by the low byte of
+ * the codepoint: isolated, final, initial, medial; 0 where none */
+extern const uint16_t font_driver_arabic_shapes[0x100][0x4];
+
+/* The one-line msg as font_driver_render_msg() draws it, read left to
+ * right, written to s, len bytes and at least FONT_LAYOUT_LINE_SIZE.
+ * Returns its length, or 0 for a line with nothing right-to-left, more
+ * than one line, or one too long to lay out; *rtl is set for a
+ * right-to-left line. Text drawn after FONT_LRO is drawn as given, so a
+ * caller that cuts this result can draw the cut piece behind that
+ * mark. */
+#define FONT_LAYOUT_LINE_SIZE 1536
+#define FONT_LRO "\xE2\x80\xAD"
+size_t font_driver_layout_line(const char *msg, size_t msg_len,
+      char *s, size_t len, bool *rtl);
+
+/* True when the len-byte character at s is a combining mark, drawn on
+ * the glyph before it */
+bool font_driver_is_mark(const char *s, size_t len);
+#endif
 
 /* Would rebuilding this font at this path and size produce the font
  * that is already there? Lets a caller skip a rebuild that would
@@ -421,6 +470,12 @@ font_data_t *font_driver_init_first(
       bool threading_hint,
       bool is_threaded,
       const font_renderer_t *backend);
+
+/* A padded, soft coverage mask with the original metrics. NULL on backends
+ * without the shared glyph cache; callers keep their crisp font as fallback. */
+font_data_t *font_driver_init_first_bloom(void *video_data,
+      const char *font_path, float font_size, bool threading_hint,
+      bool is_threaded, const font_renderer_t *backend);
 
 void font_driver_init_osd(
       void *video_data,

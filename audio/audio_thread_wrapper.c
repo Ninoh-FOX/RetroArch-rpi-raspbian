@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <lists/string_list.h>
+#include "device_list.h"
 #include <retro_atomic.h>
 #include <rthreads/retro_eventcount.h>
 #include <rthreads/rthreads.h>
@@ -39,14 +39,6 @@
  * that has not returned by now is not going to, and the frontend goes
  * on without audio rather than never returning from drivers_init(). */
 #define AUDIO_THREAD_HANDSHAKE_GIVEUP_US (30 * 1000 * 1000)
-
-/* How long the loop parks when audio_driver_callback() had nothing to
- * render or consume - a core paused behind the menu, or a callback
- * that pushed no samples. There is no device write to pace on in that
- * case, so this is the poll interval for the core coming back, and
- * the bound on how late the first samples after it come out. A stop
- * request signals the condition and cuts the wait short. */
-#define AUDIO_THREAD_IDLE_WAIT_US 1000
 
 enum audio_thread_init_state
 {
@@ -274,8 +266,17 @@ static void audio_thread_loop(void *data)
          int key = retro_eventcount_prepare_wait(&thr->ec);
          if (     retro_atomic_load_acquire_int(&thr->alive)
                && !retro_atomic_load_acquire_int(&thr->stopped))
+            /* audio_driver_callback() had nothing to render or
+             * consume, and there is no device write to pace on. A core
+             * paused behind the menu is waited for: the resume notifies
+             * this park (audio_driver_callback_park_set()), so the
+             * bound is only a guard. A callback that pushed no samples
+             * is asked again when a device would ask, a pass of its
+             * buffer on. It was a flat millisecond: a thousand wakes a
+             * second, paused or not. A stop request notifies the park
+             * and cuts the wait short either way. */
             retro_eventcount_commit_wait_timeout(&thr->ec, key,
-                  AUDIO_THREAD_IDLE_WAIT_US);
+                  audio_driver_callback_idle_us());
          else
             retro_eventcount_cancel_wait(&thr->ec);
       }
@@ -394,30 +395,23 @@ static void audio_thread_free(void *data)
        * (It will call the wrapped driver's free() function.) */
    }
 
+   audio_driver_callback_park_clear(&thr->ec);
    retro_eventcount_free(&thr->ec);
    free(thr);
    /* The audio driver is done, clean up the thread itself. */
 }
 
+/* Main thread. is_paused is written only by stop() and start(), on this
+ * thread, so it is read without parking the audio thread: a park and
+ * release would stop and restart the device, and on a stopped thread
+ * the release would set it running again. A thread that has ended
+ * after a failed write reports the device as not alive. */
 static bool audio_thread_alive(void *data)
 {
-   bool alive          = false;
    audio_thread_t *thr = (audio_thread_t*)data;
-
-   if (!thr)
-      return false;
-
-   /* A thread that has ended after a failed write reports the device
-    * as not alive, which is what it is; block() below is a no-op then,
-    * and the answer has to come from somewhere. */
-   if (!retro_atomic_load_acquire_int(&thr->alive))
-      return false;
-
-   audio_thread_block(thr);
-   alive = !thr->is_paused;
-   audio_thread_unblock(thr);
-
-   return alive;
+   return thr
+      && retro_atomic_load_acquire_int(&thr->alive)
+      && !thr->is_paused;
 }
 
 bool audio_thread_parked(void *data)
@@ -548,6 +542,22 @@ static enum audio_thread_grant audio_thread_thread_grant(void *data)
    return thr->driver->thread_grant(thr->driver_data);
 }
 
+static bool audio_thread_presentation_position(void *data,
+      audio_presentation_position_t *position)
+{
+   audio_thread_t *thr = (audio_thread_t*)data;
+   return thr && thr->driver_data && thr->driver->presentation_position
+      && thr->driver->presentation_position(thr->driver_data, position);
+}
+
+static size_t audio_thread_set_pass_bytes(void *data, size_t bytes)
+{
+   audio_thread_t *thr = (audio_thread_t*)data;
+   if (!thr || !thr->driver_data || !thr->driver->set_pass_bytes)
+      return 0;
+   return thr->driver->set_pass_bytes(thr->driver_data, bytes);
+}
+
 static size_t audio_thread_frames_consumed(void *data)
 {
    audio_thread_t *thr = (audio_thread_t*)data;
@@ -634,7 +644,7 @@ static void audio_thread_device_list_free(void *data, void *list)
       /* No driver to forward to - the wrapper never started, or the
        * call carries no context: the list is still a string list and
        * is released as one rather than leaked. */
-      string_list_free((struct string_list*)list);
+      audio_device_list_free((struct audio_device_list*)list);
 }
 
 const audio_driver_t *audio_thread_wrapped_driver(void *data)
@@ -676,7 +686,9 @@ static const audio_driver_t audio_thread = {
    audio_thread_device_clock_ppm,
    audio_thread_thread_grant,
    audio_thread_write_begin,
-   audio_thread_write_end
+   audio_thread_write_end,
+   audio_thread_presentation_position,
+   audio_thread_set_pass_bytes
 };
 
 /**
@@ -787,6 +799,8 @@ bool audio_init_thread(const audio_driver_t **out_driver,
 
    *out_driver         = &audio_thread;
    *out_data           = thr;
+   /* A resume wakes the callback loop's park, not a timer */
+   audio_driver_callback_park_set(&thr->ec);
    return true;
 
 error:

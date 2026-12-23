@@ -303,6 +303,21 @@ static struct rmsgpack_dom_value query_func_glob(
             input.val.string.buff,
             0
             ) == 0;
+   /* A field kept as binary, as a serial is: matched as text when it
+    * holds no NUL and is short enough to terminate here */
+   else if (input.type == RDT_BINARY && input.val.binary.buff)
+   {
+      char     text[256];
+      uint32_t len = input.val.binary.len;
+      if (     len < sizeof(text)
+            && !memchr(input.val.binary.buff, '\0', len))
+      {
+         memcpy(text, input.val.binary.buff, len);
+         text[len]     = '\0';
+         res.val.bool_ = rl_fnmatch(
+               argv[0].a.value.val.string.buff, text, 0) == 0;
+      }
+   }
    return res;
 }
 
@@ -681,6 +696,13 @@ static struct buffer query_parse_value(char *s, size_t len,
    else if (   (size_t)buff.offset < buff.len
             && ISDIGIT((int)buff.data[buff.offset]))
       buff = query_parse_integer(s, len, buff, value, err);
+   else
+   {
+      /* A successful argument is owned by the invocation. Do not
+       * count a missing value and then free an uninitialized slot. */
+      snprintf(s, len, "%" PRIu64 "::Expected value", (uint64_t)buff.offset);
+      *err = s;
+   }
    return buff;
 }
 
@@ -880,7 +902,7 @@ static struct buffer query_parse_table(
          *err = s;
          goto clean;
       }
-      if (ISALPHA((int)buff.data[buff.offset]))
+      if ((size_t)buff.offset < buff.len && ISALPHA((int)buff.data[buff.offset]))
       {
          buff = query_get_ident(s, len,
                buff, &ident_name, &_len, err);

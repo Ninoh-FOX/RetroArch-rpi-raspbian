@@ -160,13 +160,13 @@ static retro_atomic_int_t n_info_reads;
 /* 0 none yet, 1 all cores updated, 2 core list failed */
 static retro_atomic_int_t final_status;
 
-core_updater_info_t *__real_core_info_get_core_updater_info(
-      const char *info_path);
-core_updater_info_t *__wrap_core_info_get_core_updater_info(
-      const char *info_path)
+bool __real_core_info_get_core_updater_info(
+      const char *info_path, core_updater_info_t *info);
+bool __wrap_core_info_get_core_updater_info(
+      const char *info_path, core_updater_info_t *info)
 {
    retro_atomic_fetch_add_int(&n_info_reads, 1);
-   return __real_core_info_get_core_updater_info(info_path);
+   return __real_core_info_get_core_updater_info(info_path, info);
 }
 
 const char *__real_msg_hash_to_str(enum msg_hash_enums msg);
@@ -890,6 +890,53 @@ static void run_get_list_lane(void)
          sizeof(settings->paths.directory_libretro));
    strlcpy(settings->paths.path_libretro_info, g_dir,
          sizeof(settings->paths.path_libretro_info));
+
+   /* test23 and test35 share the high FNV-1a byte (0xbf). Keep both,
+    * but ignore a later listing for the same filename. */
+   {
+      static const char collisions[] =
+         "bad line\n"
+         "2026-09-01 1234abcd test23_libretro.so.zip\n"
+         "2026-09-01 2345bcde test35_libretro.so.zip\n"
+         "2026-09-02 3456cdef test35_libretro.so.zip\n";
+      const core_updater_list_entry_t *entry = NULL;
+      CHECK(core_updater_list_parse_network_data(list, g_dir, g_dir, url,
+               collisions, sizeof(collisions) - 1)
+            && core_updater_list_size(list) == 2
+            && core_updater_list_get_filename(list,
+               "test23_libretro.so.zip", &entry)
+            && entry->crc == 0x1234abcd
+            && core_updater_list_get_filename(list,
+               "test35_libretro.so.zip", &entry)
+            && entry->crc == 0x2345bcde,
+            "colliding filenames remain distinct and first CRC wins");
+   }
+
+   /* Hand over exact-size buffers with a bare filename, newline or
+    * NUL at the end. The final row must survive each termination. */
+   {
+      size_t len;
+      for (len = sizeof(old_listing) - 2; len <= sizeof(old_listing) - 1; len++)
+      {
+         const core_updater_list_entry_t *entry = NULL;
+         char *data = (char*)malloc(len);
+         if (!data)
+         {
+            CHECK(false, "allocate listing");
+            break;
+         }
+         memcpy(data, old_listing, len);
+         CHECK(core_updater_list_parse_network_take(list, data, len, 0)
+               && core_updater_list_parse_network_step(list, g_dir, g_dir,
+                  url, NULL, NULL)
+               && core_updater_list_size(list) == 2
+               && core_updater_list_get_filename(list, "old1_libretro.so.zip", &entry),
+               "final filename with or without newline");
+      }
+   }
+   CHECK(core_updater_list_parse_network_data(list, g_dir, g_dir, url,
+            old_listing, sizeof(old_listing))
+         && core_updater_list_size(list) == 2, "NUL-terminated listing");
 
    core_updater_list_parse_network_data(list, g_dir, g_dir, url,
          old_listing, sizeof(old_listing) - 1);

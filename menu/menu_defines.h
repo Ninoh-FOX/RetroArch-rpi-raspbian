@@ -17,6 +17,8 @@
 #ifndef __MENU_DEFINES__H
 #define __MENU_DEFINES__H
 
+#include <stdint.h>
+
 #include <retro_common_api.h>
 
 #include "../audio/audio_defines.h"
@@ -24,6 +26,15 @@
 RETRO_BEGIN_DECLS
 
 #define MENU_SETTINGS_AUDIO_MIXER_MAX_STREAMS        (AUDIO_MIXER_MAX_SYSTEM_STREAMS-1)
+#define MENU_CHANGED_SETTING_COLOR_AUTO              0x01000000u
+#define MENU_CHANGED_SETTING_COLOR_OFF               0x01000001u
+
+enum menu_changed_setting_source
+{
+   MENU_CHANGED_SETTING_SOURCE_CONFIG = 0,
+   MENU_CHANGED_SETTING_SOURCE_DEFAULT,
+   MENU_CHANGED_SETTING_SOURCE_LAST
+};
 
 enum menu_state_flags
 {
@@ -113,6 +124,19 @@ enum menu_environ_cb
    MENU_ENVIRON_DISABLE_MOUSE_CURSOR,
    MENU_ENVIRON_ENABLE_SCREENSAVER,
    MENU_ENVIRON_DISABLE_SCREENSAVER,
+   MENU_ENVIRON_QUERY_FULLSCREEN_THUMBNAILS,
+   MENU_ENVIRON_COPY_VIEWER_IMAGE,
+   MENU_ENVIRON_FULLSCREEN_SHADERS,
+   MENU_ENVIRON_FULLSCREEN_PRESET_APPLIED,
+   MENU_ENVIRON_OPEN_DVD,
+   MENU_ENVIRON_HAS_HTTP_MOVIE,
+   MENU_ENVIRON_OPEN_HTTP_MOVIE,
+   MENU_ENVIRON_OPEN_MUSIC,
+   MENU_ENVIRON_OPEN_CLIPBOARD_IMAGE,
+   MENU_ENVIRON_DROP_THUMBNAIL,
+   MENU_ENVIRON_DROP_COVER_URL,
+   MENU_ENVIRON_DROP_HIT_ENTRY,
+   MENU_ENVIRON_SET_WALLPAPER,
    MENU_ENVIRON_LAST
 };
 
@@ -168,6 +192,35 @@ enum menu_timedate_style_type
    MENU_TIMEDATE_STYLE_LAST
 };
 
+/* Date and Time Format: Automatic shows month, day and time in the
+ * order used where the time zone is, on the 12- or 24-hour clock as
+ * '12-Hour Clock' says; Manual uses 'Style of Date and Time'. */
+enum menu_timedate_mode_type
+{
+   MENU_TIMEDATE_MODE_AUTOMATIC = 0,
+   MENU_TIMEDATE_MODE_MANUAL,
+   MENU_TIMEDATE_MODE_LAST
+};
+
+/* The order dates are written in where the time zone is. Zero is
+ * unknown, so a zeroed state knows nothing. */
+enum menu_timedate_date_order
+{
+   MENU_TIMEDATE_DATE_ORDER_UNKNOWN = 0,
+   MENU_TIMEDATE_DATE_ORDER_DMY,
+   MENU_TIMEDATE_DATE_ORDER_MDY,
+   MENU_TIMEDATE_DATE_ORDER_YMD
+};
+
+/* The style the clock is drawn with. Automatic writes no year, puts
+ * the day first only where the time zone does, and the month first
+ * everywhere else, year-first places included. */
+#define MENU_TIMEDATE_RESOLVE_STYLE(mode, style, hour12, order) \
+   (((mode) == MENU_TIMEDATE_MODE_MANUAL) ? (unsigned)(style) \
+    : ((order) == MENU_TIMEDATE_DATE_ORDER_DMY) \
+       ? ((hour12) ? MENU_TIMEDATE_STYLE_DDMM_HM_AMPM : MENU_TIMEDATE_STYLE_DDMM_HM) \
+       : ((hour12) ? MENU_TIMEDATE_STYLE_MD_HM_AMPM   : MENU_TIMEDATE_STYLE_MD_HM))
+
 enum menu_remember_selection_type
 {
    MENU_REMEMBER_SELECTION_OFF = 0,
@@ -175,6 +228,38 @@ enum menu_remember_selection_type
    MENU_REMEMBER_SELECTION_PLAYLISTS,
    MENU_REMEMBER_SELECTION_MAIN,
    MENU_REMEMBER_SELECTION_LAST
+};
+
+enum menu_file_browser_sort
+{
+   MENU_BROWSER_SORT_NAME = 0,
+   MENU_BROWSER_SORT_DATE,
+   MENU_BROWSER_SORT_SIZE,
+   MENU_BROWSER_SORT_TYPE,
+   MENU_BROWSER_SORT_LAST
+};
+
+enum menu_file_browser_tile_density
+{
+   MENU_TILE_DENSITY_COMPACT = 0,
+   MENU_TILE_DENSITY_STANDARD,
+   MENU_TILE_DENSITY_LARGE,
+   /* Keep the three existing configuration values stable. */
+   MENU_TILE_DENSITY_AUTO,
+   MENU_TILE_DENSITY_LAST
+};
+
+#ifdef RARCH_MOBILE
+#define MENU_TILE_DENSITY_DEFAULT MENU_TILE_DENSITY_AUTO
+#else
+#define MENU_TILE_DENSITY_DEFAULT MENU_TILE_DENSITY_STANDARD
+#endif
+
+enum menu_file_browser_view_type
+{
+   MENU_FILE_BROWSER_VIEW_LIST = 0,
+   MENU_FILE_BROWSER_VIEW_TILES,
+   MENU_FILE_BROWSER_VIEW_LAST
 };
 
 enum menu_file_browser_extension_display_type
@@ -296,6 +381,9 @@ enum materialui_color_theme
    MATERIALUI_THEME_DRACULA,
    MATERIALUI_THEME_LAST
 };
+
+#define MATERIALUI_THEME_IS_CUTIE(theme) \
+   ((theme) >= MATERIALUI_THEME_CUTIE_BLUE && (theme) <= MATERIALUI_THEME_CUTIE_RED)
 
 enum materialui_transition_animation
 {
@@ -458,6 +546,67 @@ enum rgui_aspect_ratio_lock
    RGUI_ASPECT_RATIO_LOCK_LAST
 };
 
+enum menu_button_style
+{
+   MENU_BUTTONS_PLAYSTATION = 0,
+   MENU_BUTTONS_NINTENDO,
+   MENU_BUTTONS_XBOX,
+   MENU_BUTTONS_AUTO,
+   MENU_BUTTONS_LAST
+};
+
+enum pix16_transition
+{
+   PIX16_TRANSITION_SWIRL = 0,
+   PIX16_TRANSITION_MOSAIC,
+   PIX16_TRANSITION_CRT,
+   PIX16_TRANSITION_ZOOM,
+   PIX16_TRANSITION_IRIS,
+   PIX16_TRANSITION_WIPE,
+   PIX16_TRANSITION_DISSOLVE,
+   PIX16_TRANSITION_SPLIT,
+   PIX16_TRANSITION_BLAST,
+   PIX16_TRANSITION_ROLL,
+   PIX16_TRANSITION_STATIC,
+   PIX16_TRANSITION_RANDOM,   /* one of the above, picked per launch */
+   PIX16_TRANSITION_LAST
+};
+
+enum pix16_background
+{
+   PIX16_BACKGROUND_DIAMONDS = 0,
+   PIX16_BACKGROUND_MODE7,
+   PIX16_BACKGROUND_STARS,
+   PIX16_BACKGROUND_WAVY,
+   PIX16_BACKGROUND_WATER,
+   PIX16_BACKGROUND_CLOUDS,
+   PIX16_BACKGROUND_PLASMA,
+   PIX16_BACKGROUND_RAIN,
+   PIX16_BACKGROUND_SNOW,
+   PIX16_BACKGROUND_COPPER,
+   PIX16_BACKGROUND_LAST
+};
+
+enum pix16_palette
+{
+   PIX16_PALETTE_SIXTEEN = 0,
+   PIX16_PALETTE_AMBER,
+   PIX16_PALETTE_GAMEBOY,
+   PIX16_PALETTE_ICE,
+   PIX16_PALETTE_VAPORWAVE,
+   PIX16_PALETTE_SUNSET,
+   PIX16_PALETTE_MONO,
+   PIX16_PALETTE_CRIMSON,
+   PIX16_PALETTE_COBALT,
+   PIX16_PALETTE_FOREST,
+   PIX16_PALETTE_PLUM,
+   PIX16_PALETTE_SAKURA,
+   PIX16_PALETTE_OCEAN,
+   PIX16_PALETTE_COPPER,
+   PIX16_PALETTE_MIDNIGHT,
+   PIX16_PALETTE_LAST
+};
+
 enum rgui_particle_animation_effect
 {
    RGUI_PARTICLE_EFFECT_NONE = 0,
@@ -594,16 +743,31 @@ enum menu_input_binds_ctl_state
    MENU_INPUT_BINDS_CTL_BIND_ALL
 };
 
+/* A confirm box with named buttons offers at most this many */
+#define MENU_DIALOG_BUTTONS_MAX 3
+
 struct menu_dialog
 {
+   const char           *confirm_text; /* borrowed until the dialog closes */
    unsigned              current_id;
    enum menu_dialog_type current_type;
    unsigned              confirm_msg;
    unsigned              confirm_cmd;
    unsigned              pending_cmd;
+   /* Named buttons, left to right (enum msg_hash_enums); the first
+    * one cancels */
+   unsigned              button_label[MENU_DIALOG_BUTTONS_MAX];
+   int                   button_highlight; /* -1: none */
+   int                   button_hover;     /* -1: none */
+   uint8_t               first_run_downloads; /* bundles to fetch on OK */
+   uint8_t               button_count;     /* 0: Cancel and OK */
+   uint8_t               button_epoch;     /* changes with each new box */
+   uint8_t               button_drawn;     /* button_epoch last drawn */
    bool                  confirm_hover_ok;
    bool                  confirm_hover_back;
    bool                  pending_push;
+   bool                  button_announce;  /* speak the box's text again */
+   bool                  heading;          /* its text's first line heads it */
 };
 
 typedef struct menu_dialog menu_dialog_t;

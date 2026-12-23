@@ -39,7 +39,7 @@ jobs:
     name: TLS, SMB and NFS clients against local servers
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: --no-install-recommends build-essential clang gcc-mingw-w64-x86-64 openssl samba libtirpc-dev flex bison autoconf automake wine wine64 nfs-ganesha nfs-ganesha-vfs krb5-kdc krb5-admin-server krb5-user winbind samba-dsdb-modules samba-ad-provision samba-vfs-modules acl smbclient tshark
+      APT_PKGS: --no-install-recommends build-essential clang gcc-mingw-w64-x86-64 openssl samba libtirpc-dev flex bison autoconf automake wine wine64 nfs-ganesha nfs-ganesha-vfs krb5-kdc krb5-admin-server krb5-user winbind samba-dsdb-modules samba-ad-provision samba-vfs-modules acl smbclient tshark iproute2
     timeout-minutes: 45
 
     steps:
@@ -87,10 +87,22 @@ jobs:
           # IP address matches only an iPAddress SAN entry, never the
           # same address written as a DNS name.
           samples/network/tls_retro/local_server_test.sh
+          # One connection read and written from two threads at once
+          # (SSL_RETRO_DUPLEX), under ThreadSanitizer
+          make -C samples/network/tls_retro clean
+          make -C samples/network/tls_retro tls_duplex CFLAGS='-O1 -g -fsanitize=thread -fno-omit-frame-pointer'
+          TLS_TEST_DUPLEX_ONLY=1 TSAN_OPTIONS=halt_on_error=1 RUNNER="setarch $(uname -m) -R" \
+             samples/network/tls_retro/local_server_test.sh
           # The same tool cross-linked for Windows: the sample's link
           # line has to carry Winsock, which nothing on Linux checks.
           make -C samples/network/tls_retro clean
 
+      - name: Incremental built-in TLS handshakes
+        shell: bash
+        run: |
+          set -eu
+          TLS_TEST_HANDSHAKE_STEP=1 samples/network/tls_retro/local_server_test.sh
+          make -C samples/network/tls_retro clean
 
       - name: Built-in SMB2/3 client against a local smbd
         shell: bash
@@ -160,6 +172,16 @@ jobs:
             make -C samples/network/command_options check
           make -C samples/network/command_options clean
 
+      - name: Discord presence icons
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -eu
+          make -C samples/network/discord_rpc clean
+          make -C samples/network/discord_rpc SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+            make -C samples/network/discord_rpc check
+          make -C samples/network/discord_rpc clean
 
       - name: Windows builds under Wine
         shell: bash
@@ -192,6 +214,8 @@ jobs:
           make -C samples/network/mcp_server clean
           make -C samples/network/command_options check compiler=x86_64-w64-mingw32-gcc RUNNER=wine
           make -C samples/network/command_options clean
+          make -C samples/network/discord_rpc check compiler=x86_64-w64-mingw32-gcc RUNNER=wine
+          make -C samples/network/discord_rpc clean
           export CC=x86_64-w64-mingw32-gcc RUNNER=wine EXE=.exe
           make -C samples/network/tls_retro clean
           samples/network/tls_retro/local_server_test.sh
@@ -228,7 +252,7 @@ jobs:
           # client with the fuzzer's input), under ASan + UBSan, from a
           # seed corpus recorded off real servers. Any crash, timeout or
           # leak artifact fails the step.
-          make -C libretro-common/test/fuzz fuzz-run FUZZ_SECONDS=30
+          make -j$(nproc) -C libretro-common/test/fuzz fuzz-run FUZZ_SECONDS=30
           if ls libretro-common/test/fuzz/crash-* libretro-common/test/fuzz/leak-* libretro-common/test/fuzz/timeout-* >/dev/null 2>&1; then
             echo "fuzzer artifacts found"; exit 1
           fi

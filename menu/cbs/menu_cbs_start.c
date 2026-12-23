@@ -23,6 +23,7 @@
 
 #include "../menu_driver.h"
 #include "../menu_cbs.h"
+#include "../menu_displaylist.h"
 #include "../menu_input.h"
 #include "../menu_setting.h"
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
@@ -32,6 +33,7 @@
 #include "../../configuration.h"
 #include "../../file_path_special.h"
 #include "../../tasks/task_content.h"
+#include "../../tasks/tasks_internal.h"
 #include "../../core.h"
 #include "../../core_info.h"
 #include "../../core_option_manager.h"
@@ -60,6 +62,10 @@
 
 #ifdef HAVE_NETWORKING
 #include "../../core_updater_list.h"
+#endif
+
+#ifdef HAVE_CORE_SIGNATURES
+#include "../../core_trust_runtime.h"
 #endif
 
 #ifndef BIND_ACTION_START
@@ -106,9 +112,12 @@ static int action_start_override_file_info(
       const char *path, const char *label,
       unsigned type, size_t idx, size_t entry_idx)
 {
+   uint8_t before[MAX_USERS];
    struct menu_state *menu_st      = menu_state_get_ptr();
    rarch_system_info_t *sys_info   = &runloop_state_get_ptr()->system;
+   input_config_plays_as_players(before);
    config_load_override(sys_info);
+   input_autoconfigure_plays_as_reread(before);
 
    /* Refresh menu */
    menu_st->flags                 |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH
@@ -136,6 +145,7 @@ static int action_start_pocket_setting(
       default:
          break;
    }
+   menu_state_get_ptr()->flags |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
    return 0;
 }
 #endif
@@ -217,6 +227,30 @@ static int action_start_audio_dsp_plugin_file_load(
    return 0;
 }
 
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+static int action_start_vulkan_driver_path(
+      const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   settings_t *settings = config_get_ptr();
+
+   if (!settings)
+      return -1;
+
+   if (*settings->paths.path_vulkan_driver)
+   {
+      struct menu_state *menu_st = menu_state_get_ptr();
+      configuration_set_string(settings,
+            settings->paths.path_vulkan_driver, "");
+      /* Rebinds the sublabel too */
+      menu_st->flags            |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                                 |  MENU_ST_FLAG_PREVENT_POPULATE;
+   }
+
+   return 0;
+}
+#endif
+
 static int generic_action_start_performance_counters(struct retro_perf_counter **counters,
       unsigned offset, unsigned type, const char *label)
 {
@@ -259,7 +293,7 @@ static int action_start_input_desc(
    {
       unsigned user_idx    = (type - MENU_SETTINGS_INPUT_DESC_BEGIN) / RARCH_ANALOG_BIND_LIST_END;
       unsigned btn_idx     = (type - MENU_SETTINGS_INPUT_DESC_BEGIN) - RARCH_ANALOG_BIND_LIST_END * user_idx;
-      unsigned mapped_port = settings->uints.input_remap_ports[user_idx];
+      unsigned mapped_port = input_remapping_user_port(user_idx);
 
       if (     (user_idx    >= MAX_USERS)
             || (mapped_port >= MAX_USERS)
@@ -371,6 +405,24 @@ static int action_start_shader_filter_pass(
    unsigned pass                         = type - MENU_SETTINGS_SHADER_PASS_FILTER_0;
    return menu_shader_manager_clear_pass_filter(menu_shader_get(), pass);
 }
+
+#ifdef HAVE_SLANG
+static int action_start_shader_simulated_res_pass(
+      const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   unsigned pass = type - MENU_SETTINGS_SHADER_PASS_SIMULATED_RES_0;
+   struct video_shader *shader = menu_shader_get();
+
+   if (!shader || pass >= shader->passes)
+      return -1;
+
+   shader->pass[pass].use_simulated_res = (pass == 0);
+   shader->flags                       |= SHDR_FLAG_MODIFIED;
+
+   return 0;
+}
+#endif
 #endif
 
 static int action_start_netplay_mitm_server(
@@ -843,6 +895,16 @@ static int action_start_core_lock(
    return ret;
 }
 
+#ifdef HAVE_CORE_SIGNATURES
+static int action_start_core_signature_check(
+      const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   core_trust_runtime_set_checks(true);
+   return 0;
+}
+#endif
+
 static int action_start_core_set_standalone_exempt(
       const char *path, const char *label,
       unsigned type, size_t idx, size_t entry_idx)
@@ -893,11 +955,41 @@ static int action_start_core_set_standalone_exempt(
    return 0;
 }
 
+static int action_start_session_slot_clear(
+      const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   if (type >= MENU_SETTINGS_SESSION_SLOT_BASE
+         && type <= MENU_SETTINGS_SESSION_SLOT_LAST)
+      menu_session_setup_clear_rom(type - MENU_SETTINGS_SESSION_SLOT_BASE);
+   menu_st->flags &= ~MENU_ST_FLAG_PREVENT_POPULATE;
+   menu_st->flags |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   return 0;
+}
+
+static int action_start_session_core_clear(
+      const char *path, const char *label,
+      unsigned type, size_t idx, size_t entry_idx)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_session_setup_clear_core();
+   menu_st->flags &= ~MENU_ST_FLAG_PREVENT_POPULATE;
+   menu_st->flags |=  MENU_ST_FLAG_ENTRIES_NEED_REFRESH;
+   return 0;
+}
+
 static int action_start_lookup_setting(
       const char *path, const char *label,
       unsigned type, size_t idx, size_t entry_idx)
 {
    return menu_setting_set(type, MENU_ACTION_START, false);
+}
+
+bool menu_cbs_start_resets_setting(const menu_file_list_cbs_t *cbs)
+{
+   return cbs && cbs->action_start == action_start_lookup_setting
+         && menu_setting_start_resets(cbs->setting);
 }
 
 static int menu_cbs_init_bind_start_compare_label(menu_file_list_cbs_t *cbs)
@@ -909,6 +1001,12 @@ static int menu_cbs_init_bind_start_compare_label(menu_file_list_cbs_t *cbs)
          case MENU_ENUM_LABEL_CORE_LIST:
          case MENU_ENUM_LABEL_CORE_LIST_UNLOAD:
             BIND_ACTION_START(cbs, action_start_load_core);
+            break;
+         case MENU_ENUM_LABEL_SESSION_ADD_ROM:
+            BIND_ACTION_START(cbs, action_start_session_slot_clear);
+            break;
+         case MENU_ENUM_LABEL_SESSION_CORE:
+            BIND_ACTION_START(cbs, action_start_session_core_clear);
             break;
          case MENU_ENUM_LABEL_RESTART_CONTENT:
             BIND_ACTION_START(cbs, action_start_restart_content);
@@ -935,6 +1033,11 @@ static int menu_cbs_init_bind_start_compare_label(menu_file_list_cbs_t *cbs)
          case MENU_ENUM_LABEL_AUDIO_DSP_PLUGIN:
             BIND_ACTION_START(cbs, action_start_audio_dsp_plugin_file_load);
             break;
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+         case MENU_ENUM_LABEL_VIDEO_VULKAN_DRIVER_PATH:
+            BIND_ACTION_START(cbs, action_start_vulkan_driver_path);
+            break;
+#endif
          case MENU_ENUM_LABEL_VIDEO_SHADER_PASS:
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
             BIND_ACTION_START(cbs, action_start_shader_pass);
@@ -948,6 +1051,11 @@ static int menu_cbs_init_bind_start_compare_label(menu_file_list_cbs_t *cbs)
          case MENU_ENUM_LABEL_VIDEO_SHADER_FILTER_PASS:
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
             BIND_ACTION_START(cbs, action_start_shader_filter_pass);
+#endif
+            break;
+         case MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_RES_PASS:
+#if defined(HAVE_SLANG)
+            BIND_ACTION_START(cbs, action_start_shader_simulated_res_pass);
 #endif
             break;
          case MENU_ENUM_LABEL_SHADER_WATCH_FOR_CHANGES:
@@ -1071,10 +1179,18 @@ static int menu_cbs_init_bind_start_compare_type(menu_file_list_cbs_t *cbs,
    {
       BIND_ACTION_START(cbs, action_start_core_setting);
    }
+   else if (   (type >= MENU_SETTINGS_SESSION_SLOT_BASE)
+            && (type <= MENU_SETTINGS_SESSION_SLOT_LAST))
+   {
+      BIND_ACTION_START(cbs, action_start_session_slot_clear);
+   }
    else
    {
       switch (type)
       {
+         case MENU_SETTINGS_SESSION_CORE:
+            BIND_ACTION_START(cbs, action_start_session_core_clear);
+            break;
          case FILE_TYPE_PLAYLIST_COLLECTION:
             BIND_ACTION_START(cbs, action_ok_push_playlist_manager_settings);
             break;
@@ -1089,6 +1205,11 @@ static int menu_cbs_init_bind_start_compare_type(menu_file_list_cbs_t *cbs,
          case MENU_SETTING_ACTION_CORE_LOCK:
             BIND_ACTION_START(cbs, action_start_core_lock);
             break;
+#ifdef HAVE_CORE_SIGNATURES
+         case MENU_SETTING_ACTION_CORE_SIGNATURE_CHECK:
+            BIND_ACTION_START(cbs, action_start_core_signature_check);
+            break;
+#endif
          case MENU_SETTING_ACTION_CORE_SET_STANDALONE_EXEMPT:
             BIND_ACTION_START(cbs, action_start_core_set_standalone_exempt);
             break;

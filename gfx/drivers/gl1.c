@@ -36,6 +36,7 @@
 #include <retro_math.h>
 #include <gfx/video_frame.h>
 #include <gfx/scaler/pixconv.h>
+#include <memalign.h>
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -220,6 +221,15 @@ struct gl1_views_fbo
 };
 #endif
 
+#ifdef HAVE_THREADS
+typedef struct gl1_menu_mem
+{
+   struct gl1_menu_mem *next;
+   void *pixels;
+   size_t size;
+} gl1_menu_mem_t;
+#endif
+
 typedef struct gl1
 {
    struct video_viewport vp;
@@ -228,7 +238,6 @@ typedef struct gl1
 
    void *ctx_data;
    const gfx_ctx_driver_t *ctx_driver;
-   struct string_list *extensions;
    struct video_tex_info tex_info;
    void *readback_buffer_screenshot;
    GLuint *overlay_tex;
@@ -238,6 +247,10 @@ typedef struct gl1
    const float *vertex_ptr;
    const float *white_color_ptr;
    unsigned char *menu_frame;
+   const unsigned char *menu_source;
+#ifdef HAVE_THREADS
+   gl1_menu_mem_t *menu_mem;
+#endif
    unsigned char *video_buf;
    unsigned char *menu_video_buf;
    size_t menu_frame_cap;
@@ -372,8 +385,11 @@ typedef struct gl1
       GLuint                    blend_prog;
       GLint                     loc_mode;
       GLint                     loc_height;
+      /* The vertex alpha views are drawn at, gl1_views_alpha's */
+      GLfloat                   alpha;
       /* For get_flags on the main thread: whether views may be drawn,
-       * and whether the last frame with a map was drawn whole. */
+       * and whether a map is drawn whole: the last frame's, or with
+       * none whether one would be. */
       retro_atomic_int_t        allowed;
       retro_atomic_int_t        fallback;
       bool                      tried;
@@ -950,7 +966,7 @@ static void gl1_raster_font_render_message(gl1_t *gl,
       GLfloat scale, const GLfloat color[4], GLfloat pos_x, GLfloat pos_y,
       float inv_tex_size_x,
       float inv_tex_size_y,
-      float inv_win_width,
+      float win_width,
       float inv_win_height,
       unsigned text_align)
 {
@@ -965,7 +981,8 @@ static void gl1_raster_font_render_message(gl1_t *gl,
    GLfloat *font_tex_coords               = font->font_tex_coords;
    GLfloat *font_vertex                   = font->font_vertex;
    GLfloat *font_color                    = font->font_color;
-   int pre_x                              = roundf(pos_x * VIDEO_SCALE_W(gl->vp.dims));
+   float inv_win_width                    = 1.0f / win_width;
+   int pre_x                              = roundf(pos_x * win_width);
    const struct font_glyph* (*get_glyph)(void*, uint32_t)
                                           = font->font_driver->get_glyph;
    void *font_data                        = font->font_data;
@@ -1111,7 +1128,7 @@ static void gl1_raster_font_render_msg(
             ? gl->screen_dims : gl->frame_dims;
       float inv_tex_size_x    = 1.0f / VIDEO_SCALE_W(font->tex_dims);
       float inv_tex_size_y    = 1.0f / VIDEO_SCALE_H(font->tex_dims);
-      float inv_win_width;
+      float win_width;
       float inv_win_height;
       /* setup_viewport may change gl->vp, so capture inv_win_width/height
        * AFTER it runs — otherwise the vertex math uses one viewport while
@@ -1120,7 +1137,7 @@ static void gl1_raster_font_render_msg(
        * gl->vp as-is. */
       if (!font->block)
          gl1_raster_font_setup_viewport(gl, dims, font, full_screen);
-      inv_win_width           = 1.0f / VIDEO_SCALE_W(gl->vp.dims);
+      win_width               = VIDEO_SCALE_W(gl->vp.dims) / rp.x_scale;
       inv_win_height          = 1.0f / VIDEO_SCALE_H(gl->vp.dims);
 
       if (msg && *msg
@@ -1137,11 +1154,11 @@ static void gl1_raster_font_render_msg(
 
             gl1_raster_font_render_message(gl, font, msg, msg_len, scale,
                   color_dark,
-                  x + scale * drop_x / VIDEO_SCALE_W(gl->vp.dims),
+                  x + scale * drop_x / win_width,
                   y + scale * drop_y / VIDEO_SCALE_H(gl->vp.dims),
                   inv_tex_size_x,
                   inv_tex_size_y,
-                  inv_win_width,
+                  win_width,
                   inv_win_height,
                   text_align);
          }
@@ -1151,7 +1168,7 @@ static void gl1_raster_font_render_msg(
                x, y,
                inv_tex_size_x,
                inv_tex_size_y,
-               inv_win_width,
+               win_width,
                inv_win_height,
                text_align);
       }
@@ -1373,7 +1390,27 @@ static void gl1_overlay_tex_geom(void *data,
 
 #ifdef GL1_VIEWS
 static void gl1_views_publish(gl1_t *gl1);
+static void gl1_views_init(gl1_t *gl1);
+static bool gl1_views_whole(const gl1_t *gl1, unsigned stereo, bool ui);
 #endif
+
+/* Exact-token search over the driver-owned GL_EXTENSIONS string,
+ * borrowed for the lookups at init instead of split into a list. */
+static bool gl1_extension_listed(const char *exts, const char *name)
+{
+   size_t name_len = strlen(name);
+   const char *pos = exts;
+   if (!pos)
+      return false;
+   while ((pos = strstr(pos, name)))
+   {
+      if (     (pos == exts || pos[-1] == ' ')
+            && (pos[name_len] == ' ' || pos[name_len] == '\0'))
+         return true;
+      pos += name_len;
+   }
+   return false;
+}
 
 static void *gl1_init(const video_info_t *video)
 {
@@ -1550,15 +1587,9 @@ static void *gl1_init(const video_info_t *video)
          video->rgb32 ? "32-bit" : "16-bit",
          gl1->scrgb.active ? "scRGB" : "SDR");
 
-   if (extensions && *extensions)
-      gl1->extensions = string_split(extensions, " ");
-
    RARCH_LOG("[GL1] Vendor: %s, Renderer: %s.\n", vendor, renderer);
    RARCH_LOG("[GL1] Version: %s.\n", version);
    RARCH_LOG("[GL1] Extensions: %s.\n", extensions);
-
-   if (version && *version)
-      video_driver_set_gpu_api_version_string(version);
 
    if (gl1->ctx_driver->input_driver)
    {
@@ -1570,7 +1601,7 @@ static void *gl1_init(const video_info_t *video)
 
    if (video_smooth)
       gl1->flags     |= GL1_FLAG_SMOOTH;
-   if (string_list_find_elem(gl1->extensions, "GL_EXT_bgra"))
+   if (gl1_extension_listed(extensions, "GL_EXT_bgra"))
       gl1->flags     |= GL1_FLAG_SUPPORTS_BGRA;
 
    /* GL_UNSIGNED_SHORT_4_4_4_4 became core in GL 1.2 (1998); strict
@@ -1581,7 +1612,7 @@ static void *gl1_init(const video_info_t *video)
 #ifndef VITA
    if (     gl1->version_major  >  1
          || (gl1->version_major == 1 && gl1->version_minor >= 2)
-         || string_list_find_elem(gl1->extensions, "GL_EXT_packed_pixels"))
+         || gl1_extension_listed(extensions, "GL_EXT_packed_pixels"))
       gl1->flags     |= GL1_FLAG_SUPPORTS_PACKED_PIXELS;
    if (     gl1->version_major  >  1
          || (gl1->version_major == 1 && gl1->version_minor >= 2))
@@ -1615,6 +1646,12 @@ static void *gl1_init(const video_info_t *video)
 
 #ifdef GL1_VIEWS
    gl1_views_publish(gl1);
+   /* Read before the first frame */
+   if (settings->uints.video_stereo_mode != VIDEO_STEREO_MODE_2D)
+      gl1_views_init(gl1);
+   retro_atomic_store_release_int(&gl1->views.fallback,
+         gl1_views_whole(gl1, settings->uints.video_stereo_mode, false)
+         ? 1 : 0);
 #endif
    return gl1;
 
@@ -1622,8 +1659,6 @@ error:
    video_context_driver_free();
    if (gl1)
    {
-      if (gl1->extensions)
-         string_list_free(gl1->extensions);
       free(gl1);
    }
    return NULL;
@@ -2371,6 +2406,9 @@ struct gl1_views_draw
 static void gl1_views_draw_direct(gl1_t *gl1,
       const struct gl1_views_draw *d, unsigned view,
       const video_views_rect_t *dst, const video_views_rect_t *cut);
+static void gl1_views_alpha(gl1_t *gl1, unsigned alpha);
+static void gl1_views_fill(gl1_t *gl1, const struct gl1_views_draw *d,
+      const video_views_rect_t *cut, unsigned alpha);
 static bool gl1_views_target_make(gl1_t *gl1, struct gl1_views_fbo *t,
       unsigned dims);
 static bool gl1_views_target_retire(gl1_t *gl1, struct gl1_views_fbo *t);
@@ -2381,11 +2419,13 @@ static bool gl1_views_target_retire(gl1_t *gl1, struct gl1_views_fbo *t);
 #define VV_FN(name)                     gl1_vv_##name
 #define VV_DRV                          gl1_t
 #define VV_CHAIN                        gl1_t
-#define VV_CREATE_STOCK(drv)            ((void*)(drv))
+#define VV_CREATE_STOCK(drv, n)         ((void*)(drv))
 #define VV_SYNC_PARAMS(drv, c)          ((void)0)
 #define VV_DRAW                         struct gl1_views_draw
-#define VV_DIRECT(p, d, v, r, c)        gl1_views_draw_direct(p, d, v, r, c)
+#define VV_DIRECT(p, d, v, r, c, n)     gl1_views_draw_direct(p, d, v, r, c)
 #define VV_PASS(p, d, f, r, c, a)       ((void)0)
+#define VV_ALPHA(p, d, a)               gl1_views_alpha(p, a)
+#define VV_FILL(p, d, c, a)             gl1_views_fill(p, d, c, a)
 #define VV_TARGET                       struct gl1_views_fbo
 #define VV_TARGET_MAKE(drv, t, dims)    gl1_views_target_make(drv, t, dims)
 #define VV_TARGET_RETIRE(drv, t)        gl1_views_target_retire(drv, t)
@@ -2445,7 +2485,8 @@ static const char *gl1_views_blend_frag_src[] = {
 };
 
 /* The framebuffer objects, blending and program the canvas and the UI
- * layer take, found on first use: most sessions never draw views */
+ * layer take, found on first use or in a stereo mode: most sessions
+ * never draw views */
 static void gl1_views_init(gl1_t *gl1)
 {
    GLint status = 0;
@@ -2551,25 +2592,24 @@ static void gl1_views_release(gl1_t *gl1)
    gl1->views.blend_prog = 0;
 }
 
-/* @tex over the whole viewport, unblended: s and t to @s1 and @t1, with
- * @flip its first row at the top, as a frame's is uploaded, else at the
- * bottom, as a framebuffer's is drawn. @rotate: as the frame is. */
+/* @tex over the whole viewport at vertex alpha @alpha, or with no @tex
+ * black: s and t to @s1 and @t1, with @flip its first row at the top,
+ * as a frame's is uploaded, else at the bottom, as a framebuffer's is
+ * drawn. @rotate: as the frame is. */
 static void gl1_views_quad(gl1_t *gl1, GLuint tex, float s1, float t1,
-      bool flip, bool rotate)
+      bool flip, bool rotate, float alpha)
 {
+   unsigned i;
    static const float vertices[] = {
       -1.0f, -1.0f, 0.0f,
       -1.0f,  1.0f, 0.0f,
        1.0f, -1.0f, 0.0f,
        1.0f,  1.0f, 0.0f,
    };
-   static const float colors[]   = {
-      1.0f, 1.0f, 1.0f, 1.0f,
-      1.0f, 1.0f, 1.0f, 1.0f,
-      1.0f, 1.0f, 1.0f, 1.0f,
-      1.0f, 1.0f, 1.0f, 1.0f
-   };
+   float colors[16];
    float texcoords[8];
+   for (i = 0; i < 16; i++)
+      colors[i] = ((i & 3) == 3) ? alpha : (tex ? 1.0f : 0.0f);
    texcoords[0] = 0.0f;
    texcoords[1] = flip ? t1 : 0.0f;
    texcoords[2] = 0.0f;
@@ -2582,8 +2622,13 @@ static void gl1_views_quad(gl1_t *gl1, GLuint tex, float s1, float t1,
    glDisable(GL_DEPTH_TEST);
    glDisable(GL_CULL_FACE);
    glDisable(GL_STENCIL_TEST);
-   glEnable(GL_TEXTURE_2D);
-   glBindTexture(GL_TEXTURE_2D, tex);
+   if (tex)
+   {
+      glEnable(GL_TEXTURE_2D);
+      glBindTexture(GL_TEXTURE_2D, tex);
+   }
+   else
+      glDisable(GL_TEXTURE_2D);
 
    glMatrixMode(GL_PROJECTION);
    glPushMatrix();
@@ -2604,6 +2649,8 @@ static void gl1_views_quad(gl1_t *gl1, GLuint tex, float s1, float t1,
    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
    glDisableClientState(GL_VERTEX_ARRAY);
    glDisableClientState(GL_COLOR_ARRAY);
+   if (!tex)
+      glEnable(GL_TEXTURE_2D);
 
    glMatrixMode(GL_MODELVIEW);
    glPopMatrix();
@@ -2640,23 +2687,73 @@ static void gl1_views_draw_direct(gl1_t *gl1,
    glEnable(GL_SCISSOR_TEST);
    glScissor(sc[0], sc[1], sc[2], sc[3]);
    gl1_views_quad(gl1, gl1->views.tex[view], (float)v->width / pot_w,
-         (float)v->height / pot_h, true, true);
+         (float)v->height / pot_h, true, true, gl1->views.alpha);
    glDisable(GL_SCISSOR_TEST);
 }
 
+/* The views drawn after at @alpha: vertex alpha, blended as the
+ * overlay is; at 255 not blended */
+static void gl1_views_alpha(gl1_t *gl1, unsigned alpha)
+{
+   gl1->views.alpha = (GLfloat)alpha / 255.0f;
+   if (alpha < 255)
+   {
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   }
+   else
+      glDisable(GL_BLEND);
+}
+
+/* @cut black at @alpha, for a blank inset: cleared to the views' clear
+ * colour when solid, else an untextured quad under gl1_views_alpha's
+ * blend */
+static void gl1_views_fill(gl1_t *gl1, const struct gl1_views_draw *d,
+      const video_views_rect_t *cut, unsigned alpha)
+{
+   GLint sc[4];
+   gl1_views_gl_rect(cut, d->target_height, sc);
+   glEnable(GL_SCISSOR_TEST);
+   glScissor(sc[0], sc[1], sc[2], sc[3]);
+   if (alpha >= 255)
+      glClear(GL_COLOR_BUFFER_BIT);
+   else
+   {
+      glViewport(sc[0], sc[1], sc[2], sc[3]);
+      gl1_views_quad(gl1, 0, 1.0f, 1.0f, false, false, gl1->views.alpha);
+   }
+   glDisable(GL_SCISSOR_TEST);
+}
+
+/* Without a map, whether one would be drawn whole: under scRGB, and
+ * once the GL is known to lack them, in anaglyph or interlaced without
+ * the canvas's blend and with @ui in each eye without the layer */
+static bool gl1_views_whole(const gl1_t *gl1, unsigned stereo, bool ui)
+{
+   return !gl1_views_allowed(gl1)
+      || (   gl1->views.tried
+          && (   (   !gl1->views.blend_prog
+                  && (   stereo == VIDEO_STEREO_MODE_ANAGLYPH
+                      || stereo == VIDEO_STEREO_MODE_INTERLACED))
+              || (!gl1->views.fbo && ui)));
+}
+
 /* Whether this frame draws its views, with each drawn view's chain
- * picked and the rectangle its first placement takes, and in *blend
- * whether into the canvas. Drawn whole when the stereo mode or the UI
+ * picked and the rectangle its first placement takes, in *blend
+ * whether into the canvas, and in *fallback whether a map, sent or
+ * not, is drawn whole. Drawn whole when the stereo mode or the UI
  * would need a canvas or layer the GL can't make. */
 static bool gl1_views_setup(gl1_t *gl1, video_frame_info_t *video_info,
-      const void *frame, const char *msg, bool *blend,
-      gl1_t **chains, video_views_rect_t *rects)
+      const void *frame, const char *msg, bool *blend, bool *fallback,
+      gl1_t **chains, video_views_rect_t *rects, video_views_picks_t *picks)
 {
-   bool views, per_eye, ui;
+   bool views, per_eye, ui, whole;
    const video_views_layout_t *layout = &video_info->views_layout;
-   bool offscreen = video_info->views.num_views && layout->offscreen;
+   bool offscreen  = video_info->views.num_views && layout->offscreen;
+   unsigned stereo = video_info->views_settings.stereo_mode;
 
-   if (video_info->views.num_views && !gl1->views.tried)
+   if (     (video_info->views.num_views || stereo != VIDEO_STEREO_MODE_2D)
+         && !gl1->views.tried)
       gl1_views_init(gl1);
    *blend = offscreen && gl1->views.blend_prog
       && gl1_vv_target_ensure(gl1, &gl1->views.canvas_target,
@@ -2678,8 +2775,19 @@ static bool gl1_views_setup(gl1_t *gl1, video_frame_info_t *video_info,
       && video_views_fit_frame(&video_info->views, gl1->frame_dims)
       && gl1_vv_pick_chains(gl1, &gl1->views.chains, &video_info->views,
             layout, true, *blend || !layout->offscreen,
-            *blend ? layout->canvas_dims : video_info->dims, chains, rects);
+            *blend ? layout->canvas_dims : video_info->dims, chains, rects,
+            picks);
    *blend = views && *blend;
+   /* Without a map, what one would get */
+   ui = VIDEO_VIEWS_UI_WANTED(
+            stereo == VIDEO_STEREO_MODE_SBS_HALF
+         || stereo == VIDEO_STEREO_MODE_SBS_FULL
+         || stereo == VIDEO_STEREO_MODE_TOP_BOTTOM,
+         (gl1->flags & GL1_FLAG_MENU_TEXTURE_ENABLE), msg,
+         video_info->statistics_show,
+         video_info->widgets_visible);
+   whole  = gl1_views_whole(gl1, stereo, ui);
+   *fallback = video_info->views.num_views ? !views : whole;
    if (views && !gl1->views.direct_seen)
    {
       gl1->views.direct_seen = true;
@@ -2713,7 +2821,7 @@ static void gl1_views_write(gl1_t *gl1, const video_frame_info_t *video_info,
 /* Draws the views into the window, or with @blend into the canvas,
  * whose halves one pass then blends into the window */
 static void gl1_views_render(gl1_t *gl1, const video_frame_info_t *video_info,
-      gl1_t **chains, bool blend)
+      gl1_t **chains, const video_views_picks_t *picks, bool blend)
 {
    struct gl1_views_draw d;
    const video_views_layout_t *layout = &video_info->views_layout;
@@ -2724,6 +2832,7 @@ static void gl1_views_render(gl1_t *gl1, const video_frame_info_t *video_info,
       gl1->scrgb.BindFramebuffer(GL_FRAMEBUFFER, gl1->views.canvas.fbo);
    glDisable(GL_SCISSOR_TEST);
    glDisable(GL_BLEND);
+   gl1->views.alpha = 1.0f;
    glViewport(0, 0, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
    glClearColor(0.0f, 0.0f, 0.0f, blend ? 0.0f : 1.0f);
    glClear(GL_COLOR_BUFFER_BIT);
@@ -2731,7 +2840,7 @@ static void gl1_views_render(gl1_t *gl1, const video_frame_info_t *video_info,
    d.video_info    = video_info;
    d.target_height = VIDEO_SCALE_H(dims);
    gl1_vv_draw_placements(gl1, &d, layout, chains,
-         blend || !layout->offscreen, dims, true);
+         blend || !layout->offscreen, dims, picks, picks->stocked);
 
    if (blend)
    {
@@ -2749,7 +2858,8 @@ static void gl1_views_render(gl1_t *gl1, const video_frame_info_t *video_info,
       if (gl1->views.loc_height >= 0)
          gl1->scrgb.Uniform1f(gl1->views.loc_height,
                (float)VIDEO_SCALE_H(layout->canvas_dims));
-      gl1_views_quad(gl1, gl1->views.canvas.tex, 1.0f, 1.0f, false, false);
+      gl1_views_quad(gl1, gl1->views.canvas.tex, 1.0f, 1.0f, false, false,
+            1.0f);
       gl1->scrgb.UseProgram(0);
    }
    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -2804,7 +2914,8 @@ static void gl1_views_ui_end(gl1_t *gl1, video_frame_info_t *video_info)
       gl1_views_gl_rect(&layout->areas[a], VIDEO_SCALE_H(video_info->dims),
             vp);
       glViewport(vp[0], vp[1], vp[2], vp[3]);
-      gl1_views_quad(gl1, gl1->views.ui.tex, 1.0f, 1.0f, false, false);
+      gl1_views_quad(gl1, gl1->views.ui.tex, 1.0f, 1.0f, false, false,
+            1.0f);
    }
    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
    gl1_set_viewport(gl1, video_info->dims, gl1->views.active, true);
@@ -2866,8 +2977,10 @@ static bool gl1_frame(void *data, const void *frame,
 #ifdef GL1_VIEWS
    gl1_t *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
+   video_views_picks_t view_picks;
    bool views                       = false;
    bool views_blend                 = false;
+   bool views_fallback              = false;
    bool views_ui                    = false;
 #endif
 
@@ -3015,15 +3128,16 @@ static bool gl1_frame(void *data, const void *frame,
 
 #ifdef GL1_VIEWS
    views = gl1_views_setup(gl1, video_info, frame, msg, &views_blend,
-         view_chains, view_rects);
+         &views_fallback, view_chains, view_rects, &view_picks);
    /* gl1->vp is the whole window while views draw. */
    if (views != gl1->views.active)
    {
       gl1->views.active = views;
       gl1_set_viewport(gl1, video_info->dims, views, true);
    }
-   retro_atomic_store_release_int(&gl1->views.fallback,
-         (video_info->views.num_views && !views) ? 1 : 0);
+   if (!video_views_chains_behind(&gl1->views.chains, &video_info->views))
+      retro_atomic_store_release_int(&gl1->views.fallback,
+            views_fallback ? 1 : 0);
    gl1_views_publish(gl1);
 #endif
 
@@ -3039,7 +3153,8 @@ static bool gl1_frame(void *data, const void *frame,
       {
          gl1_views_write(gl1, video_info, view_chains, frame_to_copy,
                src_row, src_fmt);
-         gl1_views_render(gl1, video_info, view_chains, views_blend);
+         gl1_views_render(gl1, video_info, view_chains, &view_picks,
+               views_blend);
       }
       else
 #endif
@@ -3122,7 +3237,7 @@ static bool gl1_frame(void *data, const void *frame,
 #endif
 
 #ifdef HAVE_MENU
-   if (gl1->menu_frame && menu_is_alive)
+   if (gl1->menu_source && menu_is_alive)
    {
       bool fb_4444;
 
@@ -3167,7 +3282,7 @@ static bool gl1_frame(void *data, const void *frame,
              * R in bits 15..12, G 11..8, B 7..4, A 3..0), which is what
              * GL_UNSIGNED_SHORT_4_4_4_4 reads on LE and BE hosts alike,
              * so it is uploaded from RGUI's buffer at its pitch. */
-            frame_to_copy = gl1->menu_frame;
+            frame_to_copy = gl1->menu_source;
             src_row       = pitch >> 1;
          }
          else
@@ -3176,7 +3291,7 @@ static bool gl1_frame(void *data, const void *frame,
              * GL_EXT_packed_pixels (and for the Vita build).  This
              * preserves the original behaviour. */
             conv_rgba4444_argb8888(gl1->menu_video_buf,
-                  gl1->menu_frame, width, height,
+                  gl1->menu_source, width, height,
                   pot_width * sizeof(unsigned), pitch);
             frame_to_copy = gl1->menu_video_buf;
             src_row       = pot_width;
@@ -3201,7 +3316,8 @@ static bool gl1_frame(void *data, const void *frame,
             if (gl1->views.active)
             {
                struct video_viewport vp;
-               memset(&vp, 0, sizeof(vp));
+               vp.pos       = 0;
+               vp.dims      = 0;
                vp.full_dims = video_info->dims;
                video_driver_update_viewport(&vp, false,
                      (gl1->flags & GL1_FLAG_KEEP_ASPECT) ? true : false,
@@ -3513,6 +3629,80 @@ static bool gl1_focus(void *data)
 
 static bool gl1_suppress_screensaver(void *data, bool enable) { return false; }
 
+/* Context-owner menu storage. The wrapper writes only retired slots; the
+ * current source stays retained for every redraw until another is published. */
+#ifdef HAVE_THREADS
+static gl1_menu_mem_t *gl1_menu_mem_find(gl1_t *gl1,
+      const void *pixels)
+{
+   gl1_menu_mem_t *m;
+   for (m = gl1->menu_mem; m; m = m->next)
+      if (m->pixels == pixels)
+         return m;
+   return NULL;
+}
+
+static void *gl1_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   gl1_t *gl1 = (gl1_t*)data;
+   gl1_menu_mem_t *m;
+   unsigned count = 0;
+   if (!id)
+      return NULL;
+   *id = 0;
+   if (!gl1 || !size)
+      return NULL;
+   /* The wrapper owns a fixed number of outstanding menu allocations. */
+   for (m = gl1->menu_mem; m; m = m->next)
+      if (++count == VIDEO_THREAD_MENU_MEM)
+         return NULL;
+   if (!(m = (gl1_menu_mem_t*)malloc(sizeof(*m))))
+      return NULL;
+   if (!(m->pixels = memalign_alloc(64, size)))
+   {
+      free(m);
+      return NULL;
+   }
+   m->size = size;
+   m->next = gl1->menu_mem;
+   gl1->menu_mem = m;
+   *id = (uintptr_t)m;
+   return m->pixels;
+}
+
+static bool gl1_menu_mem_ready(void *data, uintptr_t id)
+{
+   gl1_t *gl1 = (gl1_t*)data;
+   gl1_menu_mem_t *m;
+   if (!gl1)
+      return true;
+   for (m = gl1->menu_mem; m; m = m->next)
+      if ((uintptr_t)m == id)
+         return gl1->menu_source != m->pixels;
+   return true;
+}
+
+static void gl1_menu_mem_free(void *data, uintptr_t id)
+{
+   gl1_t *gl1 = (gl1_t*)data;
+   gl1_menu_mem_t **at, *m;
+   if (!gl1)
+      return;
+   for (at = &gl1->menu_mem; *at; at = &(*at)->next)
+      if ((uintptr_t)*at == id)
+      {
+         m = *at;
+         *at = m->next;
+         if (gl1->menu_source == m->pixels)
+            gl1->menu_source = NULL;
+         memalign_free(m->pixels);
+         free(m);
+         return;
+      }
+}
+
+#endif
+
 static void gl1_free(void *data)
 {
    gl1_t *gl1 = (gl1_t*)data;
@@ -3545,6 +3735,11 @@ static void gl1_free(void *data)
    if (gl1->menu_frame)
       free(gl1->menu_frame);
    gl1->menu_frame = NULL;
+   gl1->menu_source = NULL;
+#ifdef HAVE_THREADS
+   while (gl1->menu_mem)
+      gl1_menu_mem_free(gl1, (uintptr_t)gl1->menu_mem);
+#endif
 
    if (gl1->video_buf)
       free(gl1->video_buf);
@@ -3579,9 +3774,6 @@ static void gl1_free(void *data)
    gl1_free_overlay(gl1);
 #endif
 
-   if (gl1->extensions)
-      string_list_free(gl1->extensions);
-   gl1->extensions = NULL;
 
    if (gl1->ctx_driver && gl1->ctx_driver->destroy)
       gl1->ctx_driver->destroy(gl1->ctx_data);
@@ -3625,10 +3817,8 @@ static void gl1_viewport_info(void *data, struct video_viewport *vp)
 static bool gl1_read_viewport_internal(gl1_t *gl1, uint8_t *buffer,
       bool is_idle, bool bgrx)
 {
-   unsigned num_pixels = 0;
-
-   num_pixels                      = VIDEO_SCALE_AREA(gl1->vp.dims);
-   gl1->readback_buffer_screenshot = malloc(num_pixels * sizeof(uint32_t));
+   gl1->readback_buffer_screenshot = malloc(
+         VIDEO_SCALE_AREA(gl1->vp.dims) * sizeof(uint32_t));
 
    if (!gl1->readback_buffer_screenshot)
       return false;
@@ -3696,6 +3886,10 @@ static void gl1_set_texture_frame(void *data,
    unsigned pitch            = VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2);
    gl1_t              *gl1   = (gl1_t*)data;
    size_t required;
+   bool borrowed             = false;
+#ifdef HAVE_THREADS
+   gl1_menu_mem_t *loan;
+#endif
    /* What the last frame carried, not what the setting says now: the
     * video thread applies this in thread_update_driver_state(). */
    bool menu_linear_filter;
@@ -3710,9 +3904,17 @@ static void gl1_set_texture_frame(void *data,
    else
       gl1->flags            &= ~GL1_FLAG_MENU_SMOOTH;
 
+   if ((size_t)pitch > (size_t)-1 / VIDEO_SCALE_H(dims))
+      return;
    required = (size_t)pitch * (size_t)VIDEO_SCALE_H(dims);
+#ifdef HAVE_THREADS
+   loan = gl1_menu_mem_find(gl1, frame);
+   if (loan && loan->size < required)
+      return;
+   borrowed = loan != NULL;
+#endif
 
-   if (required > gl1->menu_frame_cap)
+   if (!borrowed && required > gl1->menu_frame_cap)
    {
       /* FIXME? We have to assume the pitch has no
        * extra padding in it because that will
@@ -3733,7 +3935,9 @@ static void gl1_set_texture_frame(void *data,
          || gl1->menu_pitch  != pitch)
       gl1->flags |= GL1_FLAG_MENU_SIZE_CHANGED;
 
-   memcpy(gl1->menu_frame, frame, required);
+   if (!borrowed)
+      memcpy(gl1->menu_frame, frame, required);
+   gl1->menu_source = borrowed ? (const unsigned char*)frame : gl1->menu_frame;
    gl1->menu_dims   = dims;
    gl1->menu_pitch  = pitch;
    gl1->menu_bits   = rgb32 ? 32 : 16;
@@ -4106,13 +4310,38 @@ static const video_poke_interface_t gl1_poke_interface = {
    NULL, /* hw_ring_context_free */
    NULL, /* hw_ring_framebuffer */
    gl1_update_texture,
-#ifdef GL1_VIEWS
    NULL, /* get_swap_interval_cap */
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
    NULL, /* get_last_present_wait */
-   gl1_set_view_count
+#ifdef GL1_VIEWS
+   gl1_set_view_count,
+#else
+   NULL, /* set_view_count */
 #endif
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gl1_menu_mem_ready,
+   gl1_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   gl1_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void gl1_get_poke_interface(void *data,
@@ -4179,8 +4408,8 @@ static bool gl1_overlay_alloc(gl1_t *gl, unsigned num_images,
    for (i = 0; i < num_images; i++)
    {
       /* Default. Stretch to whole screen. */
-      gl1_overlay_tex_geom(gl, i, 0, 0, 1, 1);
-      gl1_overlay_vertex_geom(gl, i, 0, 0, 1, 1);
+      gl1_overlay_tex_geom(gl, (unsigned)i, 0, 0, 1, 1);
+      gl1_overlay_vertex_geom(gl, (unsigned)i, 0, 0, 1, 1);
 
       for (j = 0; j < 16; j++)
          gl->overlay_color_coord[16 * i + j] = 1.0f;
@@ -4485,6 +4714,7 @@ gfx_display_ctx_driver_t gfx_display_ctx_gl1 = {
    false,
    true,
    gfx_display_gl1_scissor_begin,
-   gfx_display_gl1_scissor_end
+   gfx_display_gl1_scissor_end,
+   NULL /* music_upload_row */,
 };
 

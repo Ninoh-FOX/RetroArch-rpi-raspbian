@@ -41,6 +41,7 @@
 #include <string.h>
 
 #include <boolean.h>
+#include <retro_miscellaneous.h>
 #include <compat/strl.h>
 #include <string/stdstring.h>
 #include <net/net_compat.h>
@@ -53,6 +54,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -172,7 +174,7 @@ typedef struct
    int      current;     /* connection whose request is running, or -1 */
    bool     answered;    /* reply_to answered it before command_run returned */
    unsigned serials;
-   char     token[128];
+   char     token[NAME_MAX_LENGTH];
    bool     stdio;       /* serving stdin and stdout, not a port */
 } mcp_server_t;
 
@@ -182,6 +184,8 @@ typedef struct
  * (a content load): a request half read and answers not yet written
  * carry over to the next one. */
 #define MCP_STDIO_OUT_MAX (32 * 1024 * 1024)
+/* room ahead of an answer's JSON for its HTTP status line and headers */
+#define MCP_HEAD_ROOM 512
 
 static const char *const mcp_log_levels[] = {
    "debug", "info", "notice", "warning", "error", "critical", "alert",
@@ -232,23 +236,6 @@ static bool mcp_equal_ct(const char *a, const char *b, size_t len)
    return diff == 0;
 }
 
-/* The first @n characters of @a and @b match, ignoring ASCII case. */
-static bool mcp_prefix_nocase(const char *a, const char *b, size_t n)
-{
-   size_t i;
-   for (i = 0; i < n; i++)
-   {
-      char x = a[i], y = b[i];
-      if (x >= 'A' && x <= 'Z')
-         x = (char)(x - 'A' + 'a');
-      if (y >= 'A' && y <= 'Z')
-         y = (char)(y - 'A' + 'a');
-      if (x != y || !x)
-         return false;
-   }
-   return true;
-}
-
 static void mcp_wipe(void *p, size_t len)
 {
    volatile unsigned char *v = (volatile unsigned char*)p;
@@ -278,13 +265,48 @@ static void mcp_conn_close(struct mcp_conn *c)
    c->fd = -1;
 }
 
-/* Replaces the request in @c with an HTTP response and starts it
- * leaving. @body may be NULL for none. */
-static void mcp_respond(struct mcp_conn *c, int status, const char *reason,
-      const char *extra_headers, const char *body, size_t body_len)
+/* Queues @len bytes at @buf + @off for stdout, and a newline, taking
+ * @buf, which has a byte past them to hold it: an empty queue becomes
+ * @buf, so the answer leaves from where it was written. Dropped past
+ * @max. */
+static void mcp_stdio_queue(char *buf, size_t off, size_t len, size_t max)
 {
-   char   head[512];
-   char  *out;
+   if (mcp_stdio.out_len + len + 1 <= max)
+   {
+      if (!mcp_stdio.out_len)
+      {
+         buf[off + len]     = '\n';
+         free(mcp_stdio.out);
+         mcp_stdio.out      = buf;
+         mcp_stdio.out_sent = off;
+         mcp_stdio.out_len  = off + len + 1;
+         return;
+      }
+      {
+         char *nb = (char*)realloc(mcp_stdio.out,
+               mcp_stdio.out_len + len + 1);
+         if (nb)
+         {
+            memcpy(nb + mcp_stdio.out_len, buf + off, len);
+            nb[mcp_stdio.out_len + len] = '\n';
+            mcp_stdio.out      = nb;
+            mcp_stdio.out_len += len + 1;
+         }
+      }
+   }
+   free(buf);
+}
+
+/* Replaces the request in @c with an HTTP response and starts it
+ * leaving, taking @buf: the body is the @body_len bytes after @room
+ * bytes kept for the status line and headers, written in front of it
+ * there, so it is sent from where it was made. @buf may be NULL for no
+ * body. */
+static void mcp_respond_owned(struct mcp_conn *c, int status,
+      const char *reason, const char *extra_headers, char *buf,
+      size_t room, size_t body_len)
+{
+   char   head[MCP_HEAD_ROOM];
    int    n;
 
    /* stdio has no status line: an answer is its body and a newline,
@@ -294,18 +316,8 @@ static void mcp_respond(struct mcp_conn *c, int status, const char *reason,
       (void)status;
       (void)reason;
       (void)extra_headers;
-      if (body && mcp_stdio.out_len + body_len + 1 <= MCP_STDIO_OUT_MAX)
-      {
-         char *nb = (char*)realloc(mcp_stdio.out,
-               mcp_stdio.out_len + body_len + 1);
-         if (nb)
-         {
-            memcpy(nb + mcp_stdio.out_len, body, body_len);
-            nb[mcp_stdio.out_len + body_len] = '\n';
-            mcp_stdio.out      = nb;
-            mcp_stdio.out_len += body_len + 1;
-         }
-      }
+      if (buf)
+         mcp_stdio_queue(buf, room, body_len, MCP_STDIO_OUT_MAX);
       mcp_conn_close(c);
       return;
    }
@@ -318,39 +330,59 @@ static void mcp_respond(struct mcp_conn *c, int status, const char *reason,
          "Cache-Control: no-store\r\n"
          "Connection: close\r\n\r\n",
          status, reason, (unsigned)body_len,
-         body ? "Content-Type: application/json\r\n" : "",
+         buf ? "Content-Type: application/json\r\n" : "",
          extra_headers ? extra_headers : "");
    if (n < 0 || (size_t)n >= sizeof(head)
-         || !(out = (char*)malloc((size_t)n + body_len)))
+         || (buf && (size_t)n > room)
+         || (!buf && !(buf = (char*)malloc((size_t)n))))
    {
+      free(buf);
       mcp_conn_close(c);
       return;
    }
-   memcpy(out, head, (size_t)n);
-   if (body_len)
-      memcpy(out + n, body, body_len);
+   if (!body_len && !room)
+      room = (size_t)n;
+   memcpy(buf + room - (size_t)n, head, (size_t)n);
    free(c->buf);
-   c->buf   = out;
-   c->len   = (size_t)n + body_len;
-   c->sent  = 0;
+   c->buf   = buf;
+   c->len   = room + body_len;
+   c->sent  = room - (size_t)n;
    c->state = MCP_CONN_WRITING;
    c->since = cpu_features_get_time_usec();
 }
 
-static void mcp_respond_writer(struct mcp_conn *c, rjsonwriter_t *w)
+#define mcp_respond(c, status, reason, extra_headers) \
+   mcp_respond_owned((c), (status), (reason), (extra_headers), NULL, 0, 0)
+
+/* Answers with what @w wrote after mcp_envelope's room, and frees it. */
+static void mcp_respond_json(struct mcp_conn *c, int status,
+      const char *reason, rjsonwriter_t *w)
 {
    int   len  = 0;
-   char *body = rjsonwriter_get_memory_buffer(w, &len);
-   mcp_respond(c, 200, "OK", NULL, body, body ? (size_t)len : 0);
+   char *buf  = rjsonwriter_take_memory_buffer(w, &len);
    rjsonwriter_free(w);
+   if (buf && len >= MCP_HEAD_ROOM)
+      mcp_respond_owned(c, status, reason, NULL, buf, MCP_HEAD_ROOM,
+            (size_t)len - MCP_HEAD_ROOM);
+   else
+   {
+      free(buf);
+      mcp_respond(c, status, reason, NULL);
+   }
 }
+
+#define mcp_respond_writer(c, w) mcp_respond_json((c), 200, "OK", (w))
 
 /* {"jsonrpc":"2.0","id":<id>, */
 static rjsonwriter_t *mcp_envelope(const char *id)
 {
+   static const char room[MCP_HEAD_ROOM] = { 0 };
    rjsonwriter_t *w = rjsonwriter_open_memory();
    if (!w)
       return NULL;
+   /* where the HTTP status line and headers go once the length is
+    * known, so the answer is not copied to put them in front */
+   rjsonwriter_raw(w, room, MCP_HEAD_ROOM);
    MCP_RAW(w, "{\"jsonrpc\":\"2.0\",\"id\":");
    rjsonwriter_raw(w, id && *id ? id : "null", (int)strlen(id && *id ? id : "null"));
    MCP_RAW(w, ",");
@@ -383,14 +415,9 @@ static void mcp_error(struct mcp_conn *c, const char *id, int code,
    MCP_RAW(w, "}}");
    /* HeaderMismatch is a 400; every other error is an answer */
    if (code == MCP_ERR_HEADER_MISMATCH)
-   {
-      int   len  = 0;
-      char *body = rjsonwriter_get_memory_buffer(w, &len);
-      mcp_respond(c, 400, "Bad Request", NULL, body, body ? (size_t)len : 0);
-      rjsonwriter_free(w);
-      return;
-   }
-   mcp_respond_writer(c, w);
+      mcp_respond_json(c, 400, "Bad Request", w);
+   else
+      mcp_respond_writer(c, w);
 }
 
 /* The result's closing: resultType and the server's identity in _meta
@@ -425,13 +452,6 @@ static void mcp_schema_enum(rjsonwriter_t *w, const char *values)
    MCP_RAW(w, "]");
 }
 
-/* What a reply that is rows holds, as a JSON Schema: the rows and their
- * columns, the word that says the reply was cut short, and the cursor
- * the next page is asked with where there is one. All the columns are
- * strings: each is the text's own field, which the server never reads
- * as anything else. @describe is false where an earlier tool in the
- * list described the same columns: every byte of the list is context a
- * client pays for, and five tools answer with what WATCH watches. */
 /* The columns' properties, as a row's or a record's schema takes
  * them, and then the ones every row has: "required":[...]. */
 static void mcp_schema_columns(rjsonwriter_t *w, const struct cmd_rows *rows,
@@ -473,6 +493,13 @@ static void mcp_schema_required(rjsonwriter_t *w,
    MCP_RAW(w, "]");
 }
 
+/* What a reply that is rows holds, as a JSON Schema: the rows and their
+ * columns, the word that says the reply was cut short, and the cursor
+ * the next page is asked with where there is one. All the columns are
+ * strings: each is the text's own field, which the server never reads
+ * as anything else. @describe is false where an earlier tool in the
+ * list described the same columns: every byte of the list is context a
+ * client pays for, and five tools answer with what WATCH watches. */
 static void mcp_schema_rows(rjsonwriter_t *w, const struct cmd_rows *rows,
       bool describe)
 {
@@ -537,6 +564,17 @@ static void mcp_schema_rows(rjsonwriter_t *w, const struct cmd_rows *rows,
          }
          MCP_RAW(w, "}");
       }
+   }
+   /* every line of a reply of several records, the first too */
+   if (rows->more)
+   {
+      MCP_RAW(w, ",");
+      rjsonwriter_add_string(w, rows->more);
+      MCP_RAW(w, ":{\"type\":\"array\",\"items\":{\"type\":\"object\"}");
+      if (describe)
+         MCP_RAW(w, ",\"description\":\"Where several were asked: each, "
+               "as the fields above give the first.\"");
+      MCP_RAW(w, "}");
    }
    MCP_RAW(w, "}");
    /* a record's own fields, or only the rows, are always there */
@@ -617,7 +655,9 @@ static void mcp_tool(rjsonwriter_t *w, const char *name, const char *desc,
       first = false;
       rjsonwriter_add_string(w, p->name);
       rjsonwriter_rawf(w, ":{\"type\":\"%s\",\"description\":",
-            p->type == CMD_PARAM_INT ? "integer" : "string");
+              p->type == CMD_PARAM_INT    ? "integer"
+            : p->type == CMD_PARAM_NUMBER ? "number"
+            : "string");
       rjsonwriter_add_string(w, p->desc ? p->desc : "");
       if (p->values)
          mcp_schema_enum(w, p->values);
@@ -810,8 +850,12 @@ static char *mcp_integer(const char *value)
    return out;
 }
 
-static const char *mcp_integer_args(const struct cmd_action_map *act,
-      struct mcp_request *r)
+/* A number parameter sent as something else, or NULL. An integer's
+ * digits are written out in full; any other number reaches the line as
+ * the client wrote it, JSON's number grammar being one the handlers'
+ * parsers read. */
+static const struct cmd_param *mcp_number_args(
+      const struct cmd_action_map *act, struct mcp_request *r)
 {
    const struct cmd_param *p;
    unsigned i;
@@ -820,14 +864,17 @@ static const char *mcp_integer_args(const struct cmd_action_map *act,
    if (mcp_arg(r, "argument") && !mcp_arg(r, act->params[0].name))
       return NULL;
    for (p = act->params; p->name; p++)
-      if (p->type == CMD_PARAM_INT)
+      if (p->type == CMD_PARAM_INT || p->type == CMD_PARAM_NUMBER)
          for (i = 0; i < r->num_args; i++)
             if (string_is_equal(r->args[i].name, p->name))
             {
                char *value;
-               if (!r->args[i].is_number
-                     || !(value = mcp_integer(r->args[i].value)))
-                  return p->name;
+               if (!r->args[i].is_number)
+                  return p;
+               if (p->type == CMD_PARAM_NUMBER)
+                  continue;
+               if (!(value = mcp_integer(r->args[i].value)))
+                  return p;
                free(r->args[i].value);
                r->args[i].value = value;
             }
@@ -1052,13 +1099,14 @@ static int mcp_trailer(const struct cmd_trailer *tr, size_t n,
       }
       if (line[wl] != ' ')
          continue;
-      /* the number ends the line: "PRESS 1 right+a 4" ran 4 */
+      /* the number ends the line: "PRESS 1 right+a 4" ran 4; a
+       * difference waited on may be below zero, "VALUE -3" */
       for (k = len; k > wl + 1 && line[k - 1] != ' '; k--)
          ;
-      for (j = k; j < len; j++)
+      for (j = k < len && line[k] == '-' ? k + 1 : k; j < len; j++)
          if (line[j] < '0' || line[j] > '9')
             break;
-      if (j < len || k == len)
+      if (j < len || k == len || line[len - 1] == '-')
          continue;
       *num     = line + k;
       *num_len = len - k;
@@ -1130,18 +1178,22 @@ static void mcp_structured_previous(rjsonwriter_t *w, const char *p,
    MCP_RAW(w, "}");
 }
 
-/* A record's fields from the line the command opens with its own
- * name: split by rows->seps in turn, the last field taking the rest,
- * and the trailers on the lines after it. */
-static void mcp_structured_record(rjsonwriter_t *w,
+/* A record's fields from the line at @text, which the command opens
+ * with its own name: split by rows->seps in turn, the last field taking
+ * the rest, and the trailers on the lines after it. Where rows->more
+ * is set, another line opening with the name ends those and is
+ * returned; otherwise @text_end. */
+static const char *mcp_record_fields(rjsonwriter_t *w,
       const struct cmd_rows *rows, const char *name, const char *text,
-      size_t len)
+      const char *text_end)
 {
    const struct cmd_column *col;
-   const char *end      = text + len;
+   const char *end      = text_end;
    const char *p        = text;
-   const char *eol      = (const char*)memchr(text, '\n', len);
+   const char *eol      = (const char*)memchr(text, '\n',
+         (size_t)(text_end - text));
    size_t      name_len = strlen(name);
+   size_t      nseps    = strlen(rows->seps);
    size_t      i        = 0;
    bool        first    = true;
    bool        wrote;
@@ -1151,14 +1203,12 @@ static void mcp_structured_record(rjsonwriter_t *w,
    if ((size_t)(end - p) > name_len && !strncmp(p, name, name_len)
          && p[name_len] == ' ')
       p += name_len + 1;
-   MCP_RAW(w, ",\"structuredContent\":{");
    for (col = rows->columns; col && col->name && p < end; col++, i++)
    {
       const char *stop = end;
-      if (col[1].name)
+      if (col[1].name && nseps)
       {
-         char sep = rows->seps[i] ? rows->seps[i]
-            : rows->seps[strlen(rows->seps) - 1];
+         char sep = rows->seps[i < nseps ? i : nseps - 1];
          const char *q = (const char*)memchr(p, sep, (size_t)(end - p));
          if (q)
             stop = q;
@@ -1172,22 +1222,54 @@ static void mcp_structured_record(rjsonwriter_t *w,
       p = stop < end ? stop + 1 : end;
    }
    wrote = !first;
-   for (p = end; p < text + len; )
+   for (p = end; p < text_end; )
    {
       const char *line = p + 1;
       const char *num;
       size_t      num_len;
       int         t;
       size_t      ntr = 0;
-      eol     = (const char*)memchr(line, '\n', (size_t)(text + len - line));
-      p       = eol ? eol : text + len;
+      eol     = (const char*)memchr(line, '\n', (size_t)(text_end - line));
+      p       = eol ? eol : text_end;
       num     = NULL;
       num_len = 0;
+      /* the next range's own line */
+      if (     rows->more && (size_t)(p - line) > name_len
+            && !strncmp(line, name, name_len) && line[name_len] == ' ')
+         return line;
       while (rows->trailers && rows->trailers[ntr].word)
          ntr++;
       if ((t = mcp_trailer(rows->trailers, ntr, line, p, false, true,
             &num, &num_len)) >= 0)
          mcp_trailer_fields(w, &rows->trailers[t], num, num_len, &wrote);
+   }
+   return text_end;
+}
+
+/* A record, from the line the command opens with its own name; where
+ * there are several such lines, the first, and every one in turn as
+ * rows->more. */
+static void mcp_structured_record(rjsonwriter_t *w,
+      const struct cmd_rows *rows, const char *name, const char *text,
+      size_t len)
+{
+   const char *p;
+   MCP_RAW(w, ",\"structuredContent\":{");
+   p = mcp_record_fields(w, rows, name, text, text + len);
+   if (p < text + len)
+   {
+      MCP_RAW(w, ",");
+      rjsonwriter_add_string(w, rows->more);
+      MCP_RAW(w, ":[");
+      for (p = text; p < text + len; )
+      {
+         if (p != text)
+            MCP_RAW(w, ",");
+         MCP_RAW(w, "{");
+         p = mcp_record_fields(w, rows, name, p, text + len);
+         MCP_RAW(w, "}");
+      }
+      MCP_RAW(w, "]");
    }
    MCP_RAW(w, "}");
 }
@@ -1342,10 +1424,6 @@ static void mcp_structured(rjsonwriter_t *w, const struct cmd_rows *rows,
    MCP_RAW(w, "}");
 }
 
-/* {"content":[{"type":"text","text":<text>}],"isError":<b>}, and the
- * same reply as structuredContent where the command answers rows and
- * the client's revision takes it. The text is what every interface
- * sends, byte for byte: a client that reads it alone sees no change. */
 /* How long the UTF-8 sequence at @p is, or 0 where it is not one. */
 static size_t mcp_utf8_len(const unsigned char *p, size_t left)
 {
@@ -1386,7 +1464,16 @@ static char *mcp_utf8_repair(const char *s, size_t len, size_t *out_len)
    size_t n;
    size_t o = 0;
    char  *out;
-   for (i = 0; i < len; i += n)
+   /* a word at a time while every byte is ASCII, which is nearly every
+    * reply, then a character at a time from the word that is not */
+   for (i = 0; i + sizeof(size_t) <= len; i += sizeof(size_t))
+   {
+      size_t w;
+      memcpy(&w, p + i, sizeof(w));
+      if (w & ((size_t)-1 / 0xFF * 0x80))
+         break;
+   }
+   for (; i < len; i += n)
       if (!(n = mcp_utf8_len(p + i, len - i)))
          break;
    if (i >= len || !(out = (char*)malloc(len * 3 + 1)))
@@ -1410,6 +1497,10 @@ static char *mcp_utf8_repair(const char *s, size_t len, size_t *out_len)
    return out;
 }
 
+/* {"content":[{"type":"text","text":<text>}],"isError":<b>}, and the
+ * same reply as structuredContent where the command answers rows and
+ * the client's revision takes it. The text is what every interface
+ * sends, byte for byte: a client that reads it alone sees no change. */
 static void mcp_tool_result(struct mcp_conn *c, const char *id, bool modern,
       const struct cmd_action_map *act, const char *text, size_t text_len,
       bool is_error)
@@ -1448,21 +1539,47 @@ static void mcp_tool_result(struct mcp_conn *c, const char *id, bool modern,
 /* ------------------------------------------------------------------ */
 /* The command interface                                               */
 
+/* Room in the reply buffer for @len more bytes and a NUL. */
+static bool mcp_reply_grow(mcp_server_t *mcp, size_t len)
+{
+   size_t cap;
+   char  *nb;
+   if (mcp->reply_len + len + 1 <= mcp->reply_cap)
+      return true;
+   cap = (mcp->reply_len + len + 1) * 2;
+   if (!(nb = (char*)realloc(mcp->reply, cap)))
+      return false;
+   mcp->reply     = nb;
+   mcp->reply_cap = cap;
+   return true;
+}
+
 static void mcp_reply(command_t *cmd, const char *data, size_t len)
 {
    mcp_server_t *mcp = (mcp_server_t*)cmd->userptr;
-   if (mcp->reply_len + len + 1 > mcp->reply_cap)
+   /* written where mcp_reply_room lent it: already in place */
+   if (     data == mcp->reply + mcp->reply_len
+         && mcp->reply_len + len < mcp->reply_cap)
    {
-      size_t cap = (mcp->reply_len + len + 1) * 2;
-      char  *nb  = (char*)realloc(mcp->reply, cap);
-      if (!nb)
-         return;
-      mcp->reply     = nb;
-      mcp->reply_cap = cap;
+      mcp->reply_len += len;
+      mcp->reply[mcp->reply_len] = '\0';
+      return;
    }
+   if (!mcp_reply_grow(mcp, len))
+      return;
    memcpy(mcp->reply + mcp->reply_len, data, len);
    mcp->reply_len += len;
    mcp->reply[mcp->reply_len] = '\0';
+}
+
+/* The end of the reply buffer, lent to a command to write its reply
+ * in. */
+static char *mcp_reply_room(command_t *cmd, size_t len)
+{
+   mcp_server_t *mcp = (mcp_server_t*)cmd->userptr;
+   if (!mcp_reply_grow(mcp, len))
+      return NULL;
+   return mcp->reply + mcp->reply_len;
 }
 
 /* A command that answers after it returns asks where to; it is the
@@ -1559,7 +1676,6 @@ static void mcp_take(rjson_t *j, char *dst, size_t size)
 static int mcp_parse(const char *body, size_t len, struct mcp_request *r)
 {
    char key[4][48];
-   int  expect_key[5] = { 0, 1, 0, 0, 0 };
    unsigned depth     = 0;
    rjson_t *j         = rjson_open_buffer(body, len);
    int      err       = 0;
@@ -1591,7 +1707,6 @@ static int mcp_parse(const char *body, size_t len, struct mcp_request *r)
             break;
          }
          depth = 1;
-         expect_key[1] = 1;
          continue;
       }
       if (t == RJSON_OBJECT_END || t == RJSON_ARRAY_END)
@@ -1703,7 +1818,6 @@ static int mcp_parse(const char *body, size_t len, struct mcp_request *r)
             key[depth - 1][0] = '\0';
       }
    }
-   (void)expect_key;
    rjson_free(j);
    return err;
 }
@@ -1717,8 +1831,8 @@ static bool mcp_version_known(const char *v)
    return false;
 }
 
-/* The value of header @name in the header block @head, or NULL; the
- * block is edited to terminate it. Names match without case. */
+/* The value of header @name in the header block @head, or NULL; it
+ * runs to the next "\r\n". Names match without case. */
 static char *mcp_header(char *head, const char *name)
 {
    size_t nl = strlen(name);
@@ -1730,13 +1844,11 @@ static char *mcp_header(char *head, const char *name)
       if (!eol)
          return NULL;
       if ((size_t)(eol - line) > nl && line[nl] == ':'
-            && mcp_prefix_nocase(line, name, nl))
+            && string_starts_with_case_insensitive(line, name))
       {
          char *v = line + nl + 1;
          while (*v == ' ' || *v == '\t')
             v++;
-         /* terminate a copy-free view: the caller reads before the
-          * next lookup, and every lookup scans for "\r\n" afresh */
          return v;
       }
       p = eol;
@@ -1809,7 +1921,7 @@ static bool mcp_token_ok(const mcp_server_t *mcp, const char *v)
    if (!v || !tl)
       return false;
    l = mcp_header_len(v);
-   if (l != 7 + tl || !mcp_prefix_nocase(v, "Bearer ", 7))
+   if (l != 7 + tl || !string_starts_with_case_insensitive(v, "Bearer "))
       return false;
    return mcp_equal_ct(v + 7, mcp->token, tl);
 }
@@ -1840,7 +1952,7 @@ static void mcp_handle(mcp_server_t *mcp, command_t *cmd, int ci,
    /* notifications (no id) are acknowledged and otherwise ignored */
    if (!r.has_id)
    {
-      mcp_respond(c, 202, "Accepted", NULL, NULL, 0);
+      mcp_respond(c, 202, "Accepted", NULL);
       goto end;
    }
    /* an id too long to answer with: nothing the client could match */
@@ -1866,8 +1978,7 @@ static void mcp_handle(mcp_server_t *mcp, command_t *cmd, int ci,
    if (modern)
    {
       /* the stateless era: the version travels with every request */
-      if (!mcp_version_known(r.version)
-            || !string_is_equal(r.version, MCP_MODERN_VERSION))
+      if (!string_is_equal(r.version, MCP_MODERN_VERSION))
       {
          mcp_error(c, r.id, MCP_ERR_VERSION,
                "Unsupported protocol version.", true);
@@ -1986,6 +2097,7 @@ static void mcp_handle(mcp_server_t *mcp, command_t *cmd, int ci,
       char       *line    = NULL;
       const char *missing = NULL;
       const char *invalid;
+      const struct cmd_param *bad_number;
       const struct cmd_action_map *act;
       if (!mcp_tool_known(r.name))
       {
@@ -2034,11 +2146,12 @@ static void mcp_handle(mcp_server_t *mcp, command_t *cmd, int ci,
             goto end;
          }
       }
-      if ((invalid = mcp_integer_args(act, &r)))
+      if ((bad_number = mcp_number_args(act, &r)))
       {
          char msg[128];
-         snprintf(msg, sizeof(msg), "Invalid integer parameter \"%.96s\".",
-               invalid);
+         snprintf(msg, sizeof(msg), "Invalid %s parameter \"%.96s\".",
+               bad_number->type == CMD_PARAM_INT ? "integer" : "number",
+               bad_number->name);
          mcp_error(c, r.id, MCP_ERR_PARAMS, msg, false);
          goto end;
       }
@@ -2096,23 +2209,23 @@ static void mcp_request(mcp_server_t *mcp, command_t *cmd, int ci)
 
    if (strncmp(head, "POST ", 5) != 0)
    {
-      mcp_respond(c, 405, "Method Not Allowed", "Allow: POST\r\n", NULL, 0);
+      mcp_respond(c, 405, "Method Not Allowed", "Allow: POST\r\n");
       return;
    }
    if (strncmp(head + 5, "/mcp ", 5) != 0 && strncmp(head + 5, "/ ", 2) != 0)
    {
-      mcp_respond(c, 404, "Not Found", NULL, NULL, 0);
+      mcp_respond(c, 404, "Not Found", NULL);
       return;
    }
    if ((v = mcp_header(head, "Origin")) && !mcp_origin_ok(v))
    {
-      mcp_respond(c, 403, "Forbidden", NULL, NULL, 0);
+      mcp_respond(c, 403, "Forbidden", NULL);
       return;
    }
    if (!mcp_token_ok(mcp, mcp_header(head, "Authorization")))
    {
       mcp_respond(c, 401, "Unauthorized",
-            "WWW-Authenticate: Bearer realm=\"RetroArch\"\r\n", NULL, 0);
+            "WWW-Authenticate: Bearer realm=\"RetroArch\"\r\n");
       return;
    }
    body_len = c->len - (size_t)(end + 4 - c->buf);
@@ -2262,20 +2375,9 @@ static void mcp_stdio_log(void)
             free(fixed);
          }
          MCP_RAW(w, "}}");
-         if ((body = rjsonwriter_get_memory_buffer(w, &wl)) && wl > 0
-               /* half the queue at most, so an answer always has room */
-               && mcp_stdio.out_len + (size_t)wl + 1 <= MCP_STDIO_OUT_MAX / 2)
-         {
-            char *nb = (char*)realloc(mcp_stdio.out,
-                  mcp_stdio.out_len + (size_t)wl + 1);
-            if (nb)
-            {
-               memcpy(nb + mcp_stdio.out_len, body, (size_t)wl);
-               nb[mcp_stdio.out_len + (size_t)wl] = '\n';
-               mcp_stdio.out      = nb;
-               mcp_stdio.out_len += (size_t)wl + 1;
-            }
-         }
+         /* half the queue at most, so an answer always has room */
+         if ((body = rjsonwriter_take_memory_buffer(w, &wl)))
+            mcp_stdio_queue(body, 0, (size_t)wl, MCP_STDIO_OUT_MAX / 2);
          rjsonwriter_free(w);
       }
       s = eol + 1;
@@ -2303,6 +2405,13 @@ static void mcp_stdio_poll(mcp_server_t *mcp, command_t *cmd,
    {
       char  *nl = (char*)memchr(mcp_stdio.in, '\n', mcp_stdio.in_len);
       size_t line;
+      /* the last request may end at EOF with no newline */
+      if (     !nl && mcp_stdio.eof && mcp_stdio.in_len
+            && mcp_stdio.in_len < MCP_MAX_REQUEST)
+      {
+         nl  = mcp_stdio.in + mcp_stdio.in_len++;
+         *nl = '\n';
+      }
       if (!nl)
       {
          if (mcp_stdio.in_len >= MCP_MAX_REQUEST)
@@ -2373,6 +2482,12 @@ bool command_mcp_stdio_claim(void)
       dup2(STDERR_FILENO, STDOUT_FILENO);
       fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
       fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
+#ifdef SIGPIPE
+      /* a client gone must not kill us mid-write: the write fails
+       * with EPIPE instead. Only the signal: stdio needs no sockets,
+       * so no network stack bring-up (WSAStartup, console netInit) */
+      signal(SIGPIPE, SIG_IGN);
+#endif
    }
 #endif
    mcp_stdio.log_level = -1;
@@ -2444,7 +2559,7 @@ static void mcp_poll(command_t *cmd)
                }
                c->buf[c->len] = '\0';
                if ((want = mcp_want(c)) == -2)
-                  mcp_respond(c, 413, "Payload Too Large", NULL, NULL, 0);
+                  mcp_respond(c, 413, "Payload Too Large", NULL);
                else if (want >= 0)
                {
                   mcp_request(mcp, cmd, i);
@@ -2554,6 +2669,7 @@ command_t *command_mcp_stdio_new(void)
    cmd->userptr        = mcp;
    cmd->poll           = mcp_poll;
    cmd->replier        = mcp_reply;
+   cmd->reply_room     = mcp_reply_room;
    cmd->reply_dest     = mcp_reply_dest;
    cmd->reply_to       = mcp_reply_to;
    cmd->reply_image_to = mcp_reply_image_to;
@@ -2610,6 +2726,7 @@ command_t *command_mcp_new(uint16_t port, const char *bind_address,
    cmd->userptr    = mcp;
    cmd->poll       = mcp_poll;
    cmd->replier    = mcp_reply;
+   cmd->reply_room = mcp_reply_room;
    cmd->reply_dest = mcp_reply_dest;
    cmd->reply_to   = mcp_reply_to;
    cmd->reply_image_to = mcp_reply_image_to;

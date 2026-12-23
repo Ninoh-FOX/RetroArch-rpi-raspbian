@@ -20,6 +20,7 @@
 #include "../config.h"
 #endif
 
+#include <string.h>
 #include <retro_common_api.h>
 #include <retro_atomic.h>
 #include <queues/mpsc_stack.h>
@@ -174,6 +175,8 @@ typedef struct
 
 typedef struct disp_widget_msg
 {
+   /* Plain text follows the struct in the same allocation. Tasks
+    * own separate strings for the current and incoming titles. */
    char *msg;
    char *msg_new;
    /* What a task's updates find this widget by: the value the task
@@ -183,8 +186,14 @@ typedef struct disp_widget_msg
    uint32_t task_ident;
    uint32_t seq;   /* arrival order, across plain and task messages */
    size_t   msg_len;
+   /* Plain messages use a measured height. Task messages may
+    * instead have a second title sliding into view. */
+   union
+   {
+      unsigned text_height;
+      size_t msg_new_len;
+   } layout;
    unsigned duration;
-   unsigned text_height;
    unsigned width;
 
    float msg_transition_animation;
@@ -199,6 +208,13 @@ typedef struct disp_widget_msg
    int8_t task_progress;
    bool alternative_look;
 } disp_widget_msg_t;
+
+typedef struct
+{
+   const char *text;
+   size_t len;
+   int width;
+} gfx_widget_indicator_label_t;
 
 typedef struct dispgfx_widget
 {
@@ -250,6 +266,7 @@ typedef struct dispgfx_widget
 #endif
    gfx_surface_t *gfx_widgets_icons_textures[
    MENU_WIDGETS_ICON_LAST];
+   gfx_widget_indicator_label_t indicator_labels[MENU_WIDGETS_ICON_SLOW_MOTION + 1];
    uintptr_t gfx_widgets_generic_tag;
 
    size_t current_msgs_size;
@@ -319,6 +336,7 @@ typedef struct dispgfx_widget
     * (256) bytes long when statistics or core status messages are
     * active.  Zero means the buffer is empty. */
    size_t gfx_widgets_status_text_len;
+   int status_text_width; /* Positive while text and regular font match */
    char assets_pkg_dir[DIR_MAX_LENGTH];
    char xmb_path[PATH_MAX_LENGTH];                /* TODO/FIXME - decouple from XMB */
    char ozone_path[PATH_MAX_LENGTH];              /* TODO/FIXME - decouple from Ozone */
@@ -394,6 +412,9 @@ struct gfx_widget
 float gfx_widgets_get_thumbnail_scale_factor(
       unsigned dst_dims, unsigned image_dims);
 
+void gfx_widgets_load_monochrome(gfx_surface_t **slots,
+      const char *const *names, size_t count, const char *dir);
+
 void gfx_widgets_draw_icon(
       void *userdata,
       void *data_disp,
@@ -408,6 +429,11 @@ void gfx_widgets_draw_icon(
 
 /* @dims: the output size, both axes in one word,
  * VIDEO_SCALE_PACK's layout. */
+/* Draw a non-null string with a known byte count, excluding the NUL. */
+void gfx_widgets_draw_text_len(gfx_widget_font_data_t *font,
+      const char *text, size_t len, float x, float y, unsigned dims,
+      uint32_t color, enum text_alignment align, bool draw_outside);
+
 void gfx_widgets_draw_text(
       gfx_widget_font_data_t* font_data,
       const char *text,
@@ -453,15 +479,13 @@ void gfx_widgets_reload_assets(void);
 /* Main thread: move an existing widget to a task with no frontend data. */
 void gfx_widgets_task_transfer(retro_task_t *from, retro_task_t *to);
 
-void gfx_widgets_msg_queue_push(
-      retro_task_t *task, const char *msg,
-      size_t len,
-      unsigned duration,
-      char *title,
-      enum message_queue_icon icon,
-      enum message_queue_category category,
-      unsigned prio, bool flush,
-      bool menu_is_alive);
+/* Copy a NUL-terminated message with its known byte count excluding
+ * the terminator. Pass zero to measure after checking queue space. */
+void gfx_widgets_push_notification(const char *msg, size_t len,
+      unsigned duration, enum message_queue_category category);
+
+void gfx_widgets_msg_queue_push(retro_task_t *task, const char *msg,
+      unsigned duration, enum message_queue_category category);
 
 void gfx_widget_volume_update_and_show(float new_volume,
       bool mute);
@@ -531,6 +555,35 @@ void gfx_widget_set_load_content_progress(int8_t progress);
 
 void gfx_widgets_frame(void *data);
 
+/* The idle logo: @texture centred at a quarter of the frame's shorter
+ * side. @data is the frame's video_frame_info_t. */
+void gfx_widgets_draw_idle_logo(void *data, uintptr_t texture);
+
+/* Both panel destinations hold NAME_MAX_LENGTH bytes. Keep the
+ * stored count alongside the text, including on smaller targets. */
+static INLINE size_t gfx_widgets_copy_status(char *dst,
+      const char *src, size_t len)
+{
+   if (len >= NAME_MAX_LENGTH)
+      len = NAME_MAX_LENGTH - 1;
+   memcpy(dst, src, len);
+   dst[len] = '\0';
+   return len;
+}
+
+/* Keep the persistent panel copy and its measurement across frames. */
+static INLINE void gfx_widgets_update_status(dispgfx_widget_t *widgets,
+      const char *text, size_t len)
+{
+   if (len == widgets->gfx_widgets_status_text_len
+         && !memcmp(widgets->gfx_widgets_status_text, text, len))
+      return;
+
+   widgets->gfx_widgets_status_text_len = gfx_widgets_copy_status(
+         widgets->gfx_widgets_status_text, text, len);
+   widgets->status_text_width = 0;
+}
+
 #ifdef HAVE_THREADS
 /* Threaded video worker, before the driver's frame: what the runloop
  * does for the widgets without the wrapper, less the layout. */
@@ -538,15 +591,20 @@ void gfx_widgets_worker_step(void *data,
       const char *status_text, size_t status_text_len);
 
 /* Main thread, under the wrapper: hands the on-screen panels' text to
- * the frame about to be pushed, for gfx_widgets_worker_step(), and
- * clears status_text, which video_driver_frame() would otherwise write
- * into widget state after the push. */
-void gfx_widgets_status_text_to_frame(void *data, char *status_text);
+ * the frame about to be pushed, for gfx_widgets_worker_step().
+ * The caller may reuse the borrowed text immediately. */
+void gfx_widgets_status_text_to_frame(void *data, const char *status_text,
+      size_t len);
 
 /* The main thread's part of gfx_widgets_iterate() while the worker
  * runs the rest: what a relayout on the worker asks of it. */
 void gfx_widgets_iterate_main(void);
 #endif
+
+/* dims at display_aspect, same height: what the widgets lay out at
+ * at a super resolution; dims when display_aspect is 0 or dims is
+ * less than twice that wide */
+unsigned gfx_widgets_layout_dims(unsigned dims, float display_aspect);
 
 /* The scale the widgets lay out at, from the settings, for @dims */
 float gfx_widgets_scale_factor(void *data_disp, void *settings_data,
@@ -564,6 +622,18 @@ extern const gfx_widget_t gfx_widget_generic_message;
 extern const gfx_widget_t gfx_widget_libretro_message;
 extern const gfx_widget_t gfx_widget_progress_message;
 extern const gfx_widget_t gfx_widget_load_content_animation;
+extern const gfx_widget_t gfx_widget_camera_pip;
+
+/* Main thread, once a frame: the camera's picture-in-picture over
+ * running content, fed while the settings ask for it and a widget pass
+ * is drawn - the widgets' own (@widgets_active), or one the video
+ * driver draws for the picture alone - stopped otherwise. */
+void gfx_widget_camera_pip_update(bool widgets_active);
+/* Whether the picture is up: any thread */
+bool gfx_widget_camera_pip_showing(void);
+/* Main thread: the picture and its camera gone, before the video
+ * driver its texture belongs to. */
+void gfx_widget_camera_pip_stop(void);
 
 #ifdef HAVE_NETWORKING
 extern const gfx_widget_t gfx_widget_netplay_chat;

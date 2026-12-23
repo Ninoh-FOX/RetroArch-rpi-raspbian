@@ -18,6 +18,7 @@
 #define __GLSLANG_PROCESS_H__
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <retro_inline.h>
@@ -108,10 +109,13 @@ enum slang_semantic
    SLANG_SEMANTIC_SOURCE_HDR          = 32,
    /* uint, native HDR ownership without creative curves or white scaling */
    SLANG_SEMANTIC_PASSTHROUGH         = 33,
-   SLANG_NUM_BASE_SEMANTICS        = 34,
+   SLANG_SEMANTIC_VIEWER_COLOUR0     = 34,
+   SLANG_SEMANTIC_VIEWER_COLOUR1     = 35,
+   SLANG_SEMANTIC_VIEWER_COLOUR2     = 36,
+   SLANG_NUM_BASE_SEMANTICS        = 37,
 
    /* float, user defined parameter, arrayed */
-   SLANG_SEMANTIC_FLOAT_PARAMETER  = 34,
+   SLANG_SEMANTIC_FLOAT_PARAMETER  = 37,
 
    SLANG_NUM_SEMANTICS,
    SLANG_INVALID_SEMANTIC          = -1
@@ -154,6 +158,7 @@ typedef struct
    texture_map_t textures[SLANG_NUM_TEXTURE_SEMANTICS];
    void*         uniforms[SLANG_NUM_BASE_SEMANTICS];
    bool          frame_smooth;
+   bool          viewer_colour;
 } semantics_map_t;
 
 typedef struct
@@ -162,6 +167,9 @@ typedef struct
    /* Or a shader parameter, whose value is read through
     * video_shader_param_get() at the upload */
    const struct video_shader_parameter *param;
+   /* Or a sensor: 1 + its INPUT_SENSOR_SNAP_* offset in the frame's
+    * borrowed snapshot (input_driver_sensor_snapshot_borrow()) */
+   unsigned sensor;
    unsigned size;
    unsigned offset;
    char     id[64];
@@ -203,6 +211,8 @@ typedef struct
     * then: built again when that changes. */
    bool                frame_unspec;
    bool                frame_smooth;
+   /* A uniform's source is a sensor: one reader of them while live */
+   bool                reads_sensors;
 } pass_semantics_t;
 
 
@@ -384,6 +394,20 @@ struct slang_text_target
    bool        flatten;
 };
 
+/* What slang_process() writes into its preset, kept here instead for a
+ * preset the caller is lent: one per chain, zeroed before its first
+ * pass. The caller takes each pass's text as it would source.string's. */
+typedef struct
+{
+   char *vertex[GFX_MAX_SHADERS];
+   char *fragment[GFX_MAX_SHADERS];
+   char  alias[GFX_MAX_SHADERS][64]; /* a #pragma name the preset left unset */
+   bool  feedback[GFX_MAX_SHADERS];
+   int   history_size;
+   /* a pass's simulated SourceSize, which its uniform reads */
+   float simulated_size[GFX_MAX_SHADERS][4];
+} slang_lent_t;
+
 /* Accumulate active feedback resources from the compiled stages. */
 bool slang_last_pass_feedback(struct glslang_last_pass *state,
       const glslang_output *output);
@@ -445,6 +469,23 @@ bool slang_compile_builtin(const char *source, bool fragment,
  * their text; a stage left as it was comes back NULL. *verdict as
  * slang_rect_remap_pass() says. False when rslc cannot do it: the
  * caller rewrites the SPIR-V. */
+bool slang_compile_colour(const char *shader_path,
+      const uint32_t *vs, size_t vs_words,
+      const uint32_t *fs, size_t fs_words, bool source,
+      const struct slang_text_target *text,
+      enum slang_rect_result *verdict,
+      struct slang_blob **vs_out, struct slang_blob **fs_out,
+      char **vs_text, char **fs_text);
+
+/* R8 Y/Cb/Cr atlas input, sampled without an RGB intermediate. */
+bool slang_compile_planar(const char *shader_path,
+      const uint32_t *vs, size_t vs_words,
+      const uint32_t *fs, size_t fs_words, bool source, bool linear,
+      const struct slang_text_target *text,
+      enum slang_rect_result *verdict,
+      struct slang_blob **vs_out, struct slang_blob **fs_out,
+      char **vs_text, char **fs_text);
+
 bool slang_compile_remapped(const char *shader_path,
       const uint32_t *vs, size_t vs_words,
       const uint32_t *fs, size_t fs_words,
@@ -596,6 +637,31 @@ bool slang_process(
       unsigned               version,
       const semantics_map_t* semantics_map,
       pass_semantics_t*      out);
+
+/* slang_process() on a lent preset, which it only reads: what it would
+ * write goes to @lent, and a parameter not in the preset's list fails. */
+bool slang_process_lent(
+      const struct video_shader* shader_info,
+      slang_lent_t*          lent,
+      unsigned               pass_number,
+      enum rarch_shader_type dst_type,
+      unsigned               version,
+      const semantics_map_t* semantics_map,
+      pass_semantics_t*      out);
+
+/* @lent, which may be NULL, freed with the text kept in it */
+static INLINE void slang_lent_free(slang_lent_t *lent)
+{
+   unsigned i;
+   if (!lent)
+      return;
+   for (i = 0; i < GFX_MAX_SHADERS; i++)
+   {
+      free(lent->vertex[i]);
+      free(lent->fragment[i]);
+   }
+   free(lent);
+}
 
 RETRO_END_DECLS
 

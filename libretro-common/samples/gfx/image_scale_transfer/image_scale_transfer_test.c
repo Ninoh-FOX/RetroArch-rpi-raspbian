@@ -115,12 +115,13 @@ static void exact(unsigned w, unsigned h, unsigned cap, int pix10)
          for (c = 0; c < (pix10 ? 3u : 4u); c++)
             expected[y * dw + x] |= (sums[c] / n) << (c * (pix10 ? 10 : 8));
       }
-   budget = 1;
+   /* An exact box reduction is made in the image's own buffer: no
+    * allocation at all, so none is allowed. */
+   budget = 0;
    assert(image_texture_scale(&img, 0, cap));
-   assert(calls == 1 && source_frees == 1);
+   assert(calls == 0 && source_frees == 0 && !live);
    assert(img.width == dw && img.height == dh);
    assert(img.supports_rgba && img.pix10 == (pix10 != 0));
-   assert(img.pixels == buffers[0].ptr && live == (size_t)dw * dh * 4);
    assert(!memcmp(img.pixels, expected, (size_t)dw * dh * 4));
    image_free(img.pixels);
    assert(!live);
@@ -130,26 +131,26 @@ static void exact(unsigned w, unsigned h, unsigned cap, int pix10)
 static void failures(void)
 {
    struct texture_image img;
-   init(&img, 16, 8, 0);
+   /* A reduction that needs the sinc stage: its buffer comes first, and
+    * the box stage, which works in place, only runs once that and the
+    * filter are in hand - so a failure leaves the image untouched. */
+   init(&img, 39, 29, 0);
    budget = 0;
-   assert(!image_texture_scale(&img, 0, 8));
+   assert(!image_texture_scale(&img, 0, 16));
    assert(!source_frees && img.pixels == source_pixels);
-   assert(img.width == 16 && img.height == 8 && !live);
+   assert(img.width == 39 && img.height == 29 && !live);
    budget = -1;
-   assert(image_texture_scale(&img, 0, 8));
+   calls = 0;
+   assert(image_texture_scale(&img, 0, 16));
+   assert(img.width == 16 && img.height == 11 && calls == 1);
    assert(source_frees == 1);
    image_free(img.pixels);
    assert(!live);
    init(&img, 19, 13, 0);
    assert(!image_texture_scale(&img, 0, 8));
-   assert(img.width == 19 && img.height == 13 && calls == 2);
+   assert(img.width == 19 && img.height == 13 && calls == 1);
    assert(!source_frees && !live);
    image_free(img.pixels);
-   init(&img, 39, 29, 0);
-   assert(image_texture_scale(&img, 0, 16));
-   assert(img.width == 16 && img.height == 11 && calls == 2);
-   image_free(img.pixels);
-   assert(!live);
 }
 
 static void benchmark(int pix10)
@@ -178,14 +179,13 @@ static void upscale(unsigned factor, int pix10)
    struct texture_image img;
    uint32_t *expected;
    unsigned x, y, dw = 7 * factor, dh = 3 * factor;
-   unsigned step = 65536 / factor;
    init(&img, 7, 3, pix10);
    expected = (uint32_t*)malloc((size_t)dw * dh * 4);
    assert(expected);
+   /* every pixel repeated factor times each way */
    for (y = 0; y < dh; y++)
       for (x = 0; x < dw; x++)
-         expected[(size_t)y * dw + x] = img.pixels[
-            (size_t)((y * step) >> 16) * 7 + ((x * step) >> 16)];
+         expected[(size_t)y * dw + x] = img.pixels[(size_t)(y / factor) * 7 + x / factor];
    assert(image_texture_scale(&img, 3 * factor, 0));
    assert(img.width == dw && img.height == dh);
    assert(img.pix10 == (pix10 != 0) && img.supports_rgba);
@@ -256,9 +256,155 @@ static void large_box(unsigned factor, int pix10, uint32_t pixel)
    assert(image_texture_scale(&img, 0, 1));
    assert(img.width == 1 && img.height == 1);
    assert(img.pixels[0] == expected);
-   assert(source_frees == 1 && calls == 1);
+   assert(source_frees == 0 && calls == 0);
    image_free(img.pixels);
    assert(!live);
+}
+
+/* image_texture_downscale_sink fed a row at a time, in either order,
+ * gives what image_texture_scale gives the whole surface, bit for bit;
+ * it declines what the scale would not box; a row short and it fails. */
+static void rows_one(unsigned w, unsigned h, unsigned cap, int bottom_up)
+{
+   struct texture_image img, ref;
+   void     *b;
+   uint32_t *out = NULL;
+   unsigned  ow = 0, oh = 0, y;
+   bool      ok;
+
+   init(&img, w, h, 0);
+   ref        = img;
+   ref.pixels = (uint32_t*)image_malloc((size_t)w * h * 4);
+   memcpy(ref.pixels, img.pixels, (size_t)w * h * 4);
+   source_pixels = NULL;
+   image_texture_scale(&ref, 0, cap);
+
+   b = image_texture_downscale_sink.begin(w, h, cap);
+   if (b)
+   {
+      for (y = 0; y < h; y++)
+      {
+         unsigned row = bottom_up ? h - 1 - y : y;
+         image_texture_downscale_sink.put(b, row,
+               (const uint8_t*)(img.pixels + (size_t)row * w));
+      }
+      ok = image_texture_downscale_sink.finish(b, &out, &ow, &oh);
+      image_texture_downscale_sink.release(b);
+      if (!ok)
+      {
+         /* The sinc stage refused: the scale left the image whole,
+          * and so does the loader, by decoding it whole */
+         assert(ref.width == w && ref.height == h);
+         goto done;
+      }
+      assert(ow == ref.width && oh == ref.height);
+      assert(!memcmp(out, ref.pixels, (size_t)ow * oh * 4));
+      image_free(out);
+
+      /* One row missing: no image */
+      b = image_texture_downscale_sink.begin(w, h, cap);
+      assert(b);
+      for (y = 1; y < h; y++)
+         image_texture_downscale_sink.put(b, y,
+               (const uint8_t*)(img.pixels + (size_t)y * w));
+      out = NULL;
+      assert(!image_texture_downscale_sink.finish(b, &out, &ow, &oh));
+      assert(!out);
+      image_texture_downscale_sink.release(b);
+   }
+   else
+      /* Declined: the scale left it whole or did not box it */
+      assert(ref.width * 2 > w || ref.width == w);
+done:
+   image_free(ref.pixels);
+   image_free(img.pixels);
+   /* The box-only path hands its tail back with realloc, which these
+    * hooks do not see, so the bookkeeping is reset rather than
+    * checked; leaks are the sanitizer's to find. */
+   memset(buffers, 0, sizeof(buffers));
+   live = 0;
+}
+
+static void row_storage(unsigned factor, unsigned cap)
+{
+   size_t before = live;
+   unsigned start = calls;
+   image_box_rows_t *b = image_box_rows_new(40 * factor, 32 * factor, cap);
+   size_t bytes = factor <= 16 ? sizeof(uint64_t) : 4 * sizeof(uint32_t);
+   assert(b && b->f == factor && b->bw == 40);
+   assert(b->mode == (cap == 40 ? BOX_ROWS_EXACT : BOX_ROWS_UNDECIDED));
+   assert(calls == start + 2);
+   assert(live - before == 40 * bytes + (size_t)b->dw * b->dh * sizeof(uint32_t));
+   image_box_rows_free(b);
+   assert(live == before);
+}
+
+static void row_alignment(void)
+{
+   uint32_t src[41], *ref = NULL;
+   unsigned pass, y, x, rw = 0, rh = 0;
+   size_t before = live;
+   for (pass = 0; pass < 4; pass++)
+   {
+      uint32_t *out = NULL;
+      unsigned ow = 0, oh = 0;
+      image_box_rows_t *b = image_box_rows_new(40, 32, 33);
+      assert(b && b->f == 1 && !b->work);
+      for (y = 0; y < 32; y++)
+      {
+         unsigned row = pass == 1 ? 31 - y : pass == 2 ? (y ^ 1) : y;
+         uint8_t *px = (uint8_t*)src + (pass ? y % 4 : 0);
+         for (x = 0; x < 160; x++)
+            px[x] = (uint8_t)(row * 17 + x);
+         if (pass == 3)
+            budget = (int)calls;
+         image_box_rows_put(b, row, px);
+         budget = -1;
+      }
+      if (pass == 3)
+      {
+         assert(b->failed && !image_box_rows_finish(b, &out, &ow, &oh));
+         assert(!out);
+      }
+      else
+      {
+         assert(image_box_rows_finish(b, &out, &ow, &oh));
+         if (!pass)
+         {
+#ifndef MSB_FIRST
+            assert(!b->work);
+#endif
+            ref = out;
+            rw = ow;
+            rh = oh;
+         }
+         else
+         {
+            assert(ow == rw && oh == rh);
+            assert(!memcmp(ref, out, (size_t)ow * oh * sizeof(*out)));
+            assert((pass == 1) == (b->work != NULL));
+            image_free(out);
+         }
+      }
+      image_box_rows_free(b);
+   }
+   image_free(ref);
+   assert(live == before);
+}
+
+static void rows(void)
+{
+   static const unsigned sizes[][2] = {
+      { 64, 64 }, { 1000, 700 }, { 1023, 1025 }, { 2049, 517 },
+      { 333, 2900 }, { 4100, 31 }, { 640, 480 }, { 2000, 2000 } };
+   static const unsigned caps[] = { 7, 32, 100, 256, 333, 600, 1000 };
+   unsigned s, c;
+   for (s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++)
+      for (c = 0; c < sizeof(caps) / sizeof(caps[0]); c++)
+      {
+         rows_one(sizes[s][0], sizes[s][1], caps[c], 0);
+         rows_one(sizes[s][0], sizes[s][1], caps[c], 1);
+      }
 }
 
 int main(int argc, char **argv)
@@ -297,6 +443,11 @@ int main(int argc, char **argv)
    large_box(4096, 1, 0xc0000000u | (1000u << 20) | (511u << 10) | 777u);
    large_box(4096, 0, 0xffffffffu);
    large_box(8192, 0, 0xf1e2d3c4u);
-   puts("PASS: 8/10-bit box and upscale pixels, ownership, bounds, failure/retry, large-factor sums");
+   row_alignment();
+   row_storage(2, 40);
+   row_storage(16, 33);
+   row_storage(32, 33);
+   rows();
+   puts("PASS: 8/10-bit box and upscale pixels, ownership, bounds, failure/retry, large-factor sums, row-fed downscale");
    return 0;
 }

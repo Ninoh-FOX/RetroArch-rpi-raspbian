@@ -42,6 +42,11 @@ S_UINT_EX(savestate_max_keep, SAVESTATE_MAX_KEEP,
       DEFAULT_SAVESTATE_MAX_KEEP, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 0, 999, 1, 0, setting_action_ok_uint, NULL, NULL, NULL, NULL, NULL, 0,
       "Save State: Maximum Auto-Increment to Keep",
       "Limit the number of save states that will be created when 'Increment Index Automatically' is enabled. If limit is exceeded when saving a new state, the existing state with the lowest index will be deleted. A value of '0' means unlimited states will be recorded.")
+S_UINT_EX(savestate_slot_size, SAVESTATE_SLOT_SIZE,
+      "savestate_slot_size",
+      DEFAULT_SAVESTATE_SLOT_SIZE, SD_FLAG_NONE, SDESC_RANGE_MINMAX, 0, 1, 1000, 1, 0, setting_action_ok_uint, NULL, NULL, NULL, NULL, NULL, 0,
+      "Save State: Slot Size",
+      "Number of save state slots the slot hotkeys and the State Slot setting cycle through.")
 /* Descriptor and configuration rows are #ifdef HAVE_BSV_MOVIE; the string
  * tables always carry this row via the strings pass. */
 #if defined(HAVE_BSV_MOVIE) || defined(SETTINGS_DEF_STRINGS_PASS)
@@ -65,7 +70,7 @@ S_UINT_EX(replay_max_keep, REPLAY_MAX_KEEP,
 #if defined(HAVE_BSV_MOVIE) || defined(SETTINGS_DEF_STRINGS_PASS)
 S_UINT_EX_H(replay_checkpoint_interval, REPLAY_CHECKPOINT_INTERVAL,
       "replay_checkpoint_interval",
-      DEFAULT_REPLAY_CHECKPOINT_INTERVAL, SD_FLAG_CMD_APPLY_AUTO, (SDESC_FLG_HAS_RANGE | SDESC_FLG_ENFORCE_MIN), 0, 0, 0, 1, 0, setting_action_ok_uint, setting_get_string_representation_uint_replay_checkpoint_interval, NULL, NULL, NULL, NULL, 0,
+      DEFAULT_REPLAY_CHECKPOINT_INTERVAL, SD_FLAG_CMD_APPLY_AUTO, (SDESC_FLG_HAS_RANGE | SDESC_FLG_ENFORCE_MIN), 0, 0, 0, 1, 0, setting_action_ok_uint, setting_get_string_representation_uint_autosave_interval, NULL, NULL, NULL, NULL, 0,
       "Replay: Checkpoint Interval",
       "Automatically bookmark the game state during replay recording at a regular interval (in seconds).")
 #endif

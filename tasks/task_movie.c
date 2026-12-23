@@ -78,9 +78,15 @@ static bool bsv_movie_init_playback(bsv_movie_t *handle, const char *path)
    uint32_t header[REPLAY_HEADER_LEN] = {0};
    uint64_t header_size = REPLAY_HEADER_LEN_BYTES;
    uint32_t vsn                = 0;
+   /* Playback only reads the replay, so it is mapped where the platform
+    * maps files: frame reads copy from the mapping instead of going
+    * through stdio's buffer, and a checkpoint is decoded where the
+    * mapping holds it (bsv_movie_load_checkpoint).  smb:// and nfs://
+    * replays are read as before; a file whose mapping fails is read
+    * through its descriptor. */
    intfstream_t *file          = intfstream_open_file(path,
          RETRO_VFS_FILE_ACCESS_READ,
-         RETRO_VFS_FILE_ACCESS_HINT_NONE);
+         RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS);
 
    if (!file)
    {
@@ -217,12 +223,33 @@ static bool bsv_movie_init_record(
 
 void bsv_movie_free(bsv_movie_t *handle)
 {
+#ifdef HAVE_STATESTREAM
+   unsigned i;
+#endif
    intfstream_close(handle->file);
    free(handle->file);
 
    free(handle->frame_pos);
 
 #ifdef HAVE_STATESTREAM
+   if (handle->enc_checkpoints || handle->dec_checkpoints)
+      RARCH_DBG("[STATESTREAM] %u checkpoints encoded: %u blocks (%u reused,"
+            " %u skipped after %u compares, %u hashed), %u superblocks"
+            " (%u reused), %u KB in, %u KB out; %u decoded.\n",
+            handle->enc_checkpoints, handle->enc_blocks,
+            handle->enc_reused_blocks, handle->enc_skipped_blocks,
+            handle->enc_memcmps, handle->enc_hashes,
+            handle->enc_superblocks, handle->enc_reused_superblocks,
+            (unsigned)(handle->enc_bytes_in / 1024),
+            (unsigned)(handle->enc_bytes_out / 1024),
+            handle->dec_checkpoints);
+   for (i = 0; i < 2; i++)
+   {
+      if (!handle->mem_stream[i])
+         continue;
+      intfstream_close(handle->mem_stream[i]);
+      free(handle->mem_stream[i]);
+   }
    uint32s_index_free(handle->superblocks);
    uint32s_index_free(handle->blocks);
    free(handle->superblock_seq);
@@ -233,6 +260,7 @@ void bsv_movie_free(bsv_movie_t *handle)
       free(handle->cur_save);
    free(handle->ckpt_scratch[0]);
    free(handle->ckpt_scratch[1]);
+   free(handle->ckpt_scratch[2]);
 
    free(handle);
 }
@@ -252,6 +280,7 @@ static bsv_movie_t *bsv_movie_init_internal(const char *path, enum rarch_movie_t
 
    handle->frame_pos       = frame_pos;
    handle->frame_mask      = (1 << 20) - 1;
+   handle->write_end       = UINT64_MAX;
 
    if (type == RARCH_MOVIE_PLAYBACK)
    {
@@ -383,7 +412,6 @@ static void task_moviectl_playback_handler(retro_task_t *task)
 
    task_set_data(task, task->state);
    task->state = NULL;
-   /* no need to free state here since I'm recycling it as data */
 }
 
 static void moviectl_start_playback_cb(retro_task_t *task,
@@ -403,7 +431,6 @@ static void moviectl_start_playback_cb(retro_task_t *task,
   if (state->cb)
      state->cb(task, id_str, user_data, error ? error
            : id ? NULL : msg_hash_to_str(MSG_FAILED_TO_LOAD_MOVIE_FILE));
-  free(state);
 }
 
 static void task_moviectl_record_handler(retro_task_t *task)
@@ -421,7 +448,6 @@ static void task_moviectl_record_handler(retro_task_t *task)
 
    task_set_data(task, task->state);
    task->state = NULL;
-   /* no need to free state here since I'm recycling it as data */
 }
 
 static void moviectl_start_record_cb(retro_task_t *task,
@@ -436,7 +462,6 @@ static void moviectl_start_record_cb(retro_task_t *task,
   if (state->cb)
      state->cb(task, state->bsv.movie_start_path, user_data, error ? error
            : started ? NULL : msg_hash_to_str(MSG_FAILED_TO_START_MOVIE_RECORD));
-  free(state);
 }
 
 /* Public functions */
@@ -537,17 +562,16 @@ bool movie_start_playback(input_driver_state_t *input_st, char *path)
 bool movie_start_playback_notify(input_driver_state_t *input_st, char *path,
       retro_task_callback_t cb, void *user_data)
 {
-  retro_task_t       *task      = task_init();
-  moviectl_task_state_t *state  = (moviectl_task_state_t *)calloc(1, sizeof(*state));
-  bool file_exists              = filestream_exists(path);
+  retro_task_t *task;
+  moviectl_task_state_t *state;
 
-  if (task && state && file_exists)
+  if (filestream_exists(path) && (task = task_init_with_state(sizeof(*state))))
   {
+     state = (moviectl_task_state_t*)task->state;
      state->bsv                    = input_st->bsv_movie_state;
      state->cb                     = cb;
      strlcpy(state->bsv.movie_start_path, path, sizeof(state->bsv.movie_start_path));
      task->type                    = TASK_TYPE_NONE;
-     task->state                   = state;
      task->handler                 = task_moviectl_playback_handler;
      task->callback                = moviectl_start_playback_cb;
      task->user_data               = user_data;
@@ -560,12 +584,9 @@ bool movie_start_playback_notify(input_driver_state_t *input_st, char *path,
 
      /* Refused: no callback will run for this task. */
      movie_playback_start_pending  = false;
+     task_free_title(task);
+     free(task);
   }
-
-   if (state)
-      free(state);
-   if (task)
-      free(task);
 
    return false;
 }
@@ -579,22 +600,19 @@ bool movie_start_record_notify(input_driver_state_t *input_st, char *path,
       retro_task_callback_t cb, void *user_data)
 {
    const char *_msg              = msg_hash_to_str(MSG_STARTING_MOVIE_RECORD_TO);
-   retro_task_t       *task      = task_init();
-   moviectl_task_state_t *state  = (moviectl_task_state_t *)calloc(1, sizeof(*state));
+   retro_task_t *task = task_init_with_state(sizeof(moviectl_task_state_t));
 
-   if (task && state)
+   if (task)
    {
-      size_t _len;
+      moviectl_task_state_t *state = (moviectl_task_state_t*)task->state;
       char msg[128];
       state->bsv                 = input_st->bsv_movie_state;
       state->cb                  = cb;
       strlcpy(state->bsv.movie_start_path, path, sizeof(state->bsv.movie_start_path));
 
-      _len                       = strlcpy(msg, _msg, sizeof(msg));
-      snprintf(msg + _len, sizeof(msg) - _len, " \"%s\".", path);
+      snprintf(msg, sizeof(msg), "%s \"%s\".", _msg, path);
 
       task->type                 = TASK_TYPE_NONE;
-      task->state                = state;
       task->handler              = task_moviectl_record_handler;
       /* It waits for a state load to retire, which happens on the main
        * thread, so it looks from there, once per check. */
@@ -606,12 +624,9 @@ bool movie_start_record_notify(input_driver_state_t *input_st, char *path,
 
       if (task_queue_push(task))
          return true;
-   }
-
-   if (state)
-      free(state);
-   if (task)
+      task_free_title(task);
       free(task);
+   }
 
    return false;
 }

@@ -8,14 +8,13 @@
  * management and the full loop filter), developed and verified
  * byte-identical against libvpx across intra and inter test corpora.
  *
- * What it implements: profile 0 (8-bit 4:2:0) streams, tiled or not,
- * including show-existing-frame and full reference-slot management; see
- * <formats/rvp9.h> for the exact limits and the public API.
+ * What it implements: profiles 0-3 at 8/10/12 bits, with 4:2:0,
+ * 4:2:2, 4:4:4 or 4:4:0 sampling as signalled, tiled decoding,
+ * segmentation and all four segment features, scaled references,
+ * show-existing-frame and reference-slot management; see <formats/rvp9.h>.
  *
- * What it does not implement: profiles 1-3 (10/12-bit and 4:2:2/4:4:4
- * sampling), segmentation, reference-frame scaling (all references must
- * match the frame size), and encoding.  Out-of-scope streams are
- * refused at the header stage.
+ * What it does not implement: encoding or error concealment. Reference
+ * formats must agree, and scaling must satisfy VP9's 1/2-to-16 size limits.
  *
  * SPDX-License-Identifier: MIT  (RetroArch libretro-common)
  */
@@ -802,7 +801,7 @@ static const int16_t rvp9_ac_qlookup[256] = {
    1369,1396,1423,1451,1479,1508,1537,1567,1597,1628,1660,1692,1725,1759,1793,1828
 };
 /* 10/12-bit dequant tables (libvpx vp9_quant_common.c), used by the
- * profile-2 high-bit-depth path. */
+ * profile-2/3 high-bit-depth paths. */
 static const int16_t rvp9_dc_qlookup_10[256] = {
    4,9,10,13,15,17,20,22,25,28,
    31,34,37,40,43,47,50,53,57,60,
@@ -1263,6 +1262,9 @@ static void rvp9_get_tile_n_bits(int mi_cols, int *min_log2, int *max_log2)
    *max_log2 = mx;
 }
 
+/* Largest coded dimension of any VP9 level (6.x). */
+#define RVP9_MAX_DIM 16832
+
 static int rvp9_read_frame_size(rvp9_rb *rb, int *w, int *h)
 {
    *w = rvp9_rb_lit(rb, 16) + 1;
@@ -1285,6 +1287,32 @@ static void rvp9_render_size(rvp9_rb *rb, rvp9_hdr *hd)
  * 1 for show_existing_frame (no further data).  ref_dims: 8 slot pairs of
  * w,h (used to resolve size-from-ref); may be NULL
  * when the caller knows the frame cannot reference (keyframes). */
+static int rvp9_read_color_config(rvp9_rb *rb, rvp9_hdr *hd)
+{
+   hd->bit_depth = hd->profile >= 2 ? (rvp9_rb_bit(rb) ? 12 : 10) : 8;
+   hd->color_space = rvp9_rb_lit(rb, 3);
+   if (hd->color_space == 7)
+   {
+      if (!(hd->profile & 1)) return -1;
+      hd->color_range = 1;
+      hd->subsampling_x = hd->subsampling_y = 0;
+      if (rvp9_rb_bit(rb)) return -1;
+   }
+   else
+   {
+      hd->color_range = rvp9_rb_bit(rb);
+      hd->subsampling_x = hd->subsampling_y = 1;
+      if (hd->profile & 1)
+      {
+         hd->subsampling_x = rvp9_rb_bit(rb);
+         hd->subsampling_y = rvp9_rb_bit(rb);
+         if ((hd->subsampling_x && hd->subsampling_y) || rvp9_rb_bit(rb))
+            return -1;
+      }
+   }
+   return rb->error ? -1 : 0;
+}
+
 static int rvp9_parse_uncompressed(const uint8_t *data, size_t len,
       rvp9_hdr *hd, const int *ref_dims)
 {
@@ -1307,8 +1335,7 @@ static int rvp9_parse_uncompressed(const uint8_t *data, size_t len,
    hd->profile  = rvp9_rb_bit(&rb);
    hd->profile |= rvp9_rb_bit(&rb) << 1;
    if (hd->profile > 2) hd->profile += rvp9_rb_bit(&rb);
-   /* Only 4:2:0 profiles are supported. */
-   if (hd->profile == 1 || hd->profile >= 3) return -15;
+   if (hd->profile > 3) return -15;
    /* bit_depth is signalled only in keyframe / intra_only color configs;
     * inter frames inherit it, so default it once and keep it sticky. */
    if (hd->bit_depth == 0) hd->bit_depth = 8;
@@ -1330,20 +1357,7 @@ static int rvp9_parse_uncompressed(const uint8_t *data, size_t len,
       if (rvp9_rb_lit(&rb, 8) != 0x49) return -1;
       if (rvp9_rb_lit(&rb, 8) != 0x83) return -1;
       if (rvp9_rb_lit(&rb, 8) != 0x42) return -1;
-      /* color_config: profile 2 carries a ten_or_twelve bit first;
-       * 4:2:0 subsampling is implied for both profile 0 and 2. */
-      if (hd->profile >= 2)
-         hd->bit_depth = rvp9_rb_bit(&rb) ? 12 : 10;
-      else
-         hd->bit_depth = 8;
-      hd->color_space = rvp9_rb_lit(&rb, 3);
-      if (hd->color_space != 7)                  /* != SRGB */
-      {
-         hd->color_range = rvp9_rb_bit(&rb);
-         hd->subsampling_x = hd->subsampling_y = 1;
-      }
-      else
-         return -1;                              /* SRGB needs profile 1/3 */
+      if (rvp9_read_color_config(&rb, hd)) return -1;
       hd->refresh_frame_flags = 0xFF;
       rvp9_read_frame_size(&rb, &hd->w, &hd->h);
       rvp9_render_size(&rb, hd);
@@ -1360,17 +1374,7 @@ static int rvp9_parse_uncompressed(const uint8_t *data, size_t len,
          if (rvp9_rb_lit(&rb, 8) != 0x42) return -1;
          if (hd->profile > 0)
          {
-            /* profile 2 intra_only frames carry a full color_config */
-            if (hd->profile >= 2)
-               hd->bit_depth = rvp9_rb_bit(&rb) ? 12 : 10;
-            hd->color_space = rvp9_rb_lit(&rb, 3);
-            if (hd->color_space != 7)
-            {
-               hd->color_range = rvp9_rb_bit(&rb);
-               hd->subsampling_x = hd->subsampling_y = 1;
-            }
-            else
-               return -1;                        /* SRGB needs profile 1/3 */
+            if (rvp9_read_color_config(&rb, hd)) return -1;
          }
          else
          {
@@ -1420,6 +1424,9 @@ static int rvp9_parse_uncompressed(const uint8_t *data, size_t len,
          }
       }
    }
+
+   if (hd->w > RVP9_MAX_DIM || hd->h > RVP9_MAX_DIM)
+      return -1;
 
    if (!hd->error_resilient)
    {
@@ -1528,6 +1535,14 @@ static int rvp9_parse_uncompressed(const uint8_t *data, size_t len,
    return rb.error ? -1 : 0;
 }
 
+/* The compressed header has to be present, lie inside the frame, and
+ * leave at least one byte of tile data behind it. */
+static int rvp9_first_partition_fits(const rvp9_hdr *hd, size_t len)
+{
+   return hd->first_partition_size && hd->uncomp_size < len
+      && (size_t)hd->first_partition_size < len - hd->uncomp_size;
+}
+
 int rvp9_parse_frame_header(const uint8_t *data, size_t len,
       const rvp9_hdr *previous, const int *ref_dims, rvp9_hdr *out)
 {
@@ -1537,9 +1552,7 @@ int rvp9_parse_frame_header(const uint8_t *data, size_t len,
    else memset(out, 0, sizeof(*out));
    ret = rvp9_parse_uncompressed(data, len, out, ref_dims);
    if (ret) return ret;
-   if (out->w <= 0 || out->h <= 0 || !out->first_partition_size
-         || out->uncomp_size >= len
-         || (size_t)out->first_partition_size >= len - out->uncomp_size)
+   if (!rvp9_first_partition_fits(out, len))
       return -1;
    return 0;
 }
@@ -1746,7 +1759,7 @@ static int rvp9_parse_compressed_intra(const uint8_t *data, size_t sz,
    static const int band_ctx[RVP9_COEF_BANDS] = { 3, 6, 6, 6, 6, 6 };
    static const int biggest_tx[5] = { 0, 1, 2, 3, 3 };
 
-   rvp9_br_init(&r, data, sz);
+   if (rvp9_br_init(&r, data, sz)) return -1;
 
    if (hd->lossless)
       tx_mode = 0;
@@ -1932,12 +1945,76 @@ static const uint8_t rvp9_pctx_left[13]  = {15,14,15,14,12,14,12,8,12,8,0,8,0};
 /* ss_size_lookup[bsize] for 4:2:0 (subsampling 1,1): chroma plane bsize */
 static const int8_t rvp9_ss_size[13] = {-1,-1,-1,0,1,2,3,4,5,6,7,8,9};
 
+static int rvp9_chroma_tx(const rvp9_hdr *hd, int bsize, int tx)
+{
+   int w = (bsize < 3 ? 2 : 2 << rvp9_mi_w_l2[bsize]) >> hd->subsampling_x;
+   int h = (bsize < 3 ? 2 : 2 << rvp9_mi_h_l2[bsize]) >> hd->subsampling_y;
+   int limit = 0;
+   while ((2 << limit) <= w && (2 << limit) <= h && limit < 3)
+      limit++;
+   return tx < limit ? tx : limit;
+}
+
 #define RVP9_TX_4X4 0
 #define RVP9_TX_8X8 1
 #define RVP9_TX_16X16 2
 #define RVP9_TX_32X32 3
 #define RVP9_DC_PRED 0
 #define RVP9_TM_PRED 9
+
+/* Picture storage has its own count, separate from codec reference slots.
+ * The decoder acquires upload leases; any thread may release them, including
+ * after decoder teardown or a geometry change. Plane offsets retain the
+ * original padding, with a cache line preceding Y for the owner count. */
+#define RVP9_PICTURE_HEADER 64
+
+static retro_atomic_int_t *rvp9_picture_refs(const void *owner)
+{
+   return (retro_atomic_int_t*)((uint8_t*)owner - RVP9_PICTURE_HEADER);
+}
+
+void rvp9_release_planes(void *owner)
+{
+   if (owner && retro_atomic_fetch_sub_int(rvp9_picture_refs(owner), 1) == 1)
+      free(rvp9_picture_refs(owner));
+}
+
+static int rvp9_picture_unheld(const rvp9_fb *fb)
+{
+   return !fb->y || retro_atomic_load_acquire_int(
+         rvp9_picture_refs(fb->y)) == 1;
+}
+
+static int rvp9_picture_alloc(rvp9_fb *fb, size_t ysz, size_t uvsz)
+{
+   uint8_t *block;
+   if (ysz > (size_t)-1 - RVP9_PICTURE_HEADER
+         || uvsz > ((size_t)-1 - RVP9_PICTURE_HEADER - ysz) / 2)
+      return 0;
+   block = (uint8_t*)calloc(RVP9_PICTURE_HEADER + ysz + 2 * uvsz, 1);
+   if (!block)
+      return 0;
+   rvp9_release_planes(fb->y);
+   fb->y = block + RVP9_PICTURE_HEADER;
+   fb->u = fb->y + ysz;
+   fb->v = fb->u + uvsz;
+   retro_atomic_store_relaxed_int(rvp9_picture_refs(fb->y), 1);
+   return 1;
+}
+
+void *rvp9_retain_planes(const rvp9_dec *d, const uint8_t *y)
+{
+   int i;
+   if (!d || !y)
+      return NULL;
+   for (i = 0; i < RVP9_FRAME_BUFS; i++)
+      if (d->fbs[i].valid && d->fbs[i].y == y)
+      {
+         retro_atomic_fetch_add_int(rvp9_picture_refs(y), 1);
+         return d->fbs[i].y;
+      }
+   return NULL;
+}
 
 /* Reconstruction-layer instantiation parameters: 8-bit build.
  * These expand to the decoder's original tokens/semantics, keeping the
@@ -2031,6 +2108,79 @@ static int rvp9_seg_qindex(const rvp9_hdr *hd, int seg)
       return q < 0 ? 0 : (q > 255 ? 255 : q);
    }
    return hd->base_qindex;
+}
+
+bool rvp9_hw_segments(const rvp9_hdr *header,
+      rvp9_hw_segment_t segments[RVP9_MAX_SEGMENTS])
+{
+   static const int limits[4] = {255, 63, 3, 0};
+   rvp9_hw_segment_t ready[RVP9_MAX_SEGMENTS];
+   const int16_t *dcq, *acq;
+   unsigned seg, feature, ref, mode;
+   int scale;
+   if (!header || !segments
+         || (header->bit_depth != 8 && header->bit_depth != 10
+            && header->bit_depth != 12)
+         || (unsigned)header->base_qindex > 255
+         || header->y_dc_delta_q < -15 || header->y_dc_delta_q > 15
+         || header->uv_dc_delta_q < -15 || header->uv_dc_delta_q > 15
+         || header->uv_ac_delta_q < -15 || header->uv_ac_delta_q > 15
+         || (unsigned)header->seg_enabled > 1
+         || (unsigned)header->seg_abs_delta > 1
+         || (unsigned)header->lf_level > 63
+         || (unsigned)header->lf_delta_enabled > 1)
+      return false;
+   for (ref = 0; ref < 4; ref++)
+      if (header->lf_ref_deltas[ref] < -63
+            || header->lf_ref_deltas[ref] > 63)
+         return false;
+   for (mode = 0; mode < 2; mode++)
+      if (header->lf_mode_deltas[mode] < -63
+            || header->lf_mode_deltas[mode] > 63)
+         return false;
+   for (seg = 0; seg < RVP9_MAX_SEGMENTS; seg++)
+      for (feature = 0; feature < 4; feature++)
+         if ((unsigned)header->seg_feature_enabled[seg][feature] > 1
+               || header->seg_feature_data[seg][feature] < -limits[feature]
+               || header->seg_feature_data[seg][feature] > limits[feature]
+               || (feature == RVP9_SEG_LVL_REF_FRAME
+                  && header->seg_feature_data[seg][feature] < 0))
+            return false;
+   dcq = header->bit_depth == 12 ? rvp9_dc_qlookup_12
+         : header->bit_depth == 10 ? rvp9_dc_qlookup_10 : rvp9_dc_qlookup;
+   acq = header->bit_depth == 12 ? rvp9_ac_qlookup_12
+         : header->bit_depth == 10 ? rvp9_ac_qlookup_10 : rvp9_ac_qlookup;
+   memset(ready, 0, sizeof(ready));
+   scale = 1 << (header->lf_level >> 5);
+   for (seg = 0; seg < RVP9_MAX_SEGMENTS; seg++)
+   {
+      int q = rvp9_seg_qindex(header, (int)seg);
+      int level = header->lf_level;
+      ready[seg].y_quant[0] = dcq[rvp9_clamp(q + header->y_dc_delta_q, 0, 255)];
+      ready[seg].y_quant[1] = acq[q];
+      ready[seg].uv_quant[0] = dcq[rvp9_clamp(q + header->uv_dc_delta_q, 0, 255)];
+      ready[seg].uv_quant[1] = acq[rvp9_clamp(q + header->uv_ac_delta_q, 0, 255)];
+      if (rvp9_segfeature_active(header, (int)seg, RVP9_SEG_LVL_ALT_LF))
+      {
+         int data = header->seg_feature_data[seg][RVP9_SEG_LVL_ALT_LF];
+         level = rvp9_clamp(header->seg_abs_delta ? data : level + data, 0, 63);
+      }
+      for (ref = 0; ref < 4; ref++)
+         for (mode = 0; mode < 2; mode++)
+         {
+            int filter = level;
+            if (header->lf_delta_enabled)
+            {
+               filter += header->lf_ref_deltas[ref] * scale;
+               if (ref)
+                  filter += header->lf_mode_deltas[mode] * scale;
+            }
+            ready[seg].filter_level[ref][mode] =
+                  (uint8_t)rvp9_clamp(filter, 0, 63);
+         }
+   }
+   memcpy(segments, ready, sizeof(ready));
+   return true;
 }
 
 static int rvp9_read_segment_id(rvp9_br *r, const rvp9_hdr *hd)
@@ -3048,6 +3198,8 @@ static void rvp9_adapt_mv_probs(rvp9_dec *d)
 
 static int rvp9_decode_frame_impl_hbd(rvp9_dec *d, const uint8_t *data,
       size_t len, int *show_fb);
+static int rvp9_decode_frame_impl_12(rvp9_dec *d, const uint8_t *data,
+      size_t len, int *show_fb);
 
 int rvp9_decode_frame(rvp9_dec *d, const uint8_t *data, size_t len,
       int *show_fb)
@@ -3068,20 +3220,23 @@ int rvp9_decode_frame(rvp9_dec *d, const uint8_t *data, size_t len,
 
    r = rvp9_parse_uncompressed(data, len, hd, ref_dims);
    if (r < 0) return r;
-   /* 10-bit (profile 2) dispatches to the high-bit-depth pipeline;
-    * 12-bit stays unsupported.  Frame buffers are sized by the first
-    * decoded frame's pixel width, so a stream that switches bit depth
-    * mid-way is rejected rather than decoded into wrong-sized planes. */
-   if (hd->bit_depth == 12) return -15;
+   /* Existing planes retain their sample width and filter domain. */
    if (d->buf_y && d->fb_bit_depth != hd->bit_depth) return -1;
    if (r == 1)
    {
       int fb = d->ref_frame_map[hd->frame_to_show];
       if (fb < 0 || !d->fbs[fb].valid) return -2;
+      hd->w = d->fbs[fb].w; hd->h = d->fbs[fb].h;
+      hd->bit_depth = d->fbs[fb].bit_depth;
+      hd->subsampling_x = d->fbs[fb].subsampling_x;
+      hd->subsampling_y = d->fbs[fb].subsampling_y;
+      d->ys = d->fbs[fb].ys; d->uvs = d->fbs[fb].uvs;
       *show_fb = fb;
       return 1;
    }
 
+   if (hd->bit_depth == 12)
+      return rvp9_decode_frame_impl_12(d, data, len, show_fb);
    if (hd->bit_depth == 10)
       return rvp9_decode_frame_impl_hbd(d, data, len, show_fb);
    return rvp9_decode_frame_impl(d, data, len, show_fb);
@@ -3107,311 +3262,36 @@ int rvp9_decode_frame(rvp9_dec *d, const uint8_t *data, size_t len,
 #undef RVP9_LF_UNPS
 
 /* ==================================================================== */
-/* High-bit-depth (10-bit, VP9 profile 2) instantiation of the          */
-/* reconstruction layer: uint16 pixels, int32 transform intermediates   */
-/* (HIGHBD_WRAPLOW), scaled loop-filter domain.  Scalar only; SIMD is   */
-/* compiled out of this copy.  12-bit stays gated (-15) for now.        */
+/* High-bit-depth reconstruction: 10-bit SIMD and 12-bit scalar.       */
 /* ==================================================================== */
-#define RVP9_RECON_HBD   1
-#define RVP9_PIXEL       uint16_t
-#define RVP9_TRAN_STEP   int32_t
-#define RVP9_PXMAX       1023
-#define RVP9_PXMID       512
-#define RVP9_PXFILL(d, v, n) \
-   do { RVP9_PIXEL *px_ = (d); size_t nx_ = (n); RVP9_PIXEL vx_ = (RVP9_PIXEL)(v); \
-        while (nx_--) *px_++ = vx_; } while (0)
-#define RVP9_PXCOPY(d, s, n) memcpy((d), (s), (n) * sizeof(RVP9_PIXEL))
-#define RVP9_LF_F        int16_t
-#define RVP9_LF_T(x)     ((int)(x) << 2)
-#define RVP9_LF_CLAMP_MIN (-512)
-#define RVP9_LF_CLAMP_MAX 511
-#define RVP9_LF_PS(v)    ((RVP9_LF_F)((int)(v) - 0x200))
-#define RVP9_LF_UNPS(x)  ((RVP9_PIXEL)(rvp9_signed_char_clamp(x) + 0x200))
-#define rvp9_above_block_mode rvp9_above_block_mode_hbd
-#define rvp9_above_pred_mask rvp9_above_pred_mask_hbd
-#define rvp9_above_pred_mask_uv rvp9_above_pred_mask_uv_hbd
-#define rvp9_above_txf_mask rvp9_above_txf_mask_hbd
-#define rvp9_above_txf_mask_uv rvp9_above_txf_mask_uv_hbd
-#define rvp9_adjust_mask rvp9_adjust_mask_hbd
-#define rvp9_assign_mv rvp9_assign_mv_hbd
-#define rvp9_average_split_mvs rvp9_average_split_mvs_hbd
-#define rvp9_build_inter_pred rvp9_build_inter_pred_hbd
-#define rvp9_build_intra rvp9_build_intra_hbd
-#define rvp9_build_masks rvp9_build_masks_hbd
-#define rvp9_build_mc_border rvp9_build_mc_border_hbd
-#define rvp9_build_y_mask rvp9_build_y_mask_hbd
-#define rvp9_clamp rvp9_clamp_hbd
-#define rvp9_clip8 rvp9_clip8_hbd
-#define rvp9_convolve8 rvp9_convolve8_hbd
-#define rvp9_convolve_horiz rvp9_convolve_horiz_hbd
-#define rvp9_convolve_horiz_neon rvp9_convolve_horiz_neon_hbd
-#define rvp9_convolve_horiz_sse2 rvp9_convolve_horiz_sse2_hbd
-#define rvp9_convolve_vert rvp9_convolve_vert_hbd
-#define rvp9_convolve_vert_neon rvp9_convolve_vert_neon_hbd
-#define rvp9_convolve_vert_sse2 rvp9_convolve_vert_sse2_hbd
-#define rvp9_cospi64 rvp9_cospi64_hbd
-#define rvp9_d117_predictor rvp9_d117_predictor_hbd
-#define rvp9_d117_predictor_4x4 rvp9_d117_predictor_4x4_hbd
-#define rvp9_d135_predictor rvp9_d135_predictor_hbd
-#define rvp9_d135_predictor_4x4 rvp9_d135_predictor_4x4_hbd
-#define rvp9_d153_predictor rvp9_d153_predictor_hbd
-#define rvp9_d153_predictor_4x4 rvp9_d153_predictor_4x4_hbd
-#define rvp9_d207_predictor rvp9_d207_predictor_hbd
-#define rvp9_d207_predictor_4x4 rvp9_d207_predictor_4x4_hbd
-#define rvp9_d45_predictor rvp9_d45_predictor_hbd
-#define rvp9_d45_predictor_4x4 rvp9_d45_predictor_4x4_hbd
-#define rvp9_d63_predictor rvp9_d63_predictor_hbd
-#define rvp9_d63_predictor_4x4 rvp9_d63_predictor_4x4_hbd
-#define rvp9_dc_128_predictor rvp9_dc_128_predictor_hbd
-#define rvp9_dc_left_predictor rvp9_dc_left_predictor_hbd
-#define rvp9_dc_predictor rvp9_dc_predictor_hbd
-#define rvp9_dc_top_predictor rvp9_dc_top_predictor_hbd
-#define rvp9_decode_block rvp9_decode_block_hbd
-#define rvp9_decode_frame_impl rvp9_decode_frame_impl_hbd
-#define rvp9_decode_partition rvp9_decode_partition_hbd
-#define rvp9_decode_tile_cols rvp9_decode_tile_cols_hbd
-#define rvp9_tile_job_run rvp9_tile_job_run_hbd
-#define rvp9_extend_modes rvp9_extend_modes_hbd
-#define rvp9_filter16 rvp9_filter16_hbd
-#define rvp9_filter4 rvp9_filter4_hbd
-#define rvp9_filter8 rvp9_filter8_hbd
-#define rvp9_filter_horiz_line rvp9_filter_horiz_line_hbd
-#define rvp9_filter_mask rvp9_filter_mask_hbd
-#define rvp9_filter_sb rvp9_filter_sb_hbd
-#define rvp9_filter_vert_line rvp9_filter_vert_line_hbd
-#define rvp9_flat_mask4 rvp9_flat_mask4_hbd
-#define rvp9_flat_mask5 rvp9_flat_mask5_hbd
-#define rvp9_get_mode_context rvp9_get_mode_context_hbd
-#define rvp9_get_y_mode rvp9_get_y_mode_hbd
-#define rvp9_h_predictor rvp9_h_predictor_hbd
-#define rvp9_hev_mask rvp9_hev_mask_hbd
-#define rvp9_iadst16 rvp9_iadst16_hbd
-#define rvp9_iadst4 rvp9_iadst4_hbd
-#define rvp9_iadst8 rvp9_iadst8_hbd
-#define rvp9_idct16 rvp9_idct16_hbd
-#define rvp9_idct32 rvp9_idct32_hbd
-#define rvp9_idct4 rvp9_idct4_hbd
-#define rvp9_idct8 rvp9_idct8_hbd
-#define rvp9_iht_add rvp9_iht_add_hbd
-#define rvp9_inter_predict rvp9_inter_predict_hbd
-#define rvp9_iwht4x4_add rvp9_iwht4x4_add_hbd
-#define rvp9_left_block_mode rvp9_left_block_mode_hbd
-#define rvp9_left_pred_mask rvp9_left_pred_mask_hbd
-#define rvp9_left_pred_mask_uv rvp9_left_pred_mask_uv_hbd
-#define rvp9_left_txf_mask rvp9_left_txf_mask_hbd
-#define rvp9_left_txf_mask_uv rvp9_left_txf_mask_uv_hbd
-#define rvp9_lf_absd8 rvp9_lf_absd8_hbd
-#define rvp9_lf_blend8 rvp9_lf_blend8_hbd
-#define rvp9_lf_filter16_neon rvp9_lf_filter16_neon_hbd
-#define rvp9_lf_filter16_sse2 rvp9_lf_filter16_sse2_hbd
-#define rvp9_lf_filter4_neon rvp9_lf_filter4_neon_hbd
-#define rvp9_lf_filter4_sse2 rvp9_lf_filter4_sse2_hbd
-#define rvp9_lf_filter8_neon rvp9_lf_filter8_neon_hbd
-#define rvp9_lf_filter8_sse2 rvp9_lf_filter8_sse2_hbd
-#define rvp9_lf_flat4_neon rvp9_lf_flat4_neon_hbd
-#define rvp9_lf_flat4_sse2 rvp9_lf_flat4_sse2_hbd
-#define rvp9_lf_init rvp9_lf_init_hbd
-#define rvp9_lf_le8 rvp9_lf_le8_hbd
-#define rvp9_lf_mask_hev_neon rvp9_lf_mask_hev_neon_hbd
-#define rvp9_lf_mask_hev_sse2 rvp9_lf_mask_hev_sse2_hbd
-#define rvp9_lf_r3 rvp9_lf_r3_hbd
-#define rvp9_lf_r3_neon rvp9_lf_r3_neon_hbd
-#define rvp9_lf_r4 rvp9_lf_r4_hbd
-#define rvp9_lf_r4_neon rvp9_lf_r4_neon_hbd
-#define rvp9_lf_transpose8x8 rvp9_lf_transpose8x8_hbd
-#define rvp9_lf_transpose8x8_neon rvp9_lf_transpose8x8_neon_hbd
-#define rvp9_loop_filter_frame rvp9_loop_filter_frame_hbd
-#define rvp9_lpf_horizontal_16 rvp9_lpf_horizontal_16_hbd
-#define rvp9_lpf_horizontal_16_neon rvp9_lpf_horizontal_16_neon_hbd
-#define rvp9_lpf_horizontal_16_sse2 rvp9_lpf_horizontal_16_sse2_hbd
-#define rvp9_lpf_horizontal_4 rvp9_lpf_horizontal_4_hbd
-#define rvp9_lpf_horizontal_4_neon rvp9_lpf_horizontal_4_neon_hbd
-#define rvp9_lpf_horizontal_4_sse2 rvp9_lpf_horizontal_4_sse2_hbd
-#define rvp9_lpf_horizontal_8 rvp9_lpf_horizontal_8_hbd
-#define rvp9_lpf_horizontal_8_neon rvp9_lpf_horizontal_8_neon_hbd
-#define rvp9_lpf_horizontal_8_sse2 rvp9_lpf_horizontal_8_sse2_hbd
-#define rvp9_lpf_vertical_16 rvp9_lpf_vertical_16_hbd
-#define rvp9_lpf_vertical_16_neon rvp9_lpf_vertical_16_neon_hbd
-#define rvp9_lpf_vertical_16_sse2 rvp9_lpf_vertical_16_sse2_hbd
-#define rvp9_lpf_vertical_4 rvp9_lpf_vertical_4_hbd
-#define rvp9_lpf_vertical_4_neon rvp9_lpf_vertical_4_neon_hbd
-#define rvp9_lpf_vertical_4_sse2 rvp9_lpf_vertical_4_sse2_hbd
-#define rvp9_lpf_vertical_8 rvp9_lpf_vertical_8_hbd
-#define rvp9_lpf_vertical_8_neon rvp9_lpf_vertical_8_neon_hbd
-#define rvp9_lpf_vertical_8_sse2 rvp9_lpf_vertical_8_sse2_hbd
-#define rvp9_mb_lpf_horizontal_edge_w rvp9_mb_lpf_horizontal_edge_w_hbd
-#define rvp9_mb_lpf_vertical_edge_w rvp9_mb_lpf_vertical_edge_w_hbd
-#define rvp9_mode_lf_lut rvp9_mode_lf_lut_hbd
-#define rvp9_read_inter_block_mode rvp9_read_inter_block_mode_hbd
-#define rvp9_read_inter_mode rvp9_read_inter_mode_hbd
-#define rvp9_read_intra_mode rvp9_read_intra_mode_hbd
-#define rvp9_read_ref_frames rvp9_read_ref_frames_hbd
-#define rvp9_read_tx_size rvp9_read_tx_size_hbd
-#define rvp9_round_shift rvp9_round_shift_hbd
-#define rvp9_rp2 rvp9_rp2_hbd
-#define rvp9_setup_mask rvp9_setup_mask_hbd
-#define rvp9_signed_char_clamp rvp9_signed_char_clamp_hbd
-#define rvp9_sinpi rvp9_sinpi_hbd
-#define rvp9_size_group rvp9_size_group_hbd
-#define rvp9_size_mask rvp9_size_mask_hbd
-#define rvp9_size_mask_uv rvp9_size_mask_uv_hbd
-#define rvp9_tm_predictor rvp9_tm_predictor_hbd
-#define rvp9_v_predictor rvp9_v_predictor_hbd
-#define RVP9_RECON_PART 1
-#include "rvp9_recon.inc"
-#undef RVP9_RECON_PART
-#define RVP9_RECON_PART 2
-#include "rvp9_recon.inc"
-#undef RVP9_RECON_PART
-#define RVP9_RECON_PART 3
-#include "rvp9_recon.inc"
-#undef RVP9_RECON_PART
-#define RVP9_RECON_PART 4
-#include "rvp9_recon.inc"
-#undef RVP9_RECON_PART
-#undef rvp9_above_block_mode
-#undef rvp9_above_pred_mask
-#undef rvp9_above_pred_mask_uv
-#undef rvp9_above_txf_mask
-#undef rvp9_above_txf_mask_uv
-#undef rvp9_adjust_mask
-#undef rvp9_assign_mv
-#undef rvp9_average_split_mvs
-#undef rvp9_build_inter_pred
-#undef rvp9_build_intra
-#undef rvp9_build_masks
-#undef rvp9_build_mc_border
-#undef rvp9_build_y_mask
-#undef rvp9_clamp
-#undef rvp9_clip8
-#undef rvp9_convolve8
-#undef rvp9_convolve_horiz
-#undef rvp9_convolve_horiz_neon
-#undef rvp9_convolve_horiz_sse2
-#undef rvp9_convolve_vert
-#undef rvp9_convolve_vert_neon
-#undef rvp9_convolve_vert_sse2
-#undef rvp9_cospi64
-#undef rvp9_d117_predictor
-#undef rvp9_d117_predictor_4x4
-#undef rvp9_d135_predictor
-#undef rvp9_d135_predictor_4x4
-#undef rvp9_d153_predictor
-#undef rvp9_d153_predictor_4x4
-#undef rvp9_d207_predictor
-#undef rvp9_d207_predictor_4x4
-#undef rvp9_d45_predictor
-#undef rvp9_d45_predictor_4x4
-#undef rvp9_d63_predictor
-#undef rvp9_d63_predictor_4x4
-#undef rvp9_dc_128_predictor
-#undef rvp9_dc_left_predictor
-#undef rvp9_dc_predictor
-#undef rvp9_dc_top_predictor
-#undef rvp9_decode_block
-#undef rvp9_decode_frame_impl
-#undef rvp9_decode_partition
-#undef rvp9_decode_tile_cols
-#undef rvp9_tile_job_run
-#undef rvp9_extend_modes
-#undef rvp9_filter16
-#undef rvp9_filter4
-#undef rvp9_filter8
-#undef rvp9_filter_horiz_line
-#undef rvp9_filter_mask
-#undef rvp9_filter_sb
-#undef rvp9_filter_vert_line
-#undef rvp9_flat_mask4
-#undef rvp9_flat_mask5
-#undef rvp9_get_mode_context
-#undef rvp9_get_y_mode
-#undef rvp9_h_predictor
-#undef rvp9_hev_mask
-#undef rvp9_iadst16
-#undef rvp9_iadst4
-#undef rvp9_iadst8
-#undef rvp9_idct16
-#undef rvp9_idct32
-#undef rvp9_idct4
-#undef rvp9_idct8
-#undef rvp9_iht_add
-#undef rvp9_inter_predict
-#undef rvp9_iwht4x4_add
-#undef rvp9_left_block_mode
-#undef rvp9_left_pred_mask
-#undef rvp9_left_pred_mask_uv
-#undef rvp9_left_txf_mask
-#undef rvp9_left_txf_mask_uv
-#undef rvp9_lf_absd8
-#undef rvp9_lf_blend8
-#undef rvp9_lf_filter16_neon
-#undef rvp9_lf_filter16_sse2
-#undef rvp9_lf_filter4_neon
-#undef rvp9_lf_filter4_sse2
-#undef rvp9_lf_filter8_neon
-#undef rvp9_lf_filter8_sse2
-#undef rvp9_lf_flat4_neon
-#undef rvp9_lf_flat4_sse2
-#undef rvp9_lf_init
-#undef rvp9_lf_le8
-#undef rvp9_lf_mask_hev_neon
-#undef rvp9_lf_mask_hev_sse2
-#undef rvp9_lf_r3
-#undef rvp9_lf_r3_neon
-#undef rvp9_lf_r4
-#undef rvp9_lf_r4_neon
-#undef rvp9_lf_transpose8x8
-#undef rvp9_lf_transpose8x8_neon
-#undef rvp9_loop_filter_frame
-#undef rvp9_lpf_horizontal_16
-#undef rvp9_lpf_horizontal_16_neon
-#undef rvp9_lpf_horizontal_16_sse2
-#undef rvp9_lpf_horizontal_4
-#undef rvp9_lpf_horizontal_4_neon
-#undef rvp9_lpf_horizontal_4_sse2
-#undef rvp9_lpf_horizontal_8
-#undef rvp9_lpf_horizontal_8_neon
-#undef rvp9_lpf_horizontal_8_sse2
-#undef rvp9_lpf_vertical_16
-#undef rvp9_lpf_vertical_16_neon
-#undef rvp9_lpf_vertical_16_sse2
-#undef rvp9_lpf_vertical_4
-#undef rvp9_lpf_vertical_4_neon
-#undef rvp9_lpf_vertical_4_sse2
-#undef rvp9_lpf_vertical_8
-#undef rvp9_lpf_vertical_8_neon
-#undef rvp9_lpf_vertical_8_sse2
-#undef rvp9_mb_lpf_horizontal_edge_w
-#undef rvp9_mb_lpf_vertical_edge_w
-#undef rvp9_mode_lf_lut
-#undef rvp9_read_inter_block_mode
-#undef rvp9_read_inter_mode
-#undef rvp9_read_intra_mode
-#undef rvp9_read_ref_frames
-#undef rvp9_read_tx_size
-#undef rvp9_round_shift
-#undef rvp9_rp2
-#undef rvp9_setup_mask
-#undef rvp9_signed_char_clamp
-#undef rvp9_sinpi
-#undef rvp9_size_group
-#undef rvp9_size_mask
-#undef rvp9_size_mask_uv
-#undef rvp9_tm_predictor
-#undef rvp9_v_predictor
-#undef RVP9_RECON_HBD
-#undef RVP9_PIXEL
-#undef RVP9_TRAN_STEP
-#undef RVP9_PXMAX
-#undef RVP9_PXMID
-#undef RVP9_PXFILL
-#undef RVP9_PXCOPY
-#undef RVP9_LF_F
-#undef RVP9_LF_T
-#undef RVP9_LF_CLAMP_MIN
-#undef RVP9_LF_CLAMP_MAX
-#undef RVP9_LF_PS
-#undef RVP9_LF_UNPS
+#define RVP9_RECON_DEPTH 10
+#define RVP9_DEPTH_FN(name) name##_hbd
+#include "rvp9_highbd.inc"
+#undef RVP9_DEPTH_FN
+#undef RVP9_RECON_DEPTH
+
+/* The SIMD loop filters use the 10-bit offset domain. */
+#ifdef RVP9_SSE2
+#define RVP9_RESTORE_SSE2
+#undef RVP9_SSE2
+#endif
+#ifdef RVP9_NEON
+#define RVP9_RESTORE_NEON
+#undef RVP9_NEON
+#endif
+#define RVP9_RECON_DEPTH 12
+#define RVP9_DEPTH_FN(name) name##_12
+#include "rvp9_highbd.inc"
+#undef RVP9_DEPTH_FN
+#undef RVP9_RECON_DEPTH
+#ifdef RVP9_RESTORE_SSE2
+#define RVP9_SSE2 1
+#undef RVP9_RESTORE_SSE2
+#endif
+#ifdef RVP9_RESTORE_NEON
+#define RVP9_NEON 1
+#undef RVP9_RESTORE_NEON
+#endif
 
 /* ==================================================================== */
 /* Public teardown.                                                     */
@@ -3469,9 +3349,7 @@ void rvp9_free(rvp9_dec *d)
    d->tile_threads = 1;
    for (i = 0; i < RVP9_FRAME_BUFS; i++)
    {
-      free(d->fbs[i].y);
-      free(d->fbs[i].u);
-      free(d->fbs[i].v);
+      rvp9_release_planes(d->fbs[i].y);
       d->fbs[i].y = d->fbs[i].u = d->fbs[i].v = NULL;
    }
    free(d->mi);

@@ -5,6 +5,7 @@ import java.io.IOException;
 import com.retroarch.browser.preferences.util.UserPreferences;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import android.annotation.SuppressLint;
@@ -33,7 +34,7 @@ public class RetroActivityCamera extends RetroActivityCommon
   private Camera mCamera = null;
   private long lastTimestamp = 0;
   private SurfaceTexture texture;
-  private boolean updateSurface = true;
+  private final AtomicBoolean updateSurface = new AtomicBoolean();
   private boolean camera_service_running = false;
 
   /* the newest NV21 preview buffer not yet taken by native code; a
@@ -162,10 +163,11 @@ public class RetroActivityCamera extends RetroActivityCommon
     }
     else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.ICE_CREAM_SANDWICH)
     {
-      if (updateSurface)
-      {
-        texture.updateTexImage();
-      }
+      /* Consume first so a frame arriving during the update stays pending. */
+      if (!updateSurface.compareAndSet(true, false))
+        return false;
+
+      texture.updateTexImage();
       
       long newTimestamp = texture.getTimestamp();
       
@@ -191,6 +193,8 @@ public class RetroActivityCamera extends RetroActivityCommon
   public void onCameraTextureInit(int gl_texid)
   {
     texture = new SurfaceTexture(gl_texid);
+    lastTimestamp = 0;
+    updateSurface.set(true);
     texture.setOnFrameAvailableListener(onCameraFrameAvailableListener);
   }
 
@@ -295,6 +299,10 @@ public class RetroActivityCamera extends RetroActivityCommon
   /** The newest preview buffer, or null; its owner until {@link #onCameraRawDone}. */
   public byte[] onCameraPollRaw()
   {
+    // Leave an empty slot untouched. A callback can replace a pending
+    // buffer after the read, so only the exchange grants ownership.
+    if (rawPending.get() == null)
+      return null;
     return rawPending.getAndSet(null);
   }
 
@@ -303,6 +311,19 @@ public class RetroActivityCamera extends RetroActivityCommon
   {
     if (mCamera != null && buf != null)
       mCamera.addCallbackBuffer(buf);
+  }
+
+  /** Rotation in the high word, then 16-bit width and height. Zero on failure. */
+  public long onCameraRawInitInfo(int width, int height)
+  {
+    if (!onCameraRawInit(width, height))
+      return 0;
+    if (rawWidth <= 0 || rawWidth > 0xffff || rawHeight <= 0 || rawHeight > 0xffff)
+    {
+      onCameraFree();
+      return 0;
+    }
+    return ((long)rawRotation << 32) | ((long)rawWidth << 16) | rawHeight;
   }
 
   public int onCameraRawWidth()
@@ -334,7 +355,7 @@ public class RetroActivityCamera extends RetroActivityCommon
     @Override
     public void onFrameAvailable(SurfaceTexture surfaceTexture)
     {
-      updateSurface = true;
+      updateSurface.set(true);
     }
   };
 

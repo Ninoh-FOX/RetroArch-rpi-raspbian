@@ -36,9 +36,10 @@
 #include <compat/strl.h>
 #include <file/archive_file.h>
 #include <file/file_path.h>
-#include <lists/string_list.h>
 #include <encodings/crc32.h>
 #include <streams/file_stream.h>
+#include <vfs/vfs_implementation.h>
+#include <libretro.h>
 #include <string/stdstring.h>
 
 static unsigned failures = 0;
@@ -62,6 +63,80 @@ static void archive_path(char *s, size_t len, const char *dir,
    }
 }
 
+static void check_borrowed_name(const char *dir)
+{
+   char path[2048];
+   struct archive_extract_userdata userdata;
+   file_archive_transfer_t state;
+   bool returnerr = false;
+   memset(&state, 0, sizeof(state));
+   memset(&userdata, 0, sizeof(userdata));
+   archive_path(path, sizeof(path), dir, "rar5_compressed.rar", NULL);
+   state.type        = ARCHIVE_TRANSFER_INIT;
+   state.borrow_name = true;
+   file_archive_parse_file_iterate(&state, &returnerr, path, NULL,
+         NULL, &userdata);
+   file_archive_parse_file_iterate(&state, &returnerr, path, NULL,
+         NULL, &userdata);
+   if (!state.borrowed_name || strcmp(state.borrowed_name, "test.bin")
+         || state.borrowed_name_len != strlen("test.bin")
+         || userdata.current_file_path[0])
+      fail("borrowed member name", path);
+   file_archive_parse_file_iterate(&state, &returnerr, path, NULL,
+         NULL, &userdata);
+   if (state.borrowed_name)
+      fail("stale member name", path);
+   file_archive_parse_file_iterate_stop(&state);
+}
+
+/* A named CRC walk still reports preceding names, but must not
+ * unpack their contents to supply a checksum. */
+static void check_skipped_crc(const char *dir)
+{
+   char path[2048];
+   struct archive_extract_userdata userdata = {0};
+   file_archive_transfer_t state = {0};
+   bool returnerr = false;
+
+   archive_path(path, sizeof(path), dir, "rar5_blake2.rar", NULL);
+   state.type          = ARCHIVE_TRANSFER_INIT;
+   state.crc_target    = "other.txt";
+   userdata.crc_wanted = true;
+   file_archive_parse_file_iterate(&state, &returnerr, path, NULL,
+         NULL, &userdata);
+   file_archive_parse_file_iterate(&state, &returnerr, path, NULL,
+         NULL, &userdata);
+   if (strcmp(userdata.current_file_path, "cebula.txt") || userdata.crc)
+      fail("skip unrelated BLAKE2 member CRC", path);
+   file_archive_parse_file_iterate_stop(&state);
+}
+
+static void check_crc_metadata(const char *dir)
+{
+   char path[2048];
+   char ext[16];
+   uint64_t size;
+   unsigned entries;
+
+   archive_path(path, sizeof(path), dir, "rar5_blake2.rar", "cebula.txt");
+   if (file_archive_get_file_crc32_size_and_ext(path, &size,
+            ext, sizeof(ext), &entries) != 0x7e5ec49eu
+         || size != 814 || !entries || strcmp(ext, "txt"))
+      fail("named member CRC metadata", path);
+
+   archive_path(path, sizeof(path), dir, "compress_best.rar",
+         "LibarchiveAddingTest.html");
+   if (file_archive_get_file_crc32_size_and_ext(path, &size,
+            ext, sizeof(ext), &entries) != 0x5e05a663u
+         || size != 20111 || entries < 2 || strcmp(ext, "html"))
+      fail("multi-member CRC metadata", path);
+
+   archive_path(path, sizeof(path), dir, "rar5_blake2.rar", "missing.txt");
+   if (file_archive_get_file_crc32_size_and_ext(path, &size,
+            ext, sizeof(ext), &entries) || size || entries || *ext)
+      fail("missing member CRC metadata", path);
+}
+
 static void check_paths(void)
 {
    const char *p = "roms/set.rar#dir/game.bin";
@@ -81,11 +156,13 @@ static void check_paths(void)
       fail("file_archive_get_file_backend", "not the RAR backend");
 }
 
-static bool list_has(const struct string_list *list, const char *name)
+static bool list_has(const struct file_archive_paths *list, const char *name)
 {
+   const char *member;
    size_t i;
-   for (i = 0; list && i < list->size; i++)
-      if (string_is_equal(list->elems[i].data, name))
+   for (i = 0, member = list ? list->names : NULL; list && i < list->size;
+        i++, member += strlen(member) + 1)
+      if (string_is_equal(member, name))
          return true;
    return false;
 }
@@ -93,10 +170,10 @@ static bool list_has(const struct string_list *list, const char *name)
 static void check_list(const char *dir)
 {
    char path[2048];
-   struct string_list *list;
+   struct file_archive_paths *list;
 
    archive_path(path, sizeof(path), dir, "compress_best.rar", NULL);
-   if (!(list = file_archive_get_file_list(path, NULL)))
+   if (!(list = file_archive_read_paths(path, NULL)))
       fail("list compress_best.rar", "no list");
    else
    {
@@ -106,19 +183,19 @@ static void check_list(const char *dir)
             || !list_has(list, "testdir/test.txt")
             || !list_has(list, "testdir/LibarchiveAddingTest.html"))
          fail("list compress_best.rar", "not its four members");
-      string_list_free(list);
+      free(list);
    }
 
    /* Solid: only the first member stands alone, the rest are passed
     * over rather than listed and then refused. */
    archive_path(path, sizeof(path), dir, "rar5_multiple_files_solid.rar", NULL);
-   if (!(list = file_archive_get_file_list(path, NULL)))
+   if (!(list = file_archive_read_paths(path, NULL)))
       fail("list rar5_multiple_files_solid.rar", "no list");
    else
    {
       if (list->size != 1 || !list_has(list, "test1.bin"))
          fail("list rar5_multiple_files_solid.rar", "not its first member alone");
-      string_list_free(list);
+      free(list);
    }
 }
 
@@ -185,6 +262,13 @@ static bool extract_to(const char *archive, const char *out)
    return userdata.found_file;
 }
 
+static int64_t RETRO_CALLCONV write_piece(struct retro_vfs_file_handle *f,
+      const void *src, uint64_t len)
+{
+   return retro_vfs_file_write_impl((libretro_vfs_implementation_file*)f,
+         src, len > 8191 ? 8191 : len);
+}
+
 /* A member bigger than its window and the room around it, extracted to
  * a file: it goes there as it is unpacked, not whole through memory,
  * and comes out right; with a byte of its data changed, no file is
@@ -200,10 +284,18 @@ static void check_extract_streamed(const char *dir)
    uint32_t    crc   = 0;
    RFILE      *f;
 
+   struct retro_vfs_interface iface = {0};
+   struct retro_vfs_interface_info info;
+   iface.write = write_piece;
+   info.iface = &iface;
+   info.required_interface_version = FILESTREAM_REQUIRED_VFS_VERSION;
+   filestream_vfs_init(&info);
    archive_path(path, sizeof(path), dir, "ppmd_lzss_conversion.rar", NULL);
    filestream_delete(out);
    if (!extract_to(path, out))
       fail("streamed extract", path);
+   info.iface = NULL;
+   filestream_vfs_init(&info);
    if ((f = filestream_open(out, RETRO_VFS_FILE_ACCESS_READ,
                RETRO_VFS_FILE_ACCESS_HINT_NONE)))
    {
@@ -240,7 +332,7 @@ static void check_refused(const char *dir)
    void *buf   = NULL;
    int64_t len = 0;
    RFILE *f;
-   struct string_list *list;
+   struct file_archive_paths *list;
    const char *junk = "archive_rar_test_junk.rar";
 
    archive_path(path, sizeof(path), dir, "rar5_multiple_files_solid.rar", "test2.bin");
@@ -256,10 +348,10 @@ static void check_refused(const char *dir)
       filestream_write(f, not_rar, sizeof(not_rar) - 1);
       filestream_close(f);
    }
-   list = file_archive_get_file_list(junk, NULL);
+   list = file_archive_read_paths(junk, NULL);
    if (list && list->size)
       fail("junk.rar", "listed members");
-   string_list_free(list);
+   free(list);
    filestream_delete(junk);
 }
 
@@ -269,6 +361,9 @@ int main(int argc, char *argv[])
 
    check_paths();
    check_list(dir);
+   check_borrowed_name(dir);
+   check_skipped_crc(dir);
+   check_crc_metadata(dir);
    check_read(dir, "compress_best.rar", "testdir/test.txt", 20, 0xbec8a242u);
    check_read(dir, "compress_best.rar", "LibarchiveAddingTest.html", 20111, 0x5e05a663u);
    check_read(dir, "rar5_compressed.rar", "test.bin", 1200, 0x7cca70cdu);

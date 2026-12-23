@@ -29,10 +29,8 @@ SOURCES_C := \
 	../../../audio/drivers_resampler/cc_resampler.c \
 	../../../audio/drivers_resampler/cc_resampler_int16.c \
 	../../../audio/audio_stretch.c \
-	../../../audio/audio_pipeline_stretch.c \
 	../../../audio/audio_speed_lpf.c \
 	../../../audio/audio_upmix.c \
-	../../../audio/audio_binaural.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
 	$(LIBRETRO_COMM_DIR)/lists/dir_list.c \
 	$(LIBRETRO_COMM_DIR)/file/file_path.c \
@@ -42,6 +40,8 @@ SOURCES_C := \
 	$(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
 	$(LIBRETRO_COMM_DIR)/queues/retro_spsc.c \
+	../mixer_fold_stub.c \
+	$(LIBRETRO_COMM_DIR)/audio/audio_mix.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/float_to_s16.c \
 	$(LIBRETRO_COMM_DIR)/audio/conversion/s16_to_float.c \
 	$(LIBRETRO_COMM_DIR)/audio/resampler/audio_resampler.c \
@@ -86,6 +86,7 @@ $(GEN): $(WASAPI_SRC)
 	    -e 's|#include "../common/mmdevice_common_inline.h"||' \
 	    -e 's|#include "../common/wasapi.h"||' \
 	    -e 's|#include "../audio_driver.h"|#include "../../../audio/audio_driver.h"|' \
+	    -e 's|#include "../device_list.h"|#include "../../../audio/device_list.h"|' \
 	    -e 's|#include "../../verbosity.h"|#include "../../../verbosity.h"|' \
 	    -e 's|#include "../../configuration.h"|#include "../../../configuration.h"|' \
 	    $< > $@

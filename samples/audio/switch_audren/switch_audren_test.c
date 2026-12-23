@@ -158,6 +158,24 @@ static void lane_one_thread_nonblock(void)
          "write_avail() on the writer's thread did not see the renderer play",
          room_later, room_full);
 
+   /* The same through the span the wave buffer lends */
+   for (i = 0; i < 40; i++)
+   {
+      void  *span = NULL;
+      size_t got  = audio_switch_libnx_audren.write_begin(drv, 1023, &span);
+      if (!got)
+      {
+         sleep_us(2000);
+         continue;
+      }
+      CHECK(span != NULL && got % 4 == 0 && got <= 1023,
+            "a lent span is whole frames", got, 1020);
+      memset(span, 0, got);
+      CHECK(audio_switch_libnx_audren.write_end(drv, got) == (ssize_t)got,
+            "write_end takes the span", got, got);
+      took += got;
+   }
+
    /* And the writes go on: a frame's worth at a time for a second. */
    for (i = 0; i < 500; i++)
    {
@@ -210,6 +228,30 @@ static void lane_stop_start(void)
    audio_switch_libnx_audren.free(drv);
 }
 
+static void lane_six_channel_lend(void)
+{
+   extern uint32_t mock_layout;
+   unsigned rate = 48000;
+   void *span = NULL;
+   size_t got;
+   mock_layout = 0x3f;
+   drv = audio_switch_libnx_audren.init(NULL, rate, 64, &rate);
+   CHECK(drv != NULL, "six-channel init", 0, 0);
+   if (drv)
+   {
+      got = audio_switch_libnx_audren.write_begin(drv, 32, &span);
+      CHECK(got == 24 && span, "two complete six-channel frames", got, 24);
+      if (span && got >= 24)
+      {
+         memset(span, 0, 24);
+         got = audio_switch_libnx_audren.write_end(drv, 20);
+         CHECK(got == 12, "one complete six-channel frame committed", got, 12);
+      }
+      audio_switch_libnx_audren.free(drv);
+   }
+   mock_layout = 0x3;
+}
+
 int main(void)
 {
    unsigned i;
@@ -219,6 +261,7 @@ int main(void)
    lane_wrapper_shape();
    lane_one_thread_nonblock();
    lane_stop_start();
+   lane_six_channel_lend();
    if (failures)
    {
       printf("%u failure(s)\n", failures);

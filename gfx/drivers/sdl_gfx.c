@@ -47,6 +47,10 @@
 #include "../../configuration.h"
 #include "../../retroarch.h"
 
+#ifdef HAVE_THREADS
+#include "../common/cpu_menu_memory.h"
+#endif
+
 typedef struct sdl_menu_frame
 {
    struct scaler_ctx scaler;
@@ -54,12 +58,28 @@ typedef struct sdl_menu_frame
    bool active;
 } sdl_menu_frame_t;
 
+/* The window surface's two buffers and the canvas */
+#define SDL_VIEWS_CLEAN 3
+
 typedef struct sdl_video
 {
    struct scaler_ctx scaler;
    sdl_menu_frame_t menu;
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_t menu_mem;
+#endif
    struct
    {
+      /* Targets the views were last drawn into with nothing drawn past
+       * their placements since: black there, so a frame laid out alike
+       * draws over them without clearing them first. The window
+       * surface's buffers and the canvas, by their pixels. */
+      struct
+      {
+         const void *pixels;
+         video_views_layout_t layout;
+      } clean[SDL_VIEWS_CLEAN];
+      unsigned clean_next;
       video_views_cpu_t cpu;
       video_views_chains_t chains;
       video_views_target_t canvas_target;
@@ -68,8 +88,13 @@ typedef struct sdl_video
       SDL_Surface *canvas;
       /* The menu at one eye's size, for side by side and top-bottom */
       SDL_Surface *ui;
+      /* What a translucent inset is blitted from, grown as they ask */
+      SDL_Surface *inset;
+      /* VV_ALPHA's alpha below 255, which views are drawn at; 0 solid */
+      unsigned alpha;
       unsigned frame_dims;
-      /* For get_flags: the last frame with a map was drawn whole */
+      /* For get_flags: a map is drawn whole: the last frame's, or with
+       * none what one would get */
       retro_atomic_int_t fallback;
       bool direct_seen;
    } views;
@@ -82,6 +107,21 @@ typedef struct sdl_video
    uint8_t font_b;
    bool quitting;
 } sdl_video_t;
+
+#ifdef HAVE_THREADS
+static void *sdl_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   sdl_video_t *vid = (sdl_video_t*)data;
+   return gfx_cpu_menu_memory_alloc(vid ? &vid->menu_mem : NULL, size, id);
+}
+
+static void sdl_menu_mem_free(void *data, uintptr_t id)
+{
+   sdl_video_t *vid = (sdl_video_t*)data;
+   if (vid)
+      gfx_cpu_menu_memory_free(&vid->menu_mem, id);
+}
+#endif
 
 static void sdl_gfx_free(void *data)
 {
@@ -96,6 +136,8 @@ static void sdl_gfx_free(void *data)
       SDL_FreeSurface(vid->views.canvas);
    if (vid->views.ui)
       SDL_FreeSurface(vid->views.ui);
+   if (vid->views.inset)
+      SDL_FreeSurface(vid->views.inset);
 
    if (vid->font)
       vid->font_driver->free(vid->font);
@@ -103,6 +145,9 @@ static void sdl_gfx_free(void *data)
    scaler_ctx_gen_reset(&vid->scaler);
    scaler_ctx_gen_reset(&vid->menu.scaler);
 
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_destroy(&vid->menu_mem);
+#endif
    free(vid);
 }
 
@@ -393,15 +438,16 @@ struct sdl_views_draw
 {
    const video_views_map_t *map;
    const uint8_t *frame;
-   uint8_t *pixels;
+   SDL_Surface *target;
    unsigned pitch;
-   unsigned stride;
    enum scaler_pix_fmt fmt;
 };
 
 static void sdl_views_draw_direct(sdl_video_t *vid,
       const struct sdl_views_draw *d, unsigned view,
       const video_views_rect_t *dst, const video_views_rect_t *cut);
+static void sdl_views_fill(sdl_video_t *vid, const struct sdl_views_draw *d,
+      const video_views_rect_t *cut, unsigned alpha);
 static bool sdl_views_target_make(sdl_video_t *vid, SDL_Surface **t,
       unsigned dims);
 static bool sdl_views_target_retire(sdl_video_t *vid, SDL_Surface **t);
@@ -412,20 +458,34 @@ static bool sdl_views_target_retire(sdl_video_t *vid, SDL_Surface **t);
 #define VV_FN(name)                     sdl_vv_##name
 #define VV_DRV                          sdl_video_t
 #define VV_CHAIN                        void
-#define VV_CREATE_STOCK(drv)            ((void*)(drv))
+#define VV_CREATE_STOCK(drv, n)         ((void*)(drv))
 #define VV_SYNC_PARAMS(drv, c)          ((void)0)
 #define VV_DRAW                         struct sdl_views_draw
-#define VV_DIRECT(p, d, v, r, c)        sdl_views_draw_direct(p, d, v, r, c)
+#define VV_DIRECT(p, d, v, r, c, n)     sdl_views_draw_direct(p, d, v, r, c)
 #define VV_PASS(p, d, f, r, c, a)       ((void)0)
+#define VV_ALPHA(p, d, a)               ((p)->views.alpha = ((a) < 255) ? (a) : 0)
+#define VV_FILL(p, d, c, a)             sdl_views_fill(p, d, c, a)
 #define VV_TARGET                       SDL_Surface*
 #define VV_TARGET_MAKE(drv, t, dims)    sdl_views_target_make(drv, t, dims)
 #define VV_TARGET_RETIRE(drv, t)        sdl_views_target_retire(drv, t)
 #include "../video_views_draw.h"
 
+/* The target at @pixels no longer black past the views' placements */
+static void sdl_views_clean_drop(sdl_video_t *vid, const void *pixels)
+{
+   unsigned i;
+   for (i = 0; i < SDL_VIEWS_CLEAN; i++)
+      if (vid->views.clean[i].pixels == pixels)
+         vid->views.clean[i].pixels = NULL;
+}
+
 static bool sdl_views_target_retire(sdl_video_t *vid, SDL_Surface **t)
 {
    if (*t)
+   {
+      sdl_views_clean_drop(vid, (*t)->pixels);
       SDL_FreeSurface(*t);
+   }
    *t = NULL;
    return true;
 }
@@ -438,22 +498,109 @@ static bool sdl_views_target_make(sdl_video_t *vid, SDL_Surface **t,
    *t = SDL_CreateRGBSurface(SDL_SWSURFACE,
          (int)VIDEO_SCALE_W(dims), (int)VIDEO_SCALE_H(dims), 32,
          fmt->Rmask, fmt->Gmask, fmt->Bmask, 0);
+   if (*t)
+      sdl_views_clean_drop(vid, (*t)->pixels);
    return *t != NULL;
+}
+
+/* The inset surface, at least @dims, or NULL */
+static SDL_Surface *sdl_views_inset(sdl_video_t *vid, unsigned dims)
+{
+   unsigned w     = VIDEO_SCALE_W(dims);
+   unsigned h     = VIDEO_SCALE_H(dims);
+   SDL_Surface *s = vid->views.inset;
+   if (s && (unsigned)s->w >= w && (unsigned)s->h >= h)
+      return s;
+   if (s && (unsigned)s->w > w)
+      w = (unsigned)s->w;
+   if (s && (unsigned)s->h > h)
+      h = (unsigned)s->h;
+   sdl_views_target_retire(vid, &vid->views.inset);
+   sdl_views_target_make(vid, &vid->views.inset, VIDEO_SCALE_PACK(w, h));
+   return vid->views.inset;
+}
+
+/* The part of the inset surface, holding @dst, that @cut shows,
+ * blended into the target at @alpha. SDL blits and fills take the
+ * window surface unlocked. */
+static void sdl_views_inset_blit(sdl_video_t *vid,
+      const struct sdl_views_draw *d, const video_views_rect_t *dst,
+      const video_views_rect_t *cut, unsigned alpha)
+{
+   SDL_Rect src, to;
+   bool locked = d->target == vid->screen && SDL_MUSTLOCK(vid->screen);
+   src.x = (Sint16)(VIDEO_POS_X(cut->pos) - VIDEO_POS_X(dst->pos));
+   src.y = (Sint16)(VIDEO_POS_Y(cut->pos) - VIDEO_POS_Y(dst->pos));
+   src.w = (Uint16)VIDEO_SCALE_W(cut->dims);
+   src.h = (Uint16)VIDEO_SCALE_H(cut->dims);
+   to.x  = (Sint16)VIDEO_POS_X(cut->pos);
+   to.y  = (Sint16)VIDEO_POS_Y(cut->pos);
+   to.w  = src.w;
+   to.h  = src.h;
+   SDL_SetAlpha(vid->views.inset, SDL_SRCALPHA, (Uint8)alpha);
+   if (locked)
+      SDL_UnlockSurface(vid->screen);
+   SDL_BlitSurface(vid->views.inset, &src, d->target, &to);
+   if (locked)
+      SDL_LockSurface(vid->screen);
 }
 
 static void sdl_views_draw_direct(sdl_video_t *vid,
       const struct sdl_views_draw *d, unsigned view,
       const video_views_rect_t *dst, const video_views_rect_t *cut)
 {
+   SDL_Surface *inset = vid->views.alpha
+      ? sdl_views_inset(vid, dst->dims) : NULL;
+   if (inset)
+   {
+      /* Scaled whole aside, the part shown blended in */
+      video_views_rect_t whole;
+      whole.pos  = VIDEO_POS_PACK(0, 0);
+      whole.dims = dst->dims;
+      video_views_cpu_draw_view(&vid->views.cpu, d->fmt,
+            vid->scaler.scaler_type, &d->map->views[view], d->frame,
+            d->pitch, (uint8_t*)inset->pixels, inset->pitch, &whole,
+            &whole);
+      sdl_views_inset_blit(vid, d, dst, cut, vid->views.alpha);
+      return;
+   }
    video_views_cpu_draw_view(&vid->views.cpu, d->fmt,
          vid->scaler.scaler_type, &d->map->views[view], d->frame, d->pitch,
-         d->pixels, d->stride, dst, cut);
+         (uint8_t*)d->target->pixels, d->target->pitch, dst, cut);
+}
+
+/* @cut black at @alpha, for a blank inset */
+static void sdl_views_fill(sdl_video_t *vid, const struct sdl_views_draw *d,
+      const video_views_rect_t *cut, unsigned alpha)
+{
+   SDL_Rect r;
+   bool locked        = d->target == vid->screen && SDL_MUSTLOCK(vid->screen);
+   SDL_Surface *inset = (alpha < 255)
+      ? sdl_views_inset(vid, cut->dims) : NULL;
+   r.x = 0;
+   r.y = 0;
+   r.w = (Uint16)VIDEO_SCALE_W(cut->dims);
+   r.h = (Uint16)VIDEO_SCALE_H(cut->dims);
+   if (inset)
+   {
+      SDL_FillRect(inset, &r, 0);
+      sdl_views_inset_blit(vid, d, cut, cut, alpha);
+      return;
+   }
+   r.x = (Sint16)VIDEO_POS_X(cut->pos);
+   r.y = (Sint16)VIDEO_POS_Y(cut->pos);
+   if (locked)
+      SDL_UnlockSurface(vid->screen);
+   SDL_FillRect(d->target, &r, 0);
+   if (locked)
+      SDL_LockSurface(vid->screen);
 }
 
 /* Whether this frame draws its views, with each drawn view's chain in
- * @chains. Anaglyph and interlaced need the canvas. */
+ * @chains and @picks. Anaglyph and interlaced need the canvas. */
 static bool sdl_views_setup(sdl_video_t *vid,
-      const video_frame_info_t *video_info, void **chains)
+      const video_frame_info_t *video_info, void **chains,
+      video_views_picks_t *picks)
 {
    video_views_rect_t rects[RETRO_VIDEO_VIEWS_MAX];
    const video_views_layout_t *layout = &video_info->views_layout;
@@ -469,11 +616,13 @@ static bool sdl_views_setup(sdl_video_t *vid,
       && sdl_vv_pick_chains(vid, &vid->views.chains, &video_info->views,
             layout, true, true,
             offscreen ? layout->canvas_dims : video_info->dims,
-            chains, rects);
+            chains, rects, picks);
    /* A frame without the blend modes frees the canvas. */
    if (!offscreen)
       sdl_vv_target_drop(vid, &vid->views.canvas_target,
             &vid->views.canvas);
+   if (!views)
+      sdl_views_target_retire(vid, &vid->views.inset);
    retro_atomic_store_release_int(&vid->views.fallback,
          (video_info->views.num_views && !views) ? 1 : 0);
    if (views && !vid->views.direct_seen)
@@ -488,10 +637,11 @@ static bool sdl_views_setup(sdl_video_t *vid,
  * the canvas */
 static void sdl_views_render(sdl_video_t *vid,
       const video_frame_info_t *video_info, void *const *chains,
-      const void *frame, unsigned pitch)
+      const video_views_picks_t *picks, const void *frame, unsigned pitch)
 {
    unsigned i;
    struct sdl_views_draw d;
+   unsigned slot                      = SDL_VIEWS_CLEAN;
    const video_views_layout_t *layout = &video_info->views_layout;
    SDL_Surface *target = layout->offscreen
       ? vid->views.canvas : vid->screen;
@@ -500,13 +650,26 @@ static void sdl_views_render(sdl_video_t *vid,
    d.frame  = (const uint8_t*)frame;
    d.pitch  = pitch;
    d.fmt    = vid->scaler.in_fmt;
-   d.pixels = (uint8_t*)target->pixels;
-   d.stride = target->pitch;
-   for (i = 0; i < (unsigned)target->h; i++)
-      memset(d.pixels + (size_t)i * d.stride, 0,
-            (size_t)target->w * sizeof(uint32_t));
+   d.target = target;
+   for (i = 0; i < SDL_VIEWS_CLEAN; i++)
+      if (vid->views.clean[i].pixels == target->pixels)
+         slot = i;
+   /* The placements cover what they did: past them it is black still */
+   if (     slot == SDL_VIEWS_CLEAN
+         || memcmp(&vid->views.clean[slot].layout, layout,
+            sizeof(*layout)))
+      for (i = 0; i < (unsigned)target->h; i++)
+         memset((uint8_t*)target->pixels + (size_t)i * target->pitch, 0,
+               (size_t)target->w * sizeof(uint32_t));
    sdl_vv_draw_placements(vid, &d, layout, chains, true,
-         VIDEO_SCALE_PACK(target->w, target->h), true);
+         VIDEO_SCALE_PACK(target->w, target->h), picks, picks->stocked);
+   if (slot == SDL_VIEWS_CLEAN)
+   {
+      slot                  = vid->views.clean_next;
+      vid->views.clean_next = (slot + 1) % SDL_VIEWS_CLEAN;
+   }
+   vid->views.clean[slot].pixels = target->pixels;
+   vid->views.clean[slot].layout = *layout;
    if (layout->offscreen)
       video_views_blend_xrgb8888((const uint32_t*)target->pixels,
             target->pitch >> 2, (uint32_t*)vid->screen->pixels,
@@ -515,6 +678,7 @@ static void sdl_views_render(sdl_video_t *vid,
             layout->stereo_mode);
 }
 
+#ifdef HAVE_MENU
 /* The menu, laid out at one eye's UI size, into each eye's area, with
  * its alpha */
 static void sdl_views_menu(sdl_video_t *vid, const video_views_layout_t *layout)
@@ -546,6 +710,7 @@ static void sdl_views_menu(sdl_video_t *vid, const video_views_layout_t *layout)
       SDL_BlitSurface(vid->views.ui, NULL, vid->screen, &r);
    }
 }
+#endif
 
 /* @msg in each eye's area, through a surface over that part of the
  * window surface */
@@ -598,8 +763,9 @@ static bool sdl_gfx_frame(void *data, const void *frame,
 {
    unsigned width = VIDEO_SCALE_W(dims);
    unsigned height = VIDEO_SCALE_H(dims);
-   char title[128];
+   const char *title;
    void *chains[RETRO_VIDEO_VIEWS_MAX];
+   video_views_picks_t picks;
    bool views         = false;
    bool per_eye       = false;
    sdl_video_t   *vid = (sdl_video_t*)data;
@@ -611,23 +777,23 @@ static bool sdl_gfx_frame(void *data, const void *frame,
       return true;
 
    vid->views.frame_dims = dims;
-   views                 = sdl_views_setup(vid, video_info, chains);
+   views                 = sdl_views_setup(vid, video_info, chains, &picks);
    /* The UI is drawn into each eye's area */
    per_eye               = views && video_views_ui_per_eye(
          &video_info->views, &video_info->views_layout, true);
    if (!per_eye)
       sdl_vv_target_drop(vid, &vid->views.ui_target, &vid->views.ui);
 
-   title[0] = '\0';
-
-   video_driver_get_window_title(title, sizeof(title));
+   title = video_driver_lend_window_title(NULL, false);
 
    if (SDL_MUSTLOCK(vid->screen))
       SDL_LockSurface(vid->screen);
 
    if (views)
-      sdl_views_render(vid, video_info, chains, frame, pitch);
+      sdl_views_render(vid, video_info, chains, &picks, frame, pitch);
    else
+   {
+      sdl_views_clean_drop(vid, vid->screen->pixels);
       video_frame_scale(
             &vid->scaler,
             vid->screen->pixels,
@@ -639,12 +805,14 @@ static bool sdl_gfx_frame(void *data, const void *frame,
             width,
             height,
             pitch);
+   }
 
 #ifdef HAVE_MENU
    menu_driver_frame(menu_is_alive, video_info);
 
    if (vid->menu.active)
    {
+      sdl_views_clean_drop(vid, vid->screen->pixels);
       if (per_eye)
          sdl_views_menu(vid, &video_info->views_layout);
       else
@@ -652,6 +820,8 @@ static bool sdl_gfx_frame(void *data, const void *frame,
    }
 #endif
 
+   if (msg)
+      sdl_views_clean_drop(vid, vid->screen->pixels);
    if (msg && per_eye)
       sdl_views_msg(vid, &video_info->views_layout, msg, video_info);
    else if (msg)
@@ -663,7 +833,7 @@ static bool sdl_gfx_frame(void *data, const void *frame,
    if (SDL_MUSTLOCK(vid->screen))
       SDL_UnlockSurface(vid->screen);
 
-   if (title[0])
+   if (title)
       SDL_WM_SetCaption(title, NULL);
 
    SDL_Flip(vid->screen);
@@ -685,7 +855,9 @@ static bool sdl_gfx_focus(void *data)
    return (SDL_GetAppState() & (SDL_APPINPUTFOCUS | SDL_APPACTIVE)) == (SDL_APPINPUTFOCUS | SDL_APPACTIVE);
 }
 
+#ifndef HAVE_X11
 static bool sdl_gfx_suspend_screensaver(void *data, bool enable) { return false; }
+#endif
 /* TODO/FIXME - implement */
 static bool sdl_gfx_has_windowed(void *data) { return true; }
 
@@ -824,7 +996,50 @@ static const video_poke_interface_t sdl_poke_interface = {
    NULL, /* set_hdr_paper_white_nits */
    NULL, /* set_hdr_expand_gamut */
    NULL, /* set_hdr_scanlines */
-   NULL  /* set_hdr_subpixel_layout */
+   NULL, /* set_hdr_subpixel_layout */
+   NULL, /* supports_texture_format */
+   NULL, /* load_texture_compressed */
+   NULL, /* present_last */
+   NULL, /* get_last_present_time */
+   NULL, /* hw_ring_install */
+   NULL, /* hw_ring_fence_new */
+   NULL, /* hw_ring_fence_free */
+   NULL, /* hw_ring_fence_signal */
+   NULL, /* hw_ring_fence_wait */
+   NULL, /* hw_ring_capture */
+   NULL, /* hw_ring_present_slot */
+   NULL, /* hw_ring_context_new */
+   NULL, /* hw_ring_context_free */
+   NULL, /* hw_ring_framebuffer */
+   NULL, /* update_texture */
+   NULL, /* get_swap_interval_cap */
+   NULL, /* texture_lend */
+   NULL, /* texture_lend_ready */
+   NULL, /* get_last_present_wait */
+   NULL, /* set_view_count */
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_ready,
+   sdl_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   sdl_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void sdl_get_poke_interface(void *data, const video_poke_interface_t **iface)

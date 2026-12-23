@@ -161,6 +161,18 @@ int main(void)
          inf[2 * j + 1]  = in16[2 * j + 1] / 32768.0f;
       }
       audio_upmix_process(&uf, of, inf, m);
+      {
+         audio_upmix_t fused;
+         float chunk[37 * 6];
+         audio_upmix_init(&fused, AUDIO_LAYOUT_5POINT1, 48000);
+         for (j = 0; j < m; j += 37)
+         {
+            size_t frames = m - j < 37 ? m - j : 37;
+            audio_upmix_process_s16_to_float(&fused, chunk, in16 + j * 2, frames);
+            CHECK(!memcmp(chunk, of + j * 6, frames * 6 * sizeof(float)),
+                  "direct int16-to-float upmix differs at frame %u", (unsigned)j);
+         }
+      }
       audio_upmix_process_s16(&ui, o16, in16, m);
       {
          /* the LFE against a double-precision run of the same filter:
@@ -238,6 +250,123 @@ int main(void)
             "layout_known is wrong at the edges");
    }
 
+   /* The vector arms (SSE2, NEON, AltiVec) against scalar forms kept
+    * here, over every layout and frame counts that leave each a tail:
+    * int16 to the bit, float to its rounding; nothing written past the
+    * last frame. make check-aarch64 / check-armhf / check-ppc run the
+    * same lane under qemu. */
+   printf("   downmix arms: every layout, int16 and int16 to float to the bit\n");
+   {
+      static const float g[11][2] = {
+         { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.70710678f, 0.70710678f },
+         { 0.0f, 0.0f }, { 0.70710678f, 0.0f }, { 0.0f, 0.70710678f },
+         { 0.70710678f, 0.0f }, { 0.0f, 0.70710678f }, { 0.5f, 0.5f },
+         { 0.70710678f, 0.0f }, { 0.0f, 0.70710678f } };
+      static const size_t counts[10] = { 0, 1, 2, 3, 4, 5, 7, 8, 9, 2049 };
+      enum { MAXF = 2049 };
+      int16_t *i16 = (int16_t*)malloc(MAXF * 11 * sizeof(int16_t));
+      float   *f32 = (float*)malloc(MAXF * 11 * sizeof(float));
+      int16_t *o16 = (int16_t*)malloc((MAXF * 2 + 1) * sizeof(int16_t));
+      float   *of  = (float*)malloc((MAXF * 2 + 1) * sizeof(float));
+      float   *o2f = (float*)malloc((MAXF * 2 + 1) * sizeof(float));
+      static const float gains[3] = { 1.0f, 0.5f, 0.3f };
+      unsigned bad = 0, seed = 12345;
+      uint32_t layout;
+      for (i = 0; i < (size_t)MAXF * 11; i++)
+      {
+         seed   = seed * 1103515245u + 12345u;
+         i16[i] = (int16_t)(seed >> 16);
+         if (i % 37 == 0) i16[i] = -32768;
+         if (i % 41 == 0) i16[i] = 32767;
+         f32[i] = (float)i16[i] * (1.5f / 32768.0f);
+      }
+      for (layout = 1; layout < 0x800u && !bad; layout++)
+      {
+         float gl[11], gr[11];
+         int32_t ql[11], qr[11];
+         unsigned nc = 0, c, bit, ci;
+         for (bit = 0; bit < 11; bit++)
+            if (layout & (1u << bit))
+            {
+               gl[nc] = g[bit][0];
+               gr[nc] = g[bit][1];
+               nc++;
+            }
+         if (nc == 1)
+            gl[0] = gr[0] = 1.0f;
+         for (c = 0; c < nc; c++)
+         {
+            ql[c] = (int32_t)(gl[c] * 32768.0f + 0.5f);
+            qr[c] = (int32_t)(gr[c] * 32768.0f + 0.5f);
+         }
+         for (ci = 0; ci < 10 && !bad; ci++)
+         {
+            size_t frames = counts[ci], f;
+            const float gain = gains[ci % 3];
+            const float k    = gain / 0x8000;
+            o16[frames * 2] = 0x5a5a;
+            of[frames * 2]  = 12345.0f;
+            o2f[frames * 2] = 12345.0f;
+            audio_downmix_s16(o16, i16, frames, layout, nc);
+            audio_downmix_f32(of, f32, frames, layout, nc);
+            audio_downmix_s16_to_float(o2f, i16, frames, layout, nc, gain);
+            for (f = 0; f < frames && !bad; f++)
+            {
+               int64_t l = 16384, r = 16384;
+               double  dl = 0, dr = 0;
+               volatile float el, er;
+               const int16_t *a = i16 + f * nc;
+               const float   *b = f32 + f * nc;
+               for (c = 0; c < nc; c++)
+               {
+                  l  += (int64_t)a[c] * ql[c];
+                  r  += (int64_t)a[c] * qr[c];
+                  dl += (double)b[c] * gl[c];
+                  dr += (double)b[c] * gr[c];
+               }
+               l >>= 15;
+               r >>= 15;
+               l = l > 32767 ? 32767 : l < -32768 ? -32768 : l;
+               r = r > 32767 ? 32767 : r < -32768 ? -32768 : r;
+               /* stored, so an x87 build compares floats, not its
+                * wider registers */
+               el = (float)l * k;
+               er = (float)r * k;
+               if (o2f[f * 2] != el || o2f[f * 2 + 1] != er)
+               {
+                  CHECK(0, "int16 to float layout 0x%03x, %u frames at gain %g: frame %u is %g %g, expected %g %g",
+                        (unsigned)layout, (unsigned)frames, gain, (unsigned)f,
+                        o2f[f * 2], o2f[f * 2 + 1], (double)el, (double)er);
+                  bad++;
+               }
+               else if (o16[f * 2] != (int16_t)l || o16[f * 2 + 1] != (int16_t)r)
+               {
+                  CHECK(0, "int16 layout 0x%03x, %u frames: frame %u is %d %d, expected %d %d",
+                        (unsigned)layout, (unsigned)frames, (unsigned)f,
+                        o16[f * 2], o16[f * 2 + 1], (int)l, (int)r);
+                  bad++;
+               }
+               else if (fabs(of[f * 2] - dl) > 1e-5 * (1.0 + fabs(dl))
+                     || fabs(of[f * 2 + 1] - dr) > 1e-5 * (1.0 + fabs(dr)))
+               {
+                  CHECK(0, "float layout 0x%03x, %u frames: frame %u is %g %g, expected %g %g",
+                        (unsigned)layout, (unsigned)frames, (unsigned)f,
+                        of[f * 2], of[f * 2 + 1], dl, dr);
+                  bad++;
+               }
+            }
+            if (!bad && (o16[frames * 2] != 0x5a5a || of[frames * 2] != 12345.0f
+                     || o2f[frames * 2] != 12345.0f))
+            {
+               CHECK(0, "layout 0x%03x, %u frames: written past the last frame",
+                     (unsigned)layout, (unsigned)frames);
+               bad++;
+            }
+         }
+      }
+      free(i16); free(f32); free(o16); free(of); free(o2f);
+   }
+
    /* The remap the recorder's push uses: a batch of one layout to a
     * recording of another. */
    printf("   remap: a batch to a recording of another layout\n");
@@ -261,10 +390,109 @@ int main(void)
       /* 5.1 to 7.1: the six in place, the side pair zero */
       audio_layout_remap_s16(out, AUDIO_LAYOUT_7POINT1, s51, AUDIO_LAYOUT_5POINT1, 1);
       CHECK(memcmp(out, s51, sizeof(s51)) == 0 && !out[6] && !out[7], "5.1 into 7.1 is not in place");
+      audio_layout_remap_s16(out, AUDIO_LAYOUT_7POINT1, s51, AUDIO_LAYOUT_5POINT1_SURROUND, 1);
+      CHECK(!memcmp(out, s51, 4 * sizeof(*out)) && !out[4] && !out[5]
+            && out[6] == s51[4] && out[7] == s51[5],
+            "5.1 side channels misplaced in 7.1 recording");
       /* 5.1 sides to 5.1 back: the side pair has no slot, folds to the fronts */
       audio_layout_remap_s16(out, AUDIO_LAYOUT_5POINT1, s51, AUDIO_LAYOUT_5POINT1_SURROUND, 1);
       CHECK(out[4] == 0 && out[5] == 0 && abs(out[0] - (1000 + (int)(0.70710678f * 5000))) <= 2,
             "sides into a back recording: back %d %d, left %d", out[4], out[5], out[0]);
+   }
+
+   {
+      const int16_t quad[] = { 100, -200, 1000, -2000 };
+      const int16_t back[] = { 100, -200, 0, 0, 1000, -2000 };
+      const int16_t side[] = { 807, -1614, 0, 0, 0, 0 };
+      int16_t out[6];
+      audio_layout_remap_s16(out, AUDIO_LAYOUT_5POINT1, quad, AUDIO_LAYOUT_QUAD, 1);
+      CHECK(!memcmp(out, back, sizeof(back)), "quad back pair misplaced in back 5.1");
+      audio_layout_remap_s16(out, AUDIO_LAYOUT_5POINT1_SURROUND, quad, AUDIO_LAYOUT_QUAD, 1);
+      CHECK(!memcmp(out, side, sizeof(side)), "quad back pair folded incorrectly in side 5.1");
+   }
+
+   {
+      const uint32_t layouts[] = { AUDIO_LAYOUT_5POINT1, AUDIO_LAYOUT_5POINT1_SURROUND,
+         AUDIO_LAYOUT_7POINT1 };
+      const int16_t source[] = { 11, -22, 33, -44, 55, -66, 77, -88 };
+      const int16_t without_lfe[] = { 11, -22, 33, 55, -66, 77, -88 };
+      const int16_t with_silent_lfe[] = { 11, -22, 33, 0, 55, -66, 77, -88 };
+      int16_t out[8];
+      unsigned i;
+      for (i = 0; i < sizeof(layouts) / sizeof(layouts[0]); i++)
+      {
+         uint32_t reduced = layouts[i] & ~AUDIO_SPEAKER_LOW_FREQUENCY;
+         unsigned channels = audio_layout_channels(layouts[i]);
+         audio_layout_remap_s16(out, reduced, source, layouts[i], 1);
+         CHECK(!memcmp(out, without_lfe, (channels - 1) * sizeof(*out)),
+               "dropping LFE changed speaker order for mask %u", (unsigned)layouts[i]);
+         audio_layout_remap_s16(out, layouts[i], without_lfe, reduced, 1);
+         CHECK(!memcmp(out, with_silent_lfe, channels * sizeof(*out)),
+               "silent LFE misplaced for mask %u", (unsigned)layouts[i]);
+      }
+   }
+
+   {
+      const uint32_t back = AUDIO_LAYOUT_5POINT1, side = AUDIO_LAYOUT_5POINT1_SURROUND;
+      const uint32_t lfe = AUDIO_SPEAKER_LOW_FREQUENCY;
+      const int16_t in5[] = { 100, -200, 33, 1000, -2000,
+         32000, -32000, -77, 2000, -2000 };
+      const int16_t in6[] = { 100, -200, 33, 30000, 1000, -2000,
+         32000, -32000, -77, -30000, 2000, -2000 };
+      const int16_t want5[] = { 807, -1614, 33, 0, 0, 32767, -32768, -77, 0, 0 };
+      const int16_t want6[] = { 807, -1614, 33, 0, 0, 0, 32767, -32768, -77, 0, 0, 0 };
+      const struct { uint32_t from, to; const int16_t *input, *expected; } cases[] = {
+         { back, side & ~lfe, in6, want5 }, { side, back & ~lfe, in6, want5 },
+         { back & ~lfe, side, in5, want6 }, { side & ~lfe, back, in5, want6 }
+      };
+      unsigned i, k;
+      for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+      {
+         float input[12];
+         int16_t out[12];
+         size_t bytes = 2 * audio_layout_channels(cases[i].to) * sizeof(*out);
+         for (k = 0; k < 2 * audio_layout_channels(cases[i].from); k++)
+            input[k] = cases[i].input[k] / 32768.0f;
+         memset(out, 0x55, sizeof(out));
+         audio_layout_remap_s16(out, cases[i].to, cases[i].input, cases[i].from, 2);
+         CHECK(!memcmp(out, cases[i].expected, bytes), "mixed-LFE int16 mapping %u", i);
+         memset(out, 0x55, sizeof(out));
+         audio_layout_remap_f32_to_s16(out, cases[i].to, input, cases[i].from, 2);
+         CHECK(!memcmp(out, cases[i].expected, bytes), "mixed-LFE float mapping %u", i);
+      }
+   }
+
+   {
+      const uint32_t front = AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_FRONT_CENTER;
+      const int16_t in3[] = { 32600, -200, 1000, 100, -32600, -1000 };
+      const int16_t in4[] = { 32600, -200, 1000, -30000, 100, -32600, -1000, 30000 };
+      const int16_t stereo[] = { 32767, 507, -607, -32768 };
+      unsigned lfe;
+      for (lfe = 0; lfe <= 1; lfe++)
+      {
+         uint32_t layout = front | (lfe ? AUDIO_SPEAKER_LOW_FREQUENCY : 0);
+         const int16_t *input = lfe ? in4 : in3;
+         int16_t out[12];
+         unsigned f;
+         audio_layout_remap_s16(out, AUDIO_LAYOUT_STEREO, input, layout, 2);
+         CHECK(!memcmp(out, stereo, sizeof(stereo)), "front-channel stereo fold, LFE=%u", lfe);
+         memset(out, 0x55, sizeof(out));
+         audio_layout_remap_s16(out, AUDIO_LAYOUT_STEREO | AUDIO_SPEAKER_LOW_FREQUENCY,
+               input, layout, 2);
+         for (f = 0; f < 2; f++)
+            CHECK(!memcmp(out + f * 3, stereo + f * 2, 2 * sizeof(*out))
+                  && out[f * 3 + 2] == (lfe ? in4[f * 4 + 3] : 0),
+                  "front-channel 2.1 fold frame %u, LFE=%u", f, lfe);
+         memset(out, 0x55, sizeof(out));
+         audio_layout_remap_s16(out, AUDIO_LAYOUT_5POINT1, input, layout, 2);
+         for (f = 0; f < 2; f++)
+         {
+            const int16_t *frame = out + f * 6;
+            CHECK(!memcmp(frame, in3 + f * 3, 3 * sizeof(*frame))
+                  && frame[3] == (lfe ? in4[f * 4 + 3] : 0) && !frame[4] && !frame[5],
+                  "front-channel expansion frame %u, LFE=%u", f, lfe);
+         }
+      }
    }
 
    printf("   a device's own channel order: the permutation into it\n");

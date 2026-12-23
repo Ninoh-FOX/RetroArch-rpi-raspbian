@@ -122,6 +122,36 @@ static void test_csnd(void)
    drv->free(h);
 }
 
+static void test_csnd_wrap(void)
+{
+   unsigned i, rate = 0;
+   const audio_driver_t *drv = &audio_ctr_csnd;
+   void *h = drv->init(NULL, 48000, 64, &rate);
+   CHECK(h != NULL, "csnd wrap init", 0, 0);
+   if (!h)
+      return;
+   drv->set_nonblock_state(h, true);
+   play(RING_FRAMES / 2 - 1);
+   for (i = 0; i < RING_FRAMES; i++)
+      big[i] = (int16_t)(i - 1024);
+   mock_flushes = 0;
+   CHECK(drv->write(h, big, HALF_RING) == HALF_RING, "wrapped write", 0, 0);
+   CHECK(mock_flushes == 4, "two flushed spans per channel", mock_flushes, 4);
+   if (mock_flushes == 4)
+      for (i = 0; i < 4; i++)
+      {
+         size_t n = i < 2 ? 1 : RING_FRAMES / 2 - 1;
+         const int16_t *samples = (const int16_t*)mock_flush_addr[i];
+         size_t k;
+         CHECK(mock_flush_size[i] == n * 2, "flushed plane length", mock_flush_size[i], n * 2);
+         if (mock_flush_size[i] == n * 2)
+            for (k = 0; k < n; k++)
+               CHECK(samples[k] == big[2 * (k + (i >= 2)) + (i & 1)],
+                     "channel sample across wrap", i, k);
+      }
+   drv->free(h);
+}
+
 static void test_dsp(void)
 {
    unsigned rate = 0, i;
@@ -158,17 +188,59 @@ static void test_dsp(void)
    CHECK(wrote == (ssize_t)HALF_RING, "a long write across the wrap takes half the ring",
          wrote, HALF_RING);
 
-   /* Blocking: the write waits for the channel to play and takes half
-    * the ring. */
+   /* Blocking: the write waits on the DSP's frame event for the channel
+    * to play, and takes half the ring; nothing sleeps. */
    drv->set_nonblock_state(h, false);
+   mock_sleeps = mock_event_waits = 0;
    wrote = drv->write(h, big, sizeof(big));
    CHECK(wrote == (ssize_t)HALF_RING, "a blocking long write takes half the ring",
          wrote, HALF_RING);
+   CHECK(mock_sleeps == 0, "the blocking write never sleeps",
+         mock_sleeps, 0);
+   CHECK(mock_event_waits > 0, "it waits on the frame event",
+         mock_event_waits, 1);
+
+   /* A DSP that has stopped: the write gives up having written nothing,
+    * one bounded wait at a time */
+   mock_dsp_stopped = true;
+   mock_event_waits = 0;
+   wrote = drv->write(h, big, sizeof(big));
+   CHECK(wrote == 0, "a write to a stopped DSP returns nothing", wrote, 0);
+   CHECK(mock_event_waits == 1, "after one wait runs out",
+         mock_event_waits, 1);
+   mock_dsp_stopped = false;
 
    /* Whole frames only. */
    drv->set_nonblock_state(h, true);
    wrote = drv->write(h, big, 1023);
    CHECK(wrote % FRAME_BYTES == 0, "a write takes whole frames", wrote, 1020);
+
+   /* A span lent out of the ring: inside it, whole frames, published
+    * by write_end and not before, stopped short of the ring's end. */
+   {
+      void  *span = NULL;
+      size_t got, room;
+      mock_sample_pos = 1000;
+      drv->set_nonblock_state(h, true);
+      for (i = 0; i < 6; i++)
+      {
+         mock_sample_pos = (mock_sample_pos + RING_FRAMES / 2)
+            & (RING_FRAMES - 1);
+         room = drv->write_avail(h);
+         got  = drv->write_begin(h, 1023, &span);
+         if (!got)
+            continue;
+         CHECK(span != NULL && got % FRAME_BYTES == 0 && got <= 1023,
+               "a lent span is whole frames", got, 1020);
+         CHECK(drv->write_avail(h) == room, "nothing published yet",
+               drv->write_avail(h), room);
+         memset(span, 0x5a, got);
+         CHECK(drv->write_end(h, got) == (ssize_t)got,
+               "write_end publishes the span", got, got);
+         CHECK(room - drv->write_avail(h) == got, "the room goes down by it",
+               room - drv->write_avail(h), got);
+      }
+   }
 
    drv->free(h);
 }
@@ -176,6 +248,7 @@ static void test_dsp(void)
 int main(void)
 {
    test_csnd();
+   test_csnd_wrap();
    test_dsp();
 
    if (failures)

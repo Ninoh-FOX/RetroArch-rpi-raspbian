@@ -26,8 +26,6 @@
 #include <retro_common_api.h>
 #include <libretro.h>
 
-#include <lists/string_list.h>
-
 #include <boolean.h>
 
 RETRO_BEGIN_DECLS
@@ -63,7 +61,14 @@ typedef struct
    char *local_info_path;
    char *display_name;
    char *description;
-   struct string_list *licenses_list;
+   /* '|'-delimited, as the core's info file has them;
+    * NULL when the info file has none */
+   char *licenses;
+   char *supported_extensions;
+   /* "<manufacturer> <systemname>", or the system name alone, as
+    * core_updater_info_t's; not core_info_t's systemname, which never
+    * has the manufacturer.  NULL when the info file names no system */
+   char *system_name;
    /* Installed core's size and modification time, as the libretro
     * directory walk of an installed-only parse saw them; valid only
     * when local_metadata is set */
@@ -73,6 +78,7 @@ typedef struct
    uint32_t crc;
    bool is_experimental;
    bool local_metadata;
+   uint16_t supported_extensions_len; /* Zero if unknown */
 } core_updater_list_entry_t;
 
 /* Prevent direct access to core_updater_list_t
@@ -205,7 +211,7 @@ bool core_updater_list_parse_pfd_data(
       core_updater_list_t *core_list,
       const char *path_dir_libretro,
       const char *path_libretro_info,
-      const struct string_list *pfd_cores);
+      char *const *pfd_cores);
 
 RETRO_END_DECLS
 

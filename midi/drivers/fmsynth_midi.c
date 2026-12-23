@@ -39,7 +39,6 @@
 #include <math.h>
 
 #include <boolean.h>
-#include <lists/string_list.h>
 
 #include "../../verbosity.h"
 #ifdef HAVE_THREADS
@@ -532,7 +531,7 @@ static void fmsynth_note_on(fmsynth_t *fm,
       v->patch    = fmsynth_patch_for_program(fm->program[channel]);
       v->base_inc = fmsynth_note_inc(note, fm->output_rate);
       v->lfo_ctr  = 0;            /* force a control update on first sample */
-      for (o = 0; o < FMSYNTH_OPS; o++)
+      for (o = 0; o < v->patch->nops; o++)
       {
          v->op_phase[o] = 0.0f;
          v->op_env[o]   = 0.0f;
@@ -773,7 +772,7 @@ static bool fmsynth_render(void *p, float *out, size_t frames, unsigned rate)
 
       if (v->patch)
       {
-         /* ---- melodic FM: 8 operators, free modulation matrix ----
+         /* ---- melodic FM: up to 8 operators, free modulation matrix ----
           * Modelled on libfmsynth: per-operator envelope, velocity, keyboard
           * scaling and LFO depth; any-to-any modulation (including self) via
           * the sparse connection matrix; per-carrier panning; and control-rate
@@ -798,7 +797,7 @@ static bool fmsynth_render(void *p, float *out, size_t frames, unsigned rate)
          int   first_car = -1;
          unsigned o;
 
-         for (o = 0; o < FMSYNTH_OPS; o++)
+         for (o = 0; o < pt->nops; o++)
          {
             const fmsynth_op_t *op = &pt->op[o];
             float dn     = (float)v->note - op->ks_mid;
@@ -839,8 +838,7 @@ static bool fmsynth_render(void *p, float *out, size_t frames, unsigned rate)
 
          for (n = 0; n < frames; n++)
          {
-            float modin[FMSYNTH_OPS];
-            float newout[FMSYNTH_OPS];
+            float modin[FMSYNTH_OPS] = {0};
             float sL = 0.0f;
             float sR = 0.0f;
             unsigned c;
@@ -856,7 +854,7 @@ static bool fmsynth_render(void *p, float *out, size_t frames, unsigned rate)
                lfo = fmsynth_sine(v->lfo_phase);
                v->lfo_phase += lfo_inc * (float)step;
                while (v->lfo_phase >= 1.0f) v->lfo_phase -= 1.0f;
-               for (o = 0; o < FMSYNTH_OPS; o++)
+               for (o = 0; o < pt->nops; o++)
                {
                   const fmsynth_op_t *op = &pt->op[o];
                   int   stg = v->op_stage[o];
@@ -928,23 +926,22 @@ static bool fmsynth_render(void *p, float *out, size_t frames, unsigned rate)
              * frequency (same result, more work) or, unscaled, brightening low
              * notes wildly and risking DC drift on the feedback operators.
              * PM is kept deliberately; the patch depths are calibrated for it. */
-            for (o = 0; o < FMSYNTH_OPS; o++) modin[o] = 0.0f;
             for (c = 0; c < pt->nconn; c++)
                modin[pt->conn[c].to] +=
                   pt->conn[c].depth * v->op_out[pt->conn[c].from];
-            for (j = 0; j < FMSYNTH_OPS; j++)
+            /* All feedback has consumed the previous sample. */
+            for (j = 0; j < pt->nops; j++)
             {
-               newout[j] = fmsynth_sine(v->op_phase[j] + modin[j]) * v->op_amp[j];
+               v->op_out[j] = fmsynth_sine(v->op_phase[j] + modin[j]) * v->op_amp[j];
                v->op_phase[j] += v->op_inc_c[j];
                if (v->op_phase[j] >= 1.0f)      v->op_phase[j] -= 1.0f;
                else if (v->op_phase[j] < 0.0f)  v->op_phase[j] += 1.0f;
                if (pt->op[j].carrier)
                {
-                  sL += newout[j] * cpanL[j];
-                  sR += newout[j] * cpanR[j];
+                  sL += v->op_out[j] * cpanL[j];
+                  sR += v->op_out[j] * cpanR[j];
                }
             }
-            for (o = 0; o < FMSYNTH_OPS; o++) v->op_out[o] = newout[o];
 
             out[n * 2]     += sL * vg;
             out[n * 2 + 1] += sR * vg;
@@ -1031,20 +1028,19 @@ static bool fmsynth_render(void *p, float *out, size_t frames, unsigned rate)
 
 /* ---- midi_driver_t vtable implementation ------------------------------- */
 
-static bool fmsynth_midi_get_avail_inputs(struct string_list *inputs)
+static bool fmsynth_midi_get_avail_inputs(struct midi_device_names *inputs)
 {
    /* Output-only synth: no MIDI inputs. The "Off" entry is already present. */
    (void)inputs;
    return true;
 }
 
-static bool fmsynth_midi_get_avail_outputs(struct string_list *outputs)
+static bool fmsynth_midi_get_avail_outputs(struct midi_device_names *outputs)
 {
-   union string_list_elem_attr attr;
-   attr.i = 0;
+
    if (!outputs)
       return false;
-   return string_list_append(outputs, "FM Synth", attr);
+   return midi_device_names_append(outputs, "FM Synth");
 }
 
 static void *fmsynth_midi_init(const char *input, const char *output)

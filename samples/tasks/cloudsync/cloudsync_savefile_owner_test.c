@@ -36,16 +36,17 @@
  *      matching ignores case so a path that differs only in case still
  *      reads as owned.  A false negative here is the data loss.
  *
- *   2. file_list_search() resolves a full portable manifest key to its
+ *   2. cloud_manifest_search() resolves a full portable manifest key to its
  *      own entry even where a longer key shares it as a prefix.  The
  *      carry-forward in task_cloudsync.c uses it to recover the hash the
  *      last sync recorded, and settling on a neighbouring entry would
  *      write the wrong hash into the local manifest - which is exactly
  *      the state that makes the next diff miss the difference.
  *
- * content_savefile_is_live() reads a file-static list, so the predicate
- * is copied verbatim below rather than linked.  If save.c amends it, the
- * copy here must follow.  file_list_search() is the real one.
+ * content_savefile_is_live() reads save.c's file-static lists, every
+ * session console's, so the predicate is copied verbatim below rather
+ * than linked.  If save.c amends it, the copy here must follow.
+ * cloud_manifest_search() is the real one.
  */
 
 #include <stdio.h>
@@ -53,27 +54,49 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <lists/string_list.h>
-#include <lists/file_list.h>
+#include "../../../savefile_list.h"
+#include "../../../tasks/task_cloudsync_manifest.h"
 #include <lists/dir_list.h>
 #include <string/stdstring.h>
 
 /* Stands in for the file-static list in save.c, which
  * path_init_savefile_new() creates at content load and
  * path_deinit_savefile() frees once save RAM has been written out. */
-static struct string_list *task_save_files = NULL;
+static struct savefile_list *task_save_files = NULL;
+
+/* As runloop.h */
+#define RUNLOOP_CONSOLES 4
+
+/* Stand in for save.c's accessor: a session's consoles 1+ each hold a
+ * list of their own, and none has a record outside a session. */
+static struct savefile_list *console_save_files[RUNLOOP_CONSOLES];
+static unsigned save_console_records;
+
+static unsigned save_console_end(void)
+{
+   return save_console_records ? RUNLOOP_CONSOLES : 1;
+}
+
+static struct savefile_list **save_console_files(unsigned console)
+{
+   return console ? &console_save_files[console] : &task_save_files;
+}
 
 /* Verbatim copy of save.c::content_savefile_is_live(). */
 static bool content_savefile_is_live(const char *path)
 {
    size_t i;
+   unsigned console;
+   struct savefile_list **files;
 
    if (!task_save_files || string_is_empty(path))
       return false;
 
-   for (i = 0; i < task_save_files->size; i++)
-      if (string_is_equal_noncase(task_save_files->elems[i].data, path))
-         return true;
+   for (console = 0; console < save_console_end(); console++)
+      if ((files = save_console_files(console)) && *files)
+         for (i = 0; i < (*files)->count; i++)
+            if (string_is_equal_noncase(savefile_list_path(*files, i), path))
+               return true;
 
    return false;
 }
@@ -93,10 +116,6 @@ static void check(bool cond, const char *what)
 
 static void test_ownership_window(void)
 {
-   union string_list_elem_attr attr;
-
-   attr.i = 0;
-
    printf("ownership window\n");
 
    /* Before content load there is no list at all. */
@@ -104,12 +123,12 @@ static void test_ownership_window(void)
          "nothing is owned before the save file list exists");
    check(!content_savefile_is_live(NULL), "a NULL path is not owned");
 
-   task_save_files = string_list_new();
+   task_save_files = (struct savefile_list*)calloc(1, sizeof(struct savefile_list));
    check(!content_savefile_is_live("/home/u/saves/foo.srm"),
          "nothing is owned while the list is empty");
 
-   string_list_append(task_save_files, "/home/u/saves/foo.srm", attr);
-   string_list_append(task_save_files, "/home/u/saves/foo.srm.rtc", attr);
+   savefile_list_append(&task_save_files, "/home/u/saves/foo.srm", 0);
+   savefile_list_append(&task_save_files, "/home/u/saves/foo.srm.rtc", 0);
 
    check(content_savefile_is_live("/home/u/saves/foo.srm"),
          "save RAM of the running content is owned");
@@ -129,28 +148,48 @@ static void test_ownership_window(void)
 
    /* The deinit chain writes save RAM out and then frees the list, which
     * is what releases the files to the next sync. */
-   string_list_free(task_save_files);
+   free(task_save_files);
    task_save_files = NULL;
 
    check(!content_savefile_is_live("/home/u/saves/foo.srm"),
          "ownership is released once the list is torn down");
 }
 
-static void append_entry(file_list_t *list, size_t idx,
-      const char *path, const char *key)
+static void test_console_saves(void)
 {
-   file_list_append(list, path, NULL, 0, 0, 0);
-   file_list_set_alt_at_offset(list, idx, key);
+   printf("session consoles\n");
+
+   task_save_files = (struct savefile_list*)calloc(1, sizeof(struct savefile_list));
+   savefile_list_append(&task_save_files, "/home/u/saves/a.srm", 0);
+   console_save_files[1] = (struct savefile_list*)calloc(1, sizeof(struct savefile_list));
+   save_console_records  = 1;
+   savefile_list_append(&console_save_files[1],
+         "/home/u/saves/a (P2).srm", 0);
+
+   check(content_savefile_is_live("/home/u/saves/A (P2).SRM"),
+         "console 1's save RAM is owned while its list exists");
+   check(content_savefile_is_live("/home/u/saves/a.srm"),
+         "console 0's is owned beside it");
+
+   free(console_save_files[1]);
+   console_save_files[1] = NULL;
+   save_console_records  = 0;
+
+   check(!content_savefile_is_live("/home/u/saves/a (P2).srm"),
+         "console 1's ownership is released once its list is torn down");
+
+   free(task_save_files);
+   task_save_files = NULL;
 }
 
 static void test_manifest_key_lookup(void)
 {
-   file_list_t *manifest;
+   cloud_manifest_t *manifest;
    size_t       idx;
 
    printf("manifest key lookup\n");
 
-   manifest = (file_list_t*)calloc(1, sizeof(*manifest));
+   manifest = (cloud_manifest_t*)calloc(1, sizeof(*manifest));
    if (!manifest)
    {
       printf("  [FAIL] out of memory\n");
@@ -159,34 +198,34 @@ static void test_manifest_key_lookup(void)
    }
 
    /* Manifests are sorted by portable key. */
-   append_entry(manifest, 0, "/home/u/saves/foo.srm",     "saves/foo.srm");
-   append_entry(manifest, 1, "/home/u/saves/foo.srm.bak", "saves/foo.srm.bak");
-   append_entry(manifest, 2, "/home/u/states/foo.srm",    "states/foo.srm");
+   cloud_manifest_append(manifest, "/home/u/saves/foo.srm", "saves/foo.srm", NULL);
+   cloud_manifest_append(manifest, "/home/u/saves/foo.srm.bak", "saves/foo.srm.bak", NULL);
+   cloud_manifest_append(manifest, "/home/u/states/foo.srm", "states/foo.srm", NULL);
 
    idx = (size_t)-1;
-   check(file_list_search(manifest, "saves/foo.srm", &idx) && idx == 0,
+   check(cloud_manifest_search(manifest, "saves/foo.srm", &idx) && idx == 0,
          "a key resolves to its own entry, not the longer one sharing its prefix");
 
    idx = (size_t)-1;
-   check(file_list_search(manifest, "saves/foo.srm.bak", &idx) && idx == 1,
+   check(cloud_manifest_search(manifest, "saves/foo.srm.bak", &idx) && idx == 1,
          "the longer key resolves to itself");
 
    idx = (size_t)-1;
-   check(file_list_search(manifest, "states/foo.srm", &idx) && idx == 2,
+   check(cloud_manifest_search(manifest, "states/foo.srm", &idx) && idx == 2,
          "an identical basename under another directory resolves to itself");
 
-   check(!file_list_search(manifest, "saves/absent.srm", &idx),
+   check(!cloud_manifest_search(manifest, "saves/absent.srm", &idx),
          "a key with no entry is not found");
-   check(!file_list_search(NULL, "saves/foo.srm", &idx),
+   check(!cloud_manifest_search(NULL, "saves/foo.srm", &idx),
          "a NULL manifest is handled, so the carry-forward needs no guard");
 
-   file_list_free(manifest);
+   cloud_manifest_free(manifest);
 }
 
 
 static void test_unlistable_directory_is_not_empty(void)
 {
-   struct string_list *list;
+   struct dir_listing *list;
    char                empty_dir[] = "/tmp/cs_empty_XXXXXX";
 
    printf("directory listing\n");
@@ -197,12 +236,12 @@ static void test_unlistable_directory_is_not_empty(void)
     * copies. A directory that could not be read is not that statement,
     * so it has to be distinguishable or the sync deletes data over a
     * missing mount point or an unset path. */
-   list = dir_list_new("/tmp/cs_no_such_directory_here", NULL,
+   list = dir_paths_new("/tmp/cs_no_such_directory_here", NULL,
          false, true, true, true);
    check(list == NULL,
          "a root that cannot be opened is reported as failure, not as empty");
    if (list)
-      string_list_free(list);
+      dir_listing_free(list);
 
    if (!mkdtemp(empty_dir))
    {
@@ -211,12 +250,12 @@ static void test_unlistable_directory_is_not_empty(void)
       return;
    }
 
-   list = dir_list_new(empty_dir, NULL, false, true, true, true);
+   list = dir_paths_new(empty_dir, NULL, false, true, true, true);
    check(list != NULL, "an empty directory lists successfully");
    if (list)
    {
       check(list->size == 0, "an empty directory lists no entries");
-      string_list_free(list);
+      dir_listing_free(list);
    }
 
    rmdir(empty_dir);
@@ -225,6 +264,7 @@ static void test_unlistable_directory_is_not_empty(void)
 int main(void)
 {
    test_ownership_window();
+   test_console_saves();
    test_manifest_key_lookup();
    test_unlistable_directory_is_not_empty();
 

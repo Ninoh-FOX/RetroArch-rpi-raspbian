@@ -125,6 +125,12 @@ enum video_hw_decode
 {
    VIDEO_HW_DECODE_OFF = 0,
    VIDEO_HW_DECODE_AUTO,
+   VIDEO_HW_DECODE_VULKAN,
+   VIDEO_HW_DECODE_D3D11VA,
+   VIDEO_HW_DECODE_VIDEOTOOLBOX,
+   VIDEO_HW_DECODE_VAAPI,
+   VIDEO_HW_DECODE_MEDIACODEC,
+   VIDEO_HW_DECODE_NVDEC,
    VIDEO_HW_DECODE_LAST
 };
 
@@ -320,6 +326,26 @@ enum text_alignment
     ? (int)((v) + ((v) < 0.0f ? -0.5f : 0.5f)) \
     : (((v) > 0.0f) ? VIDEO_POS_MAX : VIDEO_POS_MIN))
 
+/* Displays given HDR values of their own */
+#define VIDEO_HDR_DISPLAYS_MAX 8
+
+/* A display's own HDR Mode; Default follows Video > HDR */
+enum video_hdr_display_mode
+{
+   VIDEO_HDR_DISPLAY_MODE_DEFAULT = 0,
+   VIDEO_HDR_DISPLAY_MODE_HDR10,
+   VIDEO_HDR_DISPLAY_MODE_SCRGB,
+   VIDEO_HDR_DISPLAY_MODE_OFF
+};
+
+/* What the main window's display was found to show */
+enum video_hdr_display_state
+{
+   VIDEO_HDR_DISPLAY_UNKNOWN = 0,
+   VIDEO_HDR_DISPLAY_SDR,
+   VIDEO_HDR_DISPLAY_HDR
+};
+
 typedef struct video_viewport
 {
    /* The origin, one signed pair in VIDEO_POS_PACK's layout. */
@@ -375,7 +401,10 @@ enum display_metric_types
    DISPLAY_METRIC_PIXEL_WIDTH,
    DISPLAY_METRIC_PIXEL_HEIGHT,
    /* Lines per refresh, blanking included */
-   DISPLAY_METRIC_TOTAL_LINES
+   DISPLAY_METRIC_TOTAL_LINES,
+   /* Desktop size after the compositor's scale */
+   DISPLAY_METRIC_LOGICAL_WIDTH,
+   DISPLAY_METRIC_LOGICAL_HEIGHT
 };
 
 enum display_flags
@@ -417,7 +446,8 @@ enum display_flags
    /* Set by a video driver that presents a core's view map
     * (RETRO_ENVIRONMENT_SET_VIDEO_VIEWS) itself. */
    GFX_CTX_FLAGS_VIDEO_VIEWS,
-   /* Set while such a driver draws a frame that has a map whole. */
+   /* Set while such a driver would draw a map whole now, whether or not
+    * one is set. */
    GFX_CTX_FLAGS_VIDEO_VIEWS_FALLBACK,
    /* Set by a video driver whose GPU recording reads the core's image
     * before the menu, overlays and messages are drawn over it, when
@@ -579,6 +609,9 @@ struct font_params
    float x;
    float y;
    float scale;
+   /* Glyph width over glyph height, for pixels that are not square.
+    * 0 is taken as 1. */
+   float x_scale;
    /* Drop shadow color multiplier. */
    float drop_mod;
    /* Drop shadow alpha */
@@ -656,6 +689,7 @@ typedef struct video_font_raster_block
 {
    video_coord_array_t carr; /* ptr alignment */
    bool fullscreen;
+   bool xmb_plastic;
 } video_font_raster_block_t;
 
 

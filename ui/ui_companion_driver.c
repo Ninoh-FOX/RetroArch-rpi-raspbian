@@ -25,6 +25,9 @@
 #include "../configuration.h"
 #include "../list_special.h"
 #include "../verbosity.h"
+#ifdef HAVE_MENU
+#include "../menu/menu_setting.h"
+#endif
 
 #include "ui_companion_driver.h"
 #ifdef __MACH__
@@ -38,12 +41,15 @@ static ui_companion_driver_t ui_companion_null = {
    NULL, /* iterate */
    NULL, /* event_command */
    NULL, /* notify_refresh */
+   NULL, /* notify_thumbnails */
+   NULL, /* notify_core_updater_list */
+   NULL, /* notify_core_options */
    NULL, /* msg_queue_push */
    NULL, /* render_messagebox */
    NULL, /* get_main_window */
    NULL, /* log_msg */
    NULL, /* is_active */
-   NULL, /* get_app_icons */
+   NULL, /* has_app_icons */
    NULL, /* set_app_icon */
    NULL, /* get_app_icon_texture */
    NULL, /* browser_window */
@@ -244,6 +250,11 @@ void ui_companion_driver_wimp_iterate(void)
    const ui_companion_driver_t *ui = uico_st->wimp;
    if (!ui || !(uico_st->flags & UICO_ST_FLAG_WIMP_IS_INITED))
       return;
+#ifdef HAVE_MENU
+   /* Its widgets write a screen row's value back as they paint it, so
+    * the rows take the values published last first */
+   menu_setting_video_screens_shown();
+#endif
    if (ui->iterate)
       ui->iterate(uico_st->wimp_data);
    /* A companion that owns its own toolkit event loop (Qt) pumps it
@@ -323,6 +334,58 @@ void ui_companion_driver_notify_refresh(void)
       if (     (uico_st->flags & UICO_ST_FLAG_WIMP_IS_INITED)
             && uico_st->wimp && uico_st->wimp->notify_refresh)
          uico_st->wimp->notify_refresh(uico_st->wimp_data);
+#endif
+}
+
+void ui_companion_driver_notify_core_updater_list(void)
+{
+   uico_driver_state_t *uico_st    = &uico_driver_st;
+   const ui_companion_driver_t *ui = uico_st->drv;
+   if (!ui)
+      return;
+   if (ui->notify_core_updater_list)
+      ui->notify_core_updater_list(uico_st->data);
+
+#ifdef HAVE_COMPANION_WIMP
+   if (retro_atomic_load_relaxed_int(&uico_driver_st.desktop_menu_enable))
+      if (     (uico_st->flags & UICO_ST_FLAG_WIMP_IS_INITED)
+            && uico_st->wimp && uico_st->wimp->notify_core_updater_list)
+         uico_st->wimp->notify_core_updater_list(uico_st->wimp_data);
+#endif
+}
+
+void ui_companion_driver_notify_core_options(void)
+{
+   uico_driver_state_t *uico_st    = &uico_driver_st;
+   const ui_companion_driver_t *ui = uico_st->drv;
+   if (!ui)
+      return;
+   if (ui->notify_core_options)
+      ui->notify_core_options(uico_st->data);
+
+#ifdef HAVE_COMPANION_WIMP
+   if (retro_atomic_load_relaxed_int(&uico_driver_st.desktop_menu_enable))
+      if (     (uico_st->flags & UICO_ST_FLAG_WIMP_IS_INITED)
+            && uico_st->wimp && uico_st->wimp->notify_core_options)
+         uico_st->wimp->notify_core_options(uico_st->wimp_data);
+#endif
+}
+
+void ui_companion_driver_notify_thumbnails(const char *playlist_path)
+{
+   uico_driver_state_t *uico_st    = &uico_driver_st;
+   const ui_companion_driver_t *ui = uico_st->drv;
+   if (!ui)
+      return;
+   if (ui->notify_thumbnails)
+      ui->notify_thumbnails(uico_st->data, playlist_path);
+
+#ifdef HAVE_COMPANION_WIMP
+   if (retro_atomic_load_relaxed_int(&uico_driver_st.desktop_menu_enable))
+      if (     (uico_st->flags & UICO_ST_FLAG_WIMP_IS_INITED)
+            && uico_st->wimp && uico_st->wimp->notify_thumbnails)
+         uico_st->wimp->notify_thumbnails(uico_st->wimp_data,
+               playlist_path);
 #endif
 }
 

@@ -16,9 +16,9 @@
  */
 
 #include <stdlib.h>
+#include <memalign.h>
 
 #include <encodings/utf.h>
-#include <lists/string_list.h>
 #include <retro_miscellaneous.h>
 #include <formats/image.h>
 #include <string/stdstring.h>
@@ -1946,7 +1946,7 @@ static bool gdi_font_get_line_metrics(void *data,
 static void gdi_font_render_line(
       gdi_raster_t *font, HDC dst_dc,
       const char *msg, size_t msg_len,
-      int line_x, int line_y, float scale,
+      int line_x, int line_y, float scale, float scale_x,
       enum text_alignment text_align,
       uint8_t r, uint8_t g, uint8_t b, uint8_t a,
       int viewport_width, int viewport_height)
@@ -2044,7 +2044,7 @@ static void gdi_font_render_line(
       (void)(line); \
       (void)(count); \
       (void)(bytes); \
-      line_w = (int)((line_width) * scale); \
+      line_w = (int)((line_width) * scale_x); \
       if (text_align == TEXT_ALIGN_RIGHT) \
          line_x -= line_w; \
       else if (text_align == TEXT_ALIGN_CENTER) \
@@ -2082,11 +2082,11 @@ static void gdi_font_render_line(
       if (plain_white) \
       { \
          int gx, gy, gw, gh; \
-         gw = (int)((float)VIDEO_SCALE_W((gl)->dims) * scale); \
+         gw = (int)((float)VIDEO_SCALE_W((gl)->dims) * scale_x); \
          gh = (int)((float)VIDEO_SCALE_H((gl)->dims) * scale); \
          if (gw > 0 && gh > 0) \
          { \
-            gx = line_x + x_offset + (int)((float)(gl)->draw_offset_x * scale); \
+            gx = line_x + x_offset + (int)((float)(gl)->draw_offset_x * scale_x); \
             gy = line_y           + (int)((float)(gl)->draw_offset_y * scale); \
             AlphaBlend(dst_dc, gx, gy, gw, gh, \
                   atlas_dc, \
@@ -2099,9 +2099,9 @@ static void gdi_font_render_line(
       { \
          int gx_dst, gy_dst, gw, gh; \
          int gx_src, gy_src; \
-         gw     = (int)((float)VIDEO_SCALE_W((gl)->dims) * scale); \
+         gw     = (int)((float)VIDEO_SCALE_W((gl)->dims) * scale_x); \
          gh     = (int)((float)VIDEO_SCALE_H((gl)->dims) * scale); \
-         gx_dst = x_offset + (int)((float)(gl)->draw_offset_x * scale); \
+         gx_dst = x_offset + (int)((float)(gl)->draw_offset_x * scale_x); \
          gy_dst = (metrics ? (int)(metrics->ascender * scale + 0.5f) : 0) \
                 + (int)((float)(gl)->draw_offset_y * scale); \
          gx_src = (int)VIDEO_SCALE_W((gl)->atlas_pos); \
@@ -2159,7 +2159,7 @@ static void gdi_font_render_line(
             } \
          } \
       } \
-      x_offset += (int)((float)(gl)->advance_x * scale); \
+      x_offset += (int)((float)(gl)->advance_x * scale_x); \
    } while (0)
 #define FONT_LAYOUT_LINE_END() \
    do \
@@ -2202,7 +2202,7 @@ static void gdi_font_render_line(
  * text run, with its top-left at (pixel_x, pixel_y). */
 static void gdi_font_render_runs(gdi_raster_t *font, HDC dst_dc,
       const char *line, size_t line_len, int pixel_x, int pixel_y,
-      float scale, enum text_alignment text_align,
+      float scale, float x_scale, enum text_alignment text_align,
       int drop_x, int drop_y, float drop_mod, float drop_alpha,
       unsigned r, unsigned g, unsigned b, unsigned a,
       unsigned width, unsigned height)
@@ -2223,13 +2223,14 @@ static void gdi_font_render_runs(gdi_raster_t *font, HDC dst_dc,
       /* params->drop_y in the GL/D3D drivers is "up", we want
        * "down" on a top-down surface, so subtract. */
       gdi_font_render_line(font, dst_dc, line, line_len,
-            pixel_x + drop_x, pixel_y - drop_y, scale, text_align,
+            pixel_x + (int)(drop_x * x_scale), pixel_y - drop_y,
+            scale, scale * x_scale, text_align,
             (uint8_t)dr, (uint8_t)dg, (uint8_t)db, (uint8_t)da,
             (int)width, (int)height);
    }
 
    gdi_font_render_line(font, dst_dc, line, line_len,
-         pixel_x, pixel_y, scale, text_align,
+         pixel_x, pixel_y, scale, scale * x_scale, text_align,
          (uint8_t)r, (uint8_t)g, (uint8_t)b, (uint8_t)a,
          (int)width, (int)height);
 }
@@ -2339,7 +2340,8 @@ static void gdi_font_render_msg(
 #define FONT_LAYOUT_ALIGNED 0
 #define FONT_LAYOUT_SKIP(line, bytes) \
       (gdi_font_render_runs(font, dst_dc, fl_m, (bytes), pixel_x, \
-            pixel_y + (line) * line_h, scale, text_align, drop_x, drop_y, \
+            pixel_y + (line) * line_h, scale, rp.x_scale, text_align, \
+            drop_x, drop_y, \
             drop_mod, drop_alpha, r, g, b, a, width, height), 1)
 #define FONT_LAYOUT_LINE(line, line_width, count, bytes) \
       do \
@@ -2578,6 +2580,8 @@ struct gdi_views_draw
 static void gdi_views_draw_direct(gdi_t *gdi,
       const struct gdi_views_draw *d, unsigned view,
       const video_views_rect_t *dst, const video_views_rect_t *cut);
+static void gdi_views_fill(const struct gdi_views_draw *d,
+      const video_views_rect_t *cut);
 static bool gdi_views_target_make(gdi_t *gdi, struct gdi_views_dib *t,
       unsigned dims);
 static bool gdi_views_target_retire(gdi_t *gdi, struct gdi_views_dib *t);
@@ -2588,11 +2592,12 @@ static bool gdi_views_target_retire(gdi_t *gdi, struct gdi_views_dib *t);
 #define VV_FN(name)                     gdi_vv_##name
 #define VV_DRV                          gdi_t
 #define VV_CHAIN                        void
-#define VV_CREATE_STOCK(drv)            ((void*)(drv))
+#define VV_CREATE_STOCK(drv, n)         ((void*)(drv))
 #define VV_SYNC_PARAMS(drv, c)          ((void)0)
 #define VV_DRAW                         struct gdi_views_draw
-#define VV_DIRECT(p, d, v, r, c)        gdi_views_draw_direct(p, d, v, r, c)
+#define VV_DIRECT(p, d, v, r, c, n)     gdi_views_draw_direct(p, d, v, r, c)
 #define VV_PASS(p, d, f, r, c, a)       ((void)0)
+#define VV_FILL(p, d, c, a)             gdi_views_fill(d, c)
 #define VV_TARGET                       struct gdi_views_dib
 #define VV_TARGET_MAKE(drv, t, dims)    gdi_views_target_make(drv, t, dims)
 #define VV_TARGET_RETIRE(drv, t)        gdi_views_target_retire(drv, t)
@@ -2691,14 +2696,24 @@ static void gdi_views_draw_direct(gdi_t *gdi,
    RestoreDC(d->dc, saved);
 }
 
+/* @cut black, for a blank inset */
+static void gdi_views_fill(const struct gdi_views_draw *d,
+      const video_views_rect_t *cut)
+{
+   RECT rect;
+   rect.left   = VIDEO_POS_X(cut->pos);
+   rect.top    = VIDEO_POS_Y(cut->pos);
+   rect.right  = rect.left + (LONG)VIDEO_SCALE_W(cut->dims);
+   rect.bottom = rect.top  + (LONG)VIDEO_SCALE_H(cut->dims);
+   FillRect(d->dc, &rect, (HBRUSH)GetStockObject(BLACK_BRUSH));
+}
+
 /* Whether the UI is drawn this frame once, into the layer placed in
- * each eye */
+ * each eye: @per_eye, the layout puts it there */
 static bool gdi_views_ui_wanted(gdi_t *gdi, video_frame_info_t *video_info,
-      const char *msg)
+      const char *msg, bool per_eye)
 {
    bool ui;
-   bool per_eye = video_views_ui_per_eye(&video_info->views,
-         &video_info->views_layout, true);
    ui = VIDEO_VIEWS_UI_WANTED(per_eye, gdi->menu_enable, msg,
          video_info->statistics_show,
          video_info->widgets_visible);
@@ -2710,15 +2725,21 @@ static bool gdi_views_ui_wanted(gdi_t *gdi, video_frame_info_t *video_info,
 }
 
 /* Whether this frame draws its views, with each drawn view's chain
- * picked and the rectangle its first placement takes, and in *blend
- * whether through the canvas. The UI layer takes AlphaBlend; without
- * it a frame whose UI is drawn per eye is drawn whole. */
+ * picked and the rectangle its first placement takes, in *blend
+ * whether through the canvas, and in *fallback whether a map, sent or
+ * not, is drawn whole. The UI layer takes AlphaBlend; without it a
+ * frame whose UI is drawn per eye is drawn whole. */
 static bool gdi_views_setup(gdi_t *gdi, video_frame_info_t *video_info,
-      const char *msg, bool *blend, void **chains, video_views_rect_t *rects)
+      const char *msg, bool *blend, bool *fallback, void **chains,
+      video_views_rect_t *rects, video_views_picks_t *picks)
 {
    bool views;
+   bool whole                         = false;
    const video_views_layout_t *layout = &video_info->views_layout;
    bool offscreen = video_info->views.num_views && layout->offscreen;
+#if !GDI_HAS_ALPHABLEND
+   unsigned stereo = video_info->views_settings.stereo_mode;
+#endif
 
    *blend = offscreen
       && gdi_vv_target_ensure(gdi, &gdi->views.canvas_target,
@@ -2730,13 +2751,23 @@ static bool gdi_views_setup(gdi_t *gdi, video_frame_info_t *video_info,
    views = video_info->views.num_views
       && (!offscreen || *blend)
 #if !GDI_HAS_ALPHABLEND
-      && !gdi_views_ui_wanted(gdi, video_info, msg)
+      && !gdi_views_ui_wanted(gdi, video_info, msg, layout->ui_per_eye)
 #endif
       && video_views_fit_frame(&video_info->views, gdi->views.frame_dims)
       && gdi_vv_pick_chains(gdi, &gdi->views.chains, &video_info->views,
             layout, true, *blend || !layout->offscreen,
-            *blend ? layout->canvas_dims : video_info->dims, chains, rects);
+            *blend ? layout->canvas_dims : video_info->dims, chains, rects,
+            picks);
    *blend = views && *blend;
+#if !GDI_HAS_ALPHABLEND
+   /* Without a map, what one would get: drawn whole with UI in a
+    * stereo mode that puts it in each eye */
+   whole  = gdi_views_ui_wanted(gdi, video_info, msg,
+            stereo == VIDEO_STEREO_MODE_SBS_HALF
+         || stereo == VIDEO_STEREO_MODE_SBS_FULL
+         || stereo == VIDEO_STEREO_MODE_TOP_BOTTOM);
+#endif
+   *fallback = video_info->views.num_views ? !views : whole;
    if (views && !gdi->views.direct_seen)
    {
       gdi->views.direct_seen = true;
@@ -2763,8 +2794,8 @@ static void gdi_views_blend(gdi_t *gdi, const video_views_layout_t *layout,
 /* Draws the frame's views into the window surface, selected in memDC,
  * or through the canvas, whose halves the CPU then blends into it */
 static void gdi_views_render(gdi_t *gdi, video_frame_info_t *video_info,
-      void **chains, bool blend, const void *frame, unsigned pitch,
-      unsigned bits)
+      void **chains, const video_views_picks_t *picks, bool blend,
+      const void *frame, unsigned pitch, unsigned bits)
 {
    struct gdi_views_draw d;
    const video_views_layout_t *layout = &video_info->views_layout;
@@ -2789,7 +2820,8 @@ static void gdi_views_render(gdi_t *gdi, video_frame_info_t *video_info,
    }
    gdi_vv_draw_placements(gdi, &d, layout, chains,
          blend || !layout->offscreen,
-         blend ? layout->canvas_dims : video_info->dims, true);
+         blend ? layout->canvas_dims : video_info->dims, picks,
+         picks->stocked);
    if (blend)
    {
       GdiFlush();
@@ -2822,11 +2854,12 @@ static void gdi_views_ui_begin(gdi_t *gdi, video_frame_info_t *video_info)
     * from the game viewport, fitted to the layer. */
    video_views_ui_enter(&gdi->views.saved, &video_info->dims,
          &gdi->vp.full_dims, ui_dims);
-   gdi->views.vp = gdi->vp;
-   memset(&vp, 0, sizeof(vp));
-   vp.full_dims  = ui_dims;
+   gdi->views.vp      = gdi->vp;
+   vp.pos             = 0;
+   vp.dims            = 0;
+   vp.full_dims       = ui_dims;
    video_driver_update_viewport(&vp, false, gdi->keep_aspect, true);
-   gdi->vp       = vp;
+   gdi->vp            = vp;
    gdi->views.ui_pass = true;
 }
 
@@ -2935,8 +2968,10 @@ static bool gdi_frame(void *data, const void *frame,
    unsigned surface_height;
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
+   video_views_picks_t view_picks   = {0};
    bool views                       = false;
    bool views_blend                 = false;
+   bool views_fallback              = false;
    bool views_per_eye               = false;
    bool views_ui                    = false;
 
@@ -2991,14 +3026,15 @@ static bool gdi_frame(void *data, const void *frame,
    /* The viewport is the whole window while views draw. */
    gdi->views.frame_dims = dims;
    views = gdi_views_setup(gdi, video_info, msg, &views_blend,
-         view_chains, view_rects);
+         &views_fallback, view_chains, view_rects, &view_picks);
    if (views != gdi->views.active)
    {
       gdi->views.active  = views;
       gdi->should_resize = true;
    }
-   retro_atomic_store_release_int(&gdi->views.fallback,
-         (video_info->views.num_views && !views) ? 1 : 0);
+   if (!video_views_chains_behind(&gdi->views.chains, &video_info->views))
+      retro_atomic_store_release_int(&gdi->views.fallback,
+            views_fallback ? 1 : 0);
    views_per_eye = video_views_ui_per_eye(&video_info->views,
          &video_info->views_layout, true);
 
@@ -3043,7 +3079,7 @@ static bool gdi_frame(void *data, const void *frame,
     * and we don't want to pay the bmp_menu allocation/clear cost
     * for it. */
 #ifdef HAVE_MENU
-   menu_textured = menu_is_alive && gdi->menu_enable && !gdi->menu_frame;
+   menu_textured = menu_is_alive && gdi->menu_enable && !gdi->menu_source;
 #endif
    {
       bool need_bmp_menu = false;
@@ -3094,8 +3130,8 @@ static bool gdi_frame(void *data, const void *frame,
        * AlphaBlend source. */
       gdi_menu_surface_clear(gdi, 0, 0, 0);
       if (views)
-         gdi_views_render(gdi, video_info, view_chains, views_blend,
-               frame, pitch, gdi->frame_bits);
+         gdi_views_render(gdi, video_info, view_chains, &view_picks,
+               views_blend, frame, pitch, gdi->frame_bits);
    }
    else if (views)
       views = false;
@@ -3147,7 +3183,7 @@ static bool gdi_frame(void *data, const void *frame,
       gdi_vv_target_drop(gdi, &gdi->views.ui_target, &gdi->views.ui);
 #if GDI_HAS_ALPHABLEND
    views_ui = gdi->menu_textured_active && gdi->bmp_menu
-      && gdi_views_ui_wanted(gdi, video_info, msg)
+      && gdi_views_ui_wanted(gdi, video_info, msg, views_per_eye)
       && gdi_vv_target_ensure(gdi, &gdi->views.ui_target, &gdi->views.ui,
             video_info->views_layout.ui_dims);
    if (views_ui)
@@ -3181,9 +3217,9 @@ static bool gdi_frame(void *data, const void *frame,
     * draw=false to skip the upload entirely (the menu surface is
     * the final image). */
 #ifdef HAVE_MENU
-   if (gdi->menu_frame && menu_is_alive)
+   if (gdi->menu_source && menu_is_alive)
    {
-      frame_to_copy = gdi->menu_frame;
+      frame_to_copy = gdi->menu_source;
       width         = VIDEO_SCALE_W(gdi->menu_dims);
       height        = VIDEO_SCALE_H(gdi->menu_dims);
       pitch         = gdi->menu_pitch;
@@ -3311,7 +3347,7 @@ static bool gdi_frame(void *data, const void *frame,
          {
             info.header.biCompression = BI_BITFIELDS;
             /* default 16-bit format on Windows is XRGB1555 */
-            if (frame_to_copy == gdi->menu_frame)
+            if (frame_to_copy == gdi->menu_source)
             {
                /* RGB444 for RGUI */
                info.u.masks[0] = 0xF000;
@@ -3363,7 +3399,7 @@ static bool gdi_frame(void *data, const void *frame,
           *     becomes solid, which is the same behaviour
           *     non-transparency-capable backends give. */
 #if GDI_HAS_ALPHABLEND
-         if (frame_to_copy == gdi->menu_frame && bits == 16)
+         if (frame_to_copy == gdi->menu_source && bits == 16)
          {
             gdi_blit_rgui_alpha(gdi, frame_to_copy, width, height,
                   VIDEO_POS_X(gdi->vp.pos), VIDEO_POS_Y(gdi->vp.pos), VIDEO_SCALE_W(gdi->vp.dims), VIDEO_SCALE_H(gdi->vp.dims));
@@ -3591,10 +3627,58 @@ static bool gdi_focus(void *data) { return true; }
 static bool gdi_suppress_screensaver(void *a, bool b) { return false; }
 static bool gdi_has_windowed(void *data) { return true; }
 
+#ifdef HAVE_THREADS
+/* Retain the current CPU source across cached redraws. Only allocations
+ * offered to the wrapper may be retained; ordinary pointers are copied. */
+static void *gdi_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   gdi_t *gdi = (gdi_t*)data;
+   unsigned i;
+   if (!id)
+      return NULL;
+   *id = 0;
+   if (!gdi || !size)
+      return NULL;
+   for (i = 0; i < GDI_MENU_MEM_MAX; i++)
+      if (!gdi->menu_mem[i])
+      {
+         if (!(gdi->menu_mem[i] = memalign_alloc(64, size)))
+            return NULL;
+         gdi->menu_mem_size[i] = size;
+         *id = (uintptr_t)i + 1;
+         return gdi->menu_mem[i];
+      }
+   return NULL;
+}
+
+static bool gdi_menu_mem_ready(void *data, uintptr_t id)
+{
+   gdi_t *gdi = (gdi_t*)data;
+   return !gdi || !id || id > GDI_MENU_MEM_MAX
+      || !gdi->menu_mem[id - 1]
+      || gdi->menu_source != gdi->menu_mem[id - 1];
+}
+
+static void gdi_menu_mem_free(void *data, uintptr_t id)
+{
+   gdi_t *gdi = (gdi_t*)data;
+   if (!gdi || !id || id > GDI_MENU_MEM_MAX)
+      return;
+   if (gdi->menu_source == gdi->menu_mem[id - 1])
+      gdi->menu_source = NULL;
+   memalign_free(gdi->menu_mem[id - 1]);
+   gdi->menu_mem[id - 1] = NULL;
+   gdi->menu_mem_size[id - 1] = 0;
+}
+#endif
+
 static void gdi_free(void *data)
 {
    gdi_t *gdi = (gdi_t*)data;
    HWND hwnd  = win32_get_window();
+#ifdef HAVE_THREADS
+   unsigned i;
+#endif
 
    if (!gdi)
       return;
@@ -3602,6 +3686,11 @@ static void gdi_free(void *data)
    if (gdi->menu_frame)
       free(gdi->menu_frame);
    gdi->menu_frame = NULL;
+   gdi->menu_source = NULL;
+#ifdef HAVE_THREADS
+   for (i = 0; i < GDI_MENU_MEM_MAX; i++)
+      gdi_menu_mem_free(gdi, (uintptr_t)i + 1);
+#endif
 
    if (gdi->temp_buf)
       free(gdi->temp_buf);
@@ -3671,13 +3760,37 @@ static void gdi_set_texture_frame(void *data,
    gdi_t   *gdi     = (gdi_t*)data;
    unsigned pitch   = VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2);
    size_t   required;
+   bool borrowed = false;
+#ifdef HAVE_THREADS
+   unsigned i;
+#endif
 
-   if (!frame || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims) || !pitch)
+   if (!gdi || !frame || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims) || !pitch)
       return;
 
-   required = (size_t)pitch * (size_t)VIDEO_SCALE_H(dims);
+   /* A software menu can yield composition to its textured media viewer
+    * with an empty overlay. Do not opaque-blit that pixel over the view. */
+   if (rgb32 && dims == VIDEO_SCALE_PACK(1, 1) && !*(const uint32_t*)frame)
+   {
+      gdi->menu_source = NULL;
+      return;
+   }
 
-   if (required > gdi->menu_frame_cap)
+   if ((size_t)pitch > (size_t)-1 / VIDEO_SCALE_H(dims))
+      return;
+   required = (size_t)pitch * (size_t)VIDEO_SCALE_H(dims);
+#ifdef HAVE_THREADS
+   for (i = 0; i < GDI_MENU_MEM_MAX; i++)
+      if (frame == gdi->menu_mem[i])
+      {
+         if (required > gdi->menu_mem_size[i])
+            return;
+         borrowed = true;
+         break;
+      }
+#endif
+
+   if (!borrowed && required > gdi->menu_frame_cap)
    {
       uint8_t *tmp = (uint8_t*)realloc(gdi->menu_frame, required);
       if (!tmp)
@@ -3686,7 +3799,9 @@ static void gdi_set_texture_frame(void *data,
       gdi->menu_frame_cap = required;
    }
 
-   memcpy(gdi->menu_frame, frame, required);
+   if (!borrowed)
+      memcpy(gdi->menu_frame, frame, required);
+   gdi->menu_source = borrowed ? (const uint8_t*)frame : gdi->menu_frame;
    gdi->menu_dims = dims;
    gdi->menu_pitch  = pitch;
    gdi->menu_bits   = rgb32 ? 32 : 16;
@@ -4011,7 +4126,30 @@ static const video_poke_interface_t gdi_poke_interface = {
    NULL, /* texture_lend */
    NULL, /* texture_lend_ready */
    NULL, /* get_last_present_wait */
-   gdi_set_view_count
+   gdi_set_view_count,
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   gdi_menu_mem_ready,
+   gdi_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   NULL, /* get_menu_framebuffer */
+#ifdef HAVE_THREADS
+   gdi_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void gdi_get_poke_interface(void *data,
@@ -4478,5 +4616,6 @@ gfx_display_ctx_driver_t gfx_display_ctx_gdi = {
    false,
    false,
    gfx_display_gdi_scissor_begin,
-   gfx_display_gdi_scissor_end
+   gfx_display_gdi_scissor_end,
+   NULL /* music_upload_row */,
 };

@@ -7,7 +7,7 @@
  *   start       -> a DualShock 3 is started through hidraw: its LED
  *                  report written, 0xF4 set, 0xF2 and 0xF5 read
  *   poll        -> the newest of the reports waiting is the pad's state;
- *                  with none waiting, one read and the state stays
+ *                  with none waiting, no read and the state stays
  *   pressures   -> L2, R2 and the face, shoulder and D-pad buttons'
  *                  pressures are axes 4 to 15
  *   rumble      -> the motors go in the output report with the lights,
@@ -43,6 +43,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
 #include <linux/hidraw.h>
 
 #include <boolean.h>
@@ -56,6 +57,25 @@ bool input_device_ignored(uint16_t vid, uint16_t pid)
 { return input_ignore_devices_check(NULL, vid, pid); }
 
 extern hid_driver_t hidraw_hid;
+
+static unsigned test_view_reads, test_button_copies;
+static bool test_no_view;
+
+const input_pad_view_t *__real_pad_connection_view(joypad_connection_t *slot);
+const input_pad_view_t *__wrap_pad_connection_view(joypad_connection_t *slot)
+{
+   test_view_reads++;
+   return test_no_view ? NULL : __real_pad_connection_view(slot);
+}
+
+void __real_pad_connection_get_buttons(joypad_connection_t *slot,
+      unsigned pad, input_bits_t *buttons);
+void __wrap_pad_connection_get_buttons(joypad_connection_t *slot,
+      unsigned pad, input_bits_t *buttons)
+{
+   test_button_copies++;
+   __real_pad_connection_get_buttons(slot, pad, buttons);
+}
 
 #include "../joypad_bridge_checked/bridge_view.h"
 
@@ -316,12 +336,48 @@ int __wrap_ioctl(int fd, unsigned long req, ...)
    return -1;
 }
 
+/* the event set: fd 400, a node in it ready with a report waiting or
+ * gone */
+static void *watched[NODES];
+
+int __wrap_epoll_create(int size)
+{
+   (void)size;
+   return 400;
+}
+int __wrap_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
+{
+   if (ep != 400 || fd < 100 || fd >= 100 + NODES)
+   {
+      errno = EBADF;
+      return -1;
+   }
+   watched[fd - 100] = op == EPOLL_CTL_DEL ? NULL : event->data.ptr;
+   return 0;
+}
+int __wrap_epoll_wait(int ep, struct epoll_event *events, int max, int t)
+{
+   int i, n = 0;
+   (void)ep;
+   (void)t;
+   for (i = 0; i < NODES && n < max; i++)
+      if (watched[i] && (nodes[i].queued || nodes[i].gone))
+      {
+         events[n].events   = EPOLLIN;
+         events[n++].data.ptr = watched[i];
+      }
+   return n;
+}
+
 int __wrap_close(int fd)
 {
    if (fd >= 300)
       return 0;
    if (fd >= 100 && fd < 100 + NODES)
+   {
       nodes[fd - 100].closes++;
+      watched[fd - 100] = NULL;
+   }
    return 0;
 }
 
@@ -538,7 +594,7 @@ int main(void)
    /* nothing waiting */
    ds3->reads = 0;
    hidraw_hid.poll(hid);
-   CHECK(ds3->reads == 1, "more than one read with nothing waiting");
+   CHECK(!ds3->reads, "a pad with nothing waiting is read");
    CHECK(hidraw_hid.button(hid, 0, RETRO_DEVICE_ID_JOYPAD_A),
          "the state was lost with nothing waiting");
 
@@ -676,6 +732,34 @@ int main(void)
          && hidraw_hid.button(hid, 0, HAT_MAP(0, HAT_LEFT_MASK))
          && !hidraw_hid.button(hid, 0, HAT_MAP(0, HAT_RIGHT_MASK)),
          "a pad with no handler: its buttons or hat are not read");
+   {
+      rarch_joypad_info_t info;
+      uint16_t keys[RARCH_FIRST_CUSTOM_BIND];
+      uint32_t axes[RARCH_FIRST_CUSTOM_BIND];
+      unsigned i;
+      int16_t state;
+      memset(&info, 0, sizeof(info));
+      for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+      {
+         keys[i] = 0;
+         axes[i] = AXIS_NONE;
+      }
+      keys[0] = 1;
+      keys[1] = HAT_MAP(0, HAT_LEFT_MASK);
+      axes[2] = AXIS_POS(0);
+      test_view_reads = test_button_copies = 0;
+      state = hidraw_hid.state(hid, &info, keys, axes, 0);
+      CHECK(state == 7 && test_view_reads == 1 && !test_button_copies,
+            "bound buttons, hat and axis should share one borrowed view");
+      CHECK(hidraw_hid.button(hid, 0, 1) && !test_button_copies,
+            "a single button should read the borrowed view");
+      test_no_view = true;
+      test_view_reads = test_button_copies = 0;
+      state = hidraw_hid.state(hid, &info, keys, axes, 0);
+      CHECK(state == 5 && test_view_reads == 1 && test_button_copies == 1,
+            "without a view the binds should share one button snapshot");
+      test_no_view = false;
+   }
    {
       const input_pad_view_t *v = hidraw_hid.view(hid, 0);
       CHECK(v && v->hats == 4 && v->axes[0] == 32767

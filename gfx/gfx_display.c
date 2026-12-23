@@ -14,9 +14,15 @@
  *  You should have received a copy of the GNU General Public License along with RetroArch.
  *  If not, see <http://www.gnu.org/licenses/>.
  */
+#include <math.h>
+
+#include <features/features_cpu.h>
+#include <memalign.h>
 #include <string/stdstring.h>
 
 #include "gfx_display.h"
+#include "video_display_server.h"
+#include "common/menu_ribbon.h"
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
 #include "common/win32_common.h"
 #endif
@@ -37,10 +43,6 @@
 /* Standard reference DPI value, used when determining
  * DPI-aware scaling factors */
 #define REFERENCE_DPI 96.0f
-
-/* 'OZONE_SIDEBAR_WIDTH' must be kept in sync
- * with Ozone driver metrics */
-#define OZONE_SIDEBAR_WIDTH 408
 
 /* ptr alignment */
 static gfx_display_t dispgfx_st = {0};
@@ -99,6 +101,12 @@ static gfx_display_ctx_driver_t *gfx_display_ctx_drivers[] = {
 #ifdef HAVE_GCM
    &gfx_display_ctx_rsx,
 #endif
+#ifdef HAVE_LIBNX
+   &gfx_display_ctx_switch,
+#endif
+#ifdef HAVE_DEKO3D
+   &gfx_display_ctx_deko3d,
+#endif
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
 #ifdef HAVE_GDI
    &gfx_display_ctx_gdi,
@@ -115,6 +123,37 @@ static gfx_display_ctx_driver_t *gfx_display_ctx_drivers[] = {
    NULL,
 };
 
+/* The compositor's desktop scale, as the desktop's pixels
+ * per logical unit. Where a display server reports one, it
+ * is the size people chose, so it stands in for the DPI.
+ * Only a display server knows the logical size, so that is
+ * asked for first and straight from it: elsewhere this stops
+ * at one call that fails, with no context driver behind it. */
+static bool gfx_display_get_desktop_scale(float *desktop_scale)
+{
+   float logical_w, logical_h, pixel_w, pixel_h;
+   float logical, pixels;
+
+   if (     !video_display_server_get_metrics(
+               DISPLAY_METRIC_LOGICAL_WIDTH,  &logical_w)
+         || !video_display_server_get_metrics(
+               DISPLAY_METRIC_LOGICAL_HEIGHT, &logical_h)
+         || !video_display_server_get_metrics(
+               DISPLAY_METRIC_PIXEL_WIDTH,    &pixel_w)
+         || !video_display_server_get_metrics(
+               DISPLAY_METRIC_PIXEL_HEIGHT,   &pixel_h))
+      return false;
+
+   /* The longer sides, so a rotated output still matches */
+   pixels  = (pixel_w   > pixel_h)   ? pixel_w   : pixel_h;
+   logical = (logical_w > logical_h) ? logical_w : logical_h;
+   if (pixels < 1.0f || logical < 1.0f)
+      return false;
+
+   *desktop_scale = pixels / logical;
+   return true;
+}
+
 static float gfx_display_get_dpi_scale_internal(unsigned dims)
 {
    float dpi;
@@ -122,13 +161,9 @@ static float gfx_display_get_dpi_scale_internal(unsigned dims)
    float pixel_scale;
    unsigned width              = VIDEO_SCALE_W(dims);
    unsigned height             = VIDEO_SCALE_H(dims);
-   static unsigned last_dims   = 0;
-   static float scale          = 0.0f;
-   static bool scale_cached    = false;
+   float scale;
+   float desktop_scale;
    gfx_ctx_metrics_t metrics;
-
-   if (scale_cached && dims == last_dims)
-      return scale;
 
    /* Determine the diagonal 'size' of the display
     * (or window) in terms of pixels */
@@ -138,11 +173,21 @@ static float gfx_display_get_dpi_scale_internal(unsigned dims)
    /* Get pixel scale relative to baseline 1080p display */
    pixel_scale   = diagonal_pixels / (float)DIAGONAL_PIXELS_1080P;
 
-   /* Attempt to get display DPI */
-   metrics.type  = DISPLAY_METRIC_DPI;
-   metrics.value = &dpi;
+   /* Where the desktop's scale is known, follow it, as X11 does
+    * through 96 DPI; it needs no physical size, so an output
+    * that reports none (0 mm) is still sized by it. Otherwise
+    * attempt to get display DPI */
+   if (gfx_display_get_desktop_scale(&desktop_scale))
+      dpi           = REFERENCE_DPI * desktop_scale;
+   else
+   {
+      metrics.type  = DISPLAY_METRIC_DPI;
+      metrics.value = &dpi;
+      if (!video_context_driver_get_metrics(&metrics))
+         dpi        = 0.0f;
+   }
 
-   if (video_context_driver_get_metrics(&metrics) && (dpi > 0.0f))
+   if (dpi > 0.0f)
    {
       float display_size;
       float dpi_scale;
@@ -232,11 +277,25 @@ static float gfx_display_get_dpi_scale_internal(unsigned dims)
    else
       scale             = pixel_scale;
 
-   scale_cached         = true;
-   last_dims            = dims;
-
    return scale;
 }
+
+#ifdef HAVE_POCKET_MENU
+/* SIDEBAR_WIDTH in menu/drivers/ozone.c */
+#define POCKET_OZONE_SIDEBAR_WIDTH 408
+
+/* Ozone's limit: its sidebar takes a third of the screen at most */
+static float gfx_display_pocket_widget_limit(unsigned dims, float scale)
+{
+   float max_width = (float)VIDEO_SCALE_W(dims) / 3.0f;
+   return (POCKET_OZONE_SIDEBAR_WIDTH * scale > max_width)
+         ? max_width / POCKET_OZONE_SIDEBAR_WIDTH : scale;
+}
+
+static const gfx_display_scale_policy_t gfx_display_pocket_widget_policy = {
+   gfx_display_pocket_widget_limit, NULL, false
+};
+#endif
 
 float gfx_display_get_dpi_scale(
       gfx_display_t *p_disp,
@@ -246,96 +305,82 @@ float gfx_display_get_dpi_scale(
       bool is_widget
 )
 {
-   static unsigned last_dims                           = 0;
-   static float scale                                  = 0.0f;
-   static bool scale_cached                            = false;
-   bool scale_updated                                  = false;
-   static float last_menu_scale_factor                 = 0.0f;
-   static enum menu_driver_id_type last_menu_driver_id = MENU_DRIVER_ID_UNKNOWN;
-   static float adjusted_scale                         = 1.0f;
-   settings_t *settings                                = (settings_t*)settings_data;
-   enum menu_driver_id_type driver_id                  = p_disp->menu_driver_id;
-#ifdef HAVE_GFX_WIDGETS
-   bool gfx_widget_scale_auto                          = settings->bools.menu_widget_scale_auto;
-#if (defined(RARCH_CONSOLE) || defined(RARCH_MOBILE))
-   float menu_widget_scale_factor                      = settings->floats.menu_widget_scale_factor;
-#else /* !RARCH_CONSOLE && !RARCH_MOBILE */
-   float menu_widget_scale_factor_fullscreen           = settings->floats.menu_widget_scale_factor;
-   float menu_widget_scale_factor_windowed             = settings->floats.menu_widget_scale_factor_windowed;
-   float menu_widget_scale_factor                      = fullscreen ?
-         menu_widget_scale_factor_fullscreen : menu_widget_scale_factor_windowed;
-#endif /* RARCH_CONSOLE || RARCH_MOBILE */
-   float menu_scale_factor                             = is_widget
-      ? menu_widget_scale_factor
-      : settings->floats.menu_scale_factor;
-#else /* !HAVE_GFX_WIDGETS */
-   float menu_scale_factor                             = settings->floats.menu_scale_factor;
-#endif /* HAVE_GFX_WIDGETS */
-
-#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
-   if (scale_cached && !fullscreen && win32_message_modal_active())
-      dims = last_dims;
-#endif
+   /* Menu and manual widget factors can alternate every frame. */
+   static struct scale_cache
+   {
+      const gfx_display_scale_policy_t *policy;
+      unsigned dims;
+      float factor;
+      float adjusted;
+   } cache[2] = {
+      { NULL, 0, 0.0f, 1.0f },
+      { NULL, 0, 0.0f, 1.0f }
+   };
+   static unsigned last_dims;
+   static bool valid;
+   static float dpi_scale;
+   const gfx_display_scale_policy_t *policy = p_disp->scale_policy;
+   const settings_t *settings = (const settings_t*)settings_data;
+   struct scale_cache *entry = &cache[is_widget ? 1 : 0];
+   float factor = settings->floats.menu_scale_factor;
+   float scale;
 
 #ifdef HAVE_GFX_WIDGETS
    if (is_widget)
    {
 #ifdef HAVE_POCKET_MENU
-      /* Notifications the same size over every menu: Ozone's */
-      driver_id = MENU_DRIVER_ID_OZONE;
+      /* Notifications the same size over every menu */
+      policy = &gfx_display_pocket_widget_policy;
 #endif
-      if (gfx_widget_scale_auto)
+      if (!settings->bools.menu_widget_scale_auto)
       {
-#ifdef HAVE_RGUI
-         /* When using RGUI, _menu_scale_factor
-          * is ignored
-          * > If we are not using a widget scale factor override,
-          *   just set menu_scale_factor to 1.0 */
-         if (driver_id == MENU_DRIVER_ID_RGUI)
-            menu_scale_factor        = 1.0f;
+#if !defined(RARCH_CONSOLE) && !defined(RARCH_MOBILE)
+         if (!fullscreen)
+            factor = settings->floats.menu_widget_scale_factor_windowed;
          else
-#endif /* HAVE_RGUI */
-            menu_scale_factor        = settings->floats.menu_scale_factor;
-      }
-   }
-#endif /* HAVE_GFX_WIDGETS */
-
-   /* Scale is based on display metrics - these are a fixed
-    * hardware property. To minimise performance overheads
-    * we therefore only call video_context_driver_get_metrics()
-    * on first run, or when the current video resolution changes */
-   if (!scale_cached || dims != last_dims)
-   {
-      scale         = gfx_display_get_dpi_scale_internal(dims);
-      scale_cached  = true;
-      scale_updated = true;
-      last_dims     = dims;
-   }
-
-   /* Adjusted scale calculation may also be slow, so
-    * only update if something changes */
-   if (    scale_updated
-       || (menu_scale_factor      != last_menu_scale_factor)
-       || (driver_id              != last_menu_driver_id))
-   {
-      adjusted_scale            = scale * menu_scale_factor;
-#ifdef HAVE_OZONE
-      if (driver_id == MENU_DRIVER_ID_OZONE)
-      {
-         /* Ozone's sidebar may take a third of the screen and no
-          * more, so the scale is capped at whatever puts it there. */
-         float sidebar_max      = (float)VIDEO_SCALE_W(dims) / 3.0f;
-         if (((float)OZONE_SIDEBAR_WIDTH * adjusted_scale)
-               > sidebar_max)
-            adjusted_scale      = (sidebar_max / (float)OZONE_SIDEBAR_WIDTH);
-      }
 #endif
-      adjusted_scale            = (adjusted_scale > 0.0001f) ? adjusted_scale : 1.0f;
-      last_menu_scale_factor    = menu_scale_factor;
-      last_menu_driver_id       = driver_id;
+            factor = settings->floats.menu_widget_scale_factor;
+      }
+      else if (policy && policy->fixed_auto_widgets)
+         factor = 1.0f;
+   }
+#endif
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   if (valid && !fullscreen && !(is_widget && policy && policy->widget_base)
+         && win32_message_modal_active())
+      dims = last_dims;
+#endif
+
+   if (entry->dims == dims && entry->factor == factor
+         && entry->policy == policy)
+      return entry->adjusted;
+
+   if (is_widget && policy && policy->widget_base)
+      scale = policy->widget_base(dims);
+   else
+   {
+      if (!valid || dims != last_dims)
+      {
+         dpi_scale = gfx_display_get_dpi_scale_internal(dims);
+         last_dims = dims;
+         valid = true;
+         /* A resolution change refreshes metrics for both clients. */
+         cache[!is_widget].dims = dims;
+         cache[!is_widget].factor = 0.0f;
+         cache[!is_widget].adjusted = 1.0f;
+      }
+      scale = dpi_scale;
    }
 
-   return adjusted_scale;
+   scale *= factor;
+   if (policy && policy->limit)
+      scale = policy->limit(dims, scale);
+   entry->dims = dims;
+   entry->policy = policy;
+   entry->factor = factor;
+   entry->adjusted = scale > 0.0001f ? scale : 1.0f;
+   return entry->adjusted;
 }
 
 static void gfx_display_flush_impl(gfx_display_t *p_disp);
@@ -349,6 +394,34 @@ static void gfx_display_flush_as(gfx_display_t *p_disp,
    gfx_display_flush_impl(p_disp);
 }
 
+void gfx_display_set_output_dims(gfx_display_t *p_disp,
+      unsigned output_dims)
+{
+   p_disp->output_dims = output_dims;
+}
+
+static bool gfx_display_stretched(const gfx_display_t *p_disp,
+      unsigned video_dims)
+{
+   return  p_disp->output_dims
+        && VIDEO_SCALE_W(video_dims)
+        && VIDEO_SCALE_W(video_dims) != VIDEO_SCALE_W(p_disp->output_dims);
+}
+
+unsigned gfx_display_output_dims(const gfx_display_t *p_disp,
+      unsigned video_dims)
+{
+   return gfx_display_stretched(p_disp, video_dims)
+      ? p_disp->output_dims : video_dims;
+}
+
+static int gfx_display_stretch_x(const gfx_display_t *p_disp,
+      unsigned video_dims, int x)
+{
+   return (int)floor((double)x * VIDEO_SCALE_W(p_disp->output_dims)
+         / VIDEO_SCALE_W(video_dims) + 0.5);
+}
+
 /* Begin scissoring operation */
 void gfx_display_scissor_begin(
       gfx_display_t *p_disp,
@@ -356,11 +429,23 @@ void gfx_display_scissor_begin(
       unsigned video_dims,
       int x, int y, unsigned dims)
 {
-   unsigned video_width              = VIDEO_SCALE_W(video_dims);
-   unsigned video_height             = VIDEO_SCALE_H(video_dims);
-   unsigned width                    = VIDEO_SCALE_W(dims);
-   unsigned height                   = VIDEO_SCALE_H(dims);
+   unsigned video_width;
+   unsigned video_height;
+   unsigned width;
+   unsigned height;
    gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
+   if (gfx_display_stretched(p_disp, video_dims))
+   {
+      int x1     = gfx_display_stretch_x(p_disp, video_dims,
+            x + (int)VIDEO_SCALE_W(dims));
+      x          = gfx_display_stretch_x(p_disp, video_dims, x);
+      dims       = VIDEO_SCALE_PACK(x1 - x, VIDEO_SCALE_H(dims));
+      video_dims = p_disp->output_dims;
+   }
+   video_width                       = VIDEO_SCALE_W(video_dims);
+   video_height                      = VIDEO_SCALE_H(video_dims);
+   width                             = VIDEO_SCALE_W(dims);
+   height                            = VIDEO_SCALE_H(dims);
    /* What is gathered goes out before this draws */
    gfx_display_flush_as(disp_get_ptr(), GFX_DISPLAY_FLUSH_SCISSOR);
    if (dispctx && dispctx->scissor_begin)
@@ -403,7 +488,7 @@ void gfx_display_scissor_begin(
 
 font_data_t *gfx_display_font_file(
       gfx_display_t *p_disp,
-      char* fontpath, float menu_font_size, bool is_threaded)
+      const char *fontpath, float menu_font_size, bool is_threaded)
 {
    gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
 
@@ -414,8 +499,8 @@ font_data_t *gfx_display_font_file(
       /* Font size must be at least 2, or font_init_first()
        * will generate a heap-buffer-overflow when using
        * many font drivers */
-      if (font_size < 2.0f)
-         font_size = 2.0f;
+      if (font_size < GFX_DISPLAY_FONT_MIN_SIZE)
+         font_size = GFX_DISPLAY_FONT_MIN_SIZE;
       if ((font_data = font_driver_init_first(video_driver_get_ptr(),
                   fontpath, font_size, true, is_threaded,
                   dispctx->font_backend)))
@@ -426,29 +511,20 @@ font_data_t *gfx_display_font_file(
 
 /* Draw text on top of the screen */
 static void gfx_display_draw_text_internal(
-      const font_data_t *font, const char *text,
+      const font_data_t *font, const char *text, size_t len,
       float x, float y, unsigned dims,
       uint32_t color, const float *color_hp,
       enum text_alignment text_align,
       float scale, bool shadows_enable, float shadow_offset,
       bool draw_outside)
 {
-   size_t _len;
    struct font_params params;
    int width                      = (int)VIDEO_SCALE_W(dims);
    int height                     = (int)VIDEO_SCALE_H(dims);
-   gfx_display_t *p_disp          = disp_get_ptr();
-   video_driver_state_t *video_st = video_state_get_ptr();
-   /* What is gathered goes out before this draws */
-   gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_TEXT);
+   gfx_display_t *p_disp;
+   video_driver_state_t *video_st;
 
-   /* NULL text is a no-op: ozone_draw_footer and similar menu code can
-    * legitimately reach here with text==NULL for unset/optional fields,
-    * and the original code path passed it straight through to
-    * font_driver_render_msg whose (msg && *msg) check turned it into
-    * a no-op.  Now that we strlen() at this boundary, NULL has to be
-    * caught before the strlen. */
-   if (!text)
+   if (!text || !*text)
       return;
 
    if ((color & 0x000000FF) == 0)
@@ -461,9 +537,17 @@ static void gfx_display_draw_text_internal(
       )
       return;
 
+   /* Invisible labels leave the current quad batch intact. */
+   p_disp = disp_get_ptr();
+   gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_TEXT);
+   video_st = video_state_get_ptr();
+
    params.x           = x / width;
    params.y           = 1.0f - y / height;
    params.scale       = scale;
+   params.x_scale     = gfx_display_stretched(p_disp, dims)
+      ? (float)VIDEO_SCALE_W(p_disp->output_dims) / width
+      : 1.0f;
    params.drop_mod    = 0.0f;
    params.drop_x      = 0.0f;
    params.drop_y      = 0.0f;
@@ -479,13 +563,14 @@ static void gfx_display_draw_text_internal(
       params.drop_alpha  = GFX_SHADOW_ALPHA;
    }
 
-   _len = strlen(text);
+   if (!len)
+      len = strlen(text);
    p_disp->stats.v[GFX_DISPLAY_STAT_TEXT_CALLS]++;
-   p_disp->stats.v[GFX_DISPLAY_STAT_TEXT_BYTES] += (unsigned)_len;
+   p_disp->stats.v[GFX_DISPLAY_STAT_TEXT_BYTES] += (unsigned)len;
 
    if (video_st->poke && video_st->poke->set_osd_msg)
       video_st->poke->set_osd_msg(video_st->data,
-            text, _len, &params, (void*)font);
+            text, len, &params, (void*)font);
 }
 
 void gfx_display_draw_text(
@@ -495,7 +580,7 @@ void gfx_display_draw_text(
       float scale, bool shadows_enable, float shadow_offset,
       bool draw_outside)
 {
-   gfx_display_draw_text_internal(font, text, x, y, dims,
+   gfx_display_draw_text_internal(font, text, 0, x, y, dims,
          color, NULL, text_align, scale, shadows_enable, shadow_offset,
          draw_outside);
 }
@@ -514,9 +599,21 @@ void gfx_display_draw_text_hp(
       float scale, bool shadows_enable, float shadow_offset,
       bool draw_outside)
 {
-   gfx_display_draw_text_internal(font, text, x, y, dims,
+   gfx_display_draw_text_internal(font, text, 0, x, y, dims,
          color, color_rgba, text_align, scale, shadows_enable,
          shadow_offset, draw_outside);
+}
+
+void gfx_display_draw_text_len(
+      const font_data_t *font, const char *text, size_t len,
+      float x, float y, unsigned dims,
+      uint32_t color, enum text_alignment text_align,
+      float scale, bool shadows_enable, float shadow_offset,
+      bool draw_outside)
+{
+   gfx_display_draw_text_internal(font, text, len, x, y, dims,
+         color, NULL, text_align, scale, shadows_enable, shadow_offset,
+         draw_outside);
 }
 
 void gfx_display_draw_bg(
@@ -564,14 +661,29 @@ void gfx_display_draw_bg(
             userdata);
 }
 
-/* How many quads may wait before the batch has to go out. One strip of
- * them is six vertices a quad less the two the first does not need to
- * be joined by, which is what the block below is sized for: 32 quads
- * is 190 vertices, six kilobytes for the lot. A run of quads between
- * two things that are not quads measured three or four, so this is
- * room to spare; going over it costs a draw, not a correction. */
-#define GFX_DISPLAY_BATCH_QUADS 32
+/* Every quad strip uses the same UVs. Repeat the last and first
+ * corners across each seam. The final seam is never submitted. */
+#define GFX_QUAD_UV 0,1, 1,1, 0,0, 1,0, 1,0, 0,1
+#define GFX_FOUR_UV GFX_QUAD_UV, GFX_QUAD_UV, GFX_QUAD_UV, GFX_QUAD_UV
+static const float gfx_display_batch_uv[] = {
+   GFX_FOUR_UV, GFX_FOUR_UV, GFX_FOUR_UV, GFX_FOUR_UV,
+   GFX_FOUR_UV, GFX_FOUR_UV, GFX_FOUR_UV, GFX_FOUR_UV
+};
+#undef GFX_FOUR_UV
+#undef GFX_QUAD_UV
+
+#define GFX_DISPLAY_BATCH_QUADS (sizeof(gfx_display_batch_uv) / (12 * sizeof(float)))
 #define GFX_DISPLAY_BATCH_VERTS (GFX_DISPLAY_BATCH_QUADS * 6 - 2)
+
+/* Bottom left, bottom right, top left, top right. */
+static INLINE void gfx_display_slice_rect(float *dst,
+      float left, float right, float bottom, float top)
+{
+   dst[0] = dst[4] = left;
+   dst[2] = dst[6] = right;
+   dst[1] = dst[3] = bottom;
+   dst[5] = dst[7] = top;
+}
 
 /* Adds one quad to the batch, in the strip order the drivers draw in -
  * bottom left, bottom right, top left, top right - joined to the quad
@@ -581,13 +693,11 @@ void gfx_display_draw_bg(
 static bool gfx_display_batch_add(gfx_display_t *p_disp,
       uintptr_t texture, const float *color, void *userdata,
       unsigned video_dims,
-      float x0, float x1, float y0, float y1,
+      float x0, float x1, float y0, float y1, float width, float height,
       int px, int py, unsigned dims)
 {
-   unsigned video_width  = VIDEO_SCALE_W(video_dims);
-   unsigned video_height = VIDEO_SCALE_H(video_dims);
-   unsigned v, i;
-   float *vert, *tex, *col;
+   unsigned v;
+   float *vert, *col;
 
    if (!p_disp)
       return false;
@@ -595,73 +705,78 @@ static bool gfx_display_batch_add(gfx_display_t *p_disp,
    if (     p_disp->batch_quads
          && (  p_disp->batch_texture     != texture
             || p_disp->batch_userdata    != userdata
-            || VIDEO_SCALE_W(p_disp->batch_video_dims) != video_width
-            || VIDEO_SCALE_H(p_disp->batch_video_dims) != video_height))
+            || p_disp->batch_video_dims != video_dims))
       gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_TEXTURE);
    if (p_disp->batch_quads >= GFX_DISPLAY_BATCH_QUADS)
       gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_CAPACITY);
 
-   if (!p_disp->batch_mem)
+   if (!p_disp->batch_vertex)
    {
-      /* 2 + 2 + 4 floats a vertex, in one block: they are filled
-       * together and read together, so they are kept together. */
-      if (!(p_disp->batch_mem = (float*)malloc(
-                  sizeof(float) * 8 * GFX_DISPLAY_BATCH_VERTS)))
+      if (!(p_disp->batch_vertex = (float*)malloc(
+                  sizeof(float) * 6 * GFX_DISPLAY_BATCH_VERTS)))
          return false;
-      p_disp->batch_vertex = p_disp->batch_mem;
-      p_disp->batch_tex    = p_disp->batch_mem + 2 * GFX_DISPLAY_BATCH_VERTS;
-      p_disp->batch_color  = p_disp->batch_mem + 4 * GFX_DISPLAY_BATCH_VERTS;
+      p_disp->batch_color = p_disp->batch_vertex + 2 * GFX_DISPLAY_BATCH_VERTS;
    }
 
-   vert = p_disp->batch_vertex;
-   tex  = p_disp->batch_tex;
-   col  = p_disp->batch_color;
-   v    = p_disp->batch_quads ? (p_disp->batch_quads * 6 - 2) : 0;
-
-   if (p_disp->batch_quads)
+   v    = p_disp->batch_quads * 6;
+   vert = p_disp->batch_vertex + 2 * v;
+   col  = p_disp->batch_color + 4 * v;
+   if (v)
    {
-      /* Seam: the quad before ends where this one starts */
-      vert[v * 2]     = vert[(v - 1) * 2];
-      vert[v * 2 + 1] = vert[(v - 1) * 2 + 1];
-      tex [v * 2]     = tex [(v - 1) * 2];
-      tex [v * 2 + 1] = tex [(v - 1) * 2 + 1];
-      for (i = 0; i < 4; i++)
-         col[v * 4 + i] = col[(v - 1) * 4 + i];
-      v++;
-      vert[v * 2]     = x0;
-      vert[v * 2 + 1] = y0;
-      tex [v * 2]     = 0.0f;
-      tex [v * 2 + 1] = 1.0f;
-      for (i = 0; i < 4; i++)
-         col[v * 4 + i] = color[i];
-      v++;
+      if (v == 6)
+      {
+         float *first = p_disp->batch_vertex;
+         gfx_display_slice_rect(first, first[0] / first[4], first[1] / first[4],
+               first[2] / first[5], first[3] / first[5]);
+      }
+      gfx_display_slice_rect(vert, x0 / width, x1 / width,
+            y0 / height, y1 / height);
+      /* Join the previous top right to this bottom left. */
+      vert[-4] = vert[-6];
+      vert[-3] = vert[-5];
+      vert[-2] = vert[0];
+      vert[-1] = vert[1];
+      memmove(col - 8, col - 12, 4 * sizeof(float));
+      memmove(col - 4, color, 4 * sizeof(float));
    }
-
-   for (i = 0; i < 4; i++)
+   else
    {
-      unsigned c;
-      /* bottom left, bottom right, top left, top right */
-      vert[v * 2]     = (i & 1) ? x1   : x0;
-      vert[v * 2 + 1] = (i & 2) ? y1   : y0;
-      tex [v * 2]     = (i & 1) ? 1.0f : 0.0f;
-      tex [v * 2 + 1] = (i & 2) ? 0.0f : 1.0f;
-      for (c = 0; c < 4; c++)
-         col[v * 4 + c] = color[i * 4 + c];
-      v++;
-   }
-
-   if (p_disp->batch_quads == 0)
-   {
-      p_disp->batch_first_x   = px;
-      p_disp->batch_first_y   = py;
+      /* A single quad uses pixel bounds. Keep its unscaled edges
+       * and reference size in the unused first vertex slots until
+       * a second quad actually needs a strip. */
+      vert[0] = x0;
+      vert[1] = x1;
+      vert[2] = y0;
+      vert[3] = y1;
+      vert[4] = width;
+      vert[5] = height;
+      p_disp->batch_first_x    = px;
+      p_disp->batch_first_y    = py;
       p_disp->batch_first_dims = dims;
+      p_disp->batch_texture    = texture;
+      p_disp->batch_userdata   = userdata;
+      p_disp->batch_video_dims = video_dims;
    }
+
+   memmove(col, color, 16 * sizeof(float));
    p_disp->batch_quads++;
    p_disp->stats.v[GFX_DISPLAY_STAT_QUADS]++;
-   p_disp->batch_texture      = texture;
-   p_disp->batch_userdata     = userdata;
-   p_disp->batch_video_dims   = video_dims;
    return true;
+}
+
+/* Leave a caller's blend group active for subsequent draws. */
+static void gfx_display_draw_blended(gfx_display_t *p_disp,
+      gfx_display_ctx_draw_t *draw, void *data, unsigned video_dims)
+{
+   gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
+   bool own_blend = !p_disp->blend_on;
+
+   if (own_blend && dispctx->blend_begin)
+      dispctx->blend_begin(data);
+   if (dispctx->draw)
+      dispctx->draw(draw, data, video_dims);
+   if (own_blend && dispctx->blend_end)
+      dispctx->blend_end(data);
 }
 
 /* Sends the quads that are waiting, as one strip, and empties the
@@ -696,7 +811,7 @@ static void gfx_display_flush_impl(gfx_display_t *p_disp)
    {
       coords.vertices      = p_disp->batch_quads * 6 - 2;
       coords.vertex        = p_disp->batch_vertex;
-      coords.tex_coord     = p_disp->batch_tex;
+      coords.tex_coord     = gfx_display_batch_uv;
       coords.color         = p_disp->batch_color;
       draw.pos             = VIDEO_POS_PACK(0, 0);
       draw.dims            = p_disp->batch_video_dims;
@@ -705,22 +820,13 @@ static void gfx_display_flush_impl(gfx_display_t *p_disp)
    draw.matrix_data        = NULL;
    draw.texture            = p_disp->batch_texture;
    draw.pipeline_id        = 0;
+   draw.effect             = NULL;
    draw.scale_factor       = 1.0f;
    draw.rotation           = 0.0f;
    p_disp->batch_quads     = 0;
    if (dispctx)
-   {
-      /* Inside a caller's group blending is already on and stays on:
-       * turning it off here would end the group early. */
-      bool own_blend = !p_disp->blend_on;
-      if (own_blend && dispctx->blend_begin)
-         dispctx->blend_begin(p_disp->batch_userdata);
-      if (dispctx->draw)
-         dispctx->draw(&draw, p_disp->batch_userdata,
-               p_disp->batch_video_dims);
-      if (own_blend && dispctx->blend_end)
-         dispctx->blend_end(p_disp->batch_userdata);
-   }
+      gfx_display_draw_blended(p_disp, &draw, p_disp->batch_userdata,
+            p_disp->batch_video_dims);
 }
 
 /* The quad over the whole screen, in clip space, as a strip */
@@ -735,25 +841,27 @@ static float gfx_display_mesh_fs_positions[8] = {
 };
 static gfx_display_mesh_t gfx_display_mesh_fs = {
    gfx_display_mesh_fs_vertices, NULL, 4, 0, GFX_MESH_TRIANGLE_STRIP, 1,
-   gfx_display_mesh_fs_positions
+   gfx_display_mesh_fs_positions, NULL
 };
 /* Mesh ids: 1 is the full-screen quad's, and none is ever reused */
-static uint32_t gfx_display_mesh_next_id = 2;
+static retro_atomic_int_t gfx_display_mesh_next_id = RETRO_ATOMIC_INT_INITIALIZER(2);
 
 /* Where the plain programs are transformed into on drivers that do not
  * draw meshes themselves: positions, texture coordinates and colours,
  * grown when a mesh needs more, never per frame */
 static float  *gfx_display_mesh_scratch     = NULL;
 static size_t  gfx_display_mesh_scratch_cap = 0;
+static gfx_display_mesh_vertex_t *gfx_display_mesh_stream_scratch;
+static size_t gfx_display_mesh_stream_capacity;
 
 gfx_display_mesh_t *gfx_display_mesh_create(const gfx_display_mesh_desc_t *desc)
 {
    gfx_display_mesh_t *mesh;
-   size_t vbytes, ibytes, pbytes;
+   size_t vbytes, ibytes, pbytes, poff;
    unsigned i;
 
-   if (     !desc || !desc->vertices || !desc->vertex_count
-         || desc->vertex_count > 65536
+   if (     !desc || !desc->vertex_count
+         || desc->vertex_count > (desc->indices ? 65536u : GFX_DISPLAY_MESH_STREAM_MAX_VERTICES)
          || (desc->indices && !desc->index_count))
       return NULL;
    if (desc->indices)
@@ -770,22 +878,32 @@ gfx_display_mesh_t *gfx_display_mesh_create(const gfx_display_mesh_desc_t *desc)
       ? 2 * sizeof(float) * (size_t)desc->vertex_count : 0;
    /* One allocation: the header, the vertices, the positions, then the
     * indices - in that order, which keeps each aligned for its type */
-   if (!(mesh = (gfx_display_mesh_t*)malloc(sizeof(*mesh)
-               + vbytes + pbytes + ibytes)))
+   poff = (sizeof(*mesh) + vbytes + GFX_DISPLAY_MESH_ALIGN - 1)
+      & ~(size_t)(GFX_DISPLAY_MESH_ALIGN - 1);
+   if (!(mesh = (gfx_display_mesh_t*)memalign_alloc(GFX_DISPLAY_MESH_ALIGN,
+               poff + pbytes + ibytes)))
       return NULL;
    mesh->vertices     = (gfx_display_mesh_vertex_t*)(mesh + 1);
-   mesh->positions    = pbytes ? (float*)((uint8_t*)mesh->vertices + vbytes) : NULL;
+   mesh->positions    = pbytes ? (float*)((uint8_t*)mesh + poff) : NULL;
    mesh->indices      = ibytes
-      ? (uint16_t*)((uint8_t*)mesh->vertices + vbytes + pbytes) : NULL;
+      ? (uint16_t*)((uint8_t*)mesh + poff + pbytes) : NULL;
    mesh->vertex_count = desc->vertex_count;
    mesh->index_count  = desc->indices ? desc->index_count : 0;
    mesh->topology     = desc->topology;
-   mesh->id           = gfx_display_mesh_next_id++;
-   memcpy(mesh->vertices, desc->vertices, vbytes);
+   mesh->id           = (uint32_t)retro_atomic_fetch_add_int(&gfx_display_mesh_next_id, 1);
+   mesh->music        = NULL;
+   if (desc->vertices)
+      memcpy(mesh->vertices, desc->vertices, vbytes);
+   else
+   {
+      memset(mesh->vertices, 0, vbytes);
+      if (pbytes)
+         memset(mesh->positions, 0, pbytes);
+   }
    if (ibytes)
       memcpy(mesh->indices, desc->indices, ibytes);
 
-   if (mesh->positions)
+   if (mesh->positions && desc->vertices)
       for (i = 0; i < desc->vertex_count; i++)
       {
          mesh->positions[2 * i]     = desc->vertices[i].x;
@@ -796,12 +914,52 @@ gfx_display_mesh_t *gfx_display_mesh_create(const gfx_display_mesh_desc_t *desc)
 
 void gfx_display_mesh_free(gfx_display_mesh_t *mesh)
 {
-   free(mesh);
+   if (mesh && mesh == dispgfx_st.bloom_mesh)
+   {
+      dispgfx_st.bloom_mesh   = NULL;
+      dispgfx_st.bloom_wanted = false;
+      dispgfx_st.bloom_ready  = false;
+   }
+   memalign_free(mesh);
 }
 
 const gfx_display_mesh_t *gfx_display_mesh_fullscreen(void)
 {
    return &gfx_display_mesh_fs;
+}
+
+#ifdef HAVE_SHADERPIPELINE
+/* The ribbon's state, kept for the display's life rather than
+ * allocated on the first ribbon frame */
+static menu_ribbon_t gfx_display_ribbon_st;
+/* Fixed fine-light cohorts reuse the existing 50-vec4 shader interface. */
+#define GFX_DISPLAY_RIBBON_DUST_COHORTS 7
+static menu_ribbon_t gfx_display_ribbon_dust[GFX_DISPLAY_RIBBON_DUST_COHORTS];
+static gfx_display_mesh_t gfx_display_ribbon_dust_mesh;
+static uint32_t gfx_display_ribbon_dust_source;
+typedef char gfx_display_ribbon_bytes_check[
+   (sizeof(gfx_display_ribbon_st.data) == GFX_DISPLAY_RIBBON_BYTES) ? 1 : -1];
+#endif
+
+const float *gfx_display_ribbon_ubo(gfx_display_t *p_disp, float yflip)
+{
+   if (!p_disp || !p_disp->ribbon)
+      return NULL;
+   p_disp->ribbon->header[0] = p_disp->ribbon->data[0][0];
+   p_disp->ribbon->header[1] = yflip;
+   p_disp->ribbon->header[2] = p_disp->ribbon->data[49][2];
+   return p_disp->ribbon->header;
+}
+
+const float *gfx_display_ribbon_data(gfx_display_t *p_disp)
+{
+   return p_disp && p_disp->ribbon ? &p_disp->ribbon->data[0][0] : NULL;
+}
+
+void gfx_display_ribbon_vertex(const float *data, const float *p,
+      float *position, float *lighting)
+{
+   menu_ribbon_vertex(data, p, position, lighting);
 }
 
 struct video_coords *gfx_display_effect_coords(gfx_display_t *p_disp)
@@ -814,12 +972,151 @@ struct video_coords *gfx_display_effect_coords(gfx_display_t *p_disp)
    coords.tex_coord     = NULL;
    coords.color         = NULL;
    coords.lut_tex_coord = NULL;
-   coords.vertices      = mesh->vertex_count;
+   coords.vertices      = p_disp->effect_vertices;
    return &coords;
 }
 
-/* An effect, drawn the way the driver draws its menu pipelines: over
- * the background's draw state, with the pipeline's own geometry */
+/* The installed effects. A slot is filled once, on the menu's thread,
+ * and its desc never changes after; the driver's program is made and
+ * dropped on the drawing thread. */
+#define GFX_DISPLAY_EFFECTS_MAX 16
+
+struct gfx_display_effect
+{
+   const gfx_display_effect_desc_t *desc;
+   void *program;
+   /* The driver was asked for its program */
+   bool made;
+};
+
+static gfx_display_effect_t gfx_display_effects[GFX_DISPLAY_EFFECTS_MAX];
+static retro_atomic_int_t gfx_display_effect_count;
+/* Raised for a new effect or a new driver, lowered by the drawing
+ * thread once it has made every program */
+static retro_atomic_int_t gfx_display_effects_pending;
+
+gfx_display_effect_t *gfx_display_effect_install(
+      const gfx_display_effect_desc_t *desc)
+{
+   int i;
+   int count = retro_atomic_load_acquire_int(&gfx_display_effect_count);
+   if (!desc)
+      return NULL;
+   for (i = 0; i < count; i++)
+      if (gfx_display_effects[i].desc == desc)
+         return &gfx_display_effects[i];
+   if (count >= GFX_DISPLAY_EFFECTS_MAX)
+      return NULL;
+   gfx_display_effects[count].desc    = desc;
+   gfx_display_effects[count].program = NULL;
+   gfx_display_effects[count].made    = false;
+   retro_atomic_store_release_int(&gfx_display_effect_count, count + 1);
+   retro_atomic_store_release_int(&gfx_display_effects_pending, 1);
+   return &gfx_display_effects[count];
+}
+
+void gfx_display_effects_lost(void)
+{
+   int i;
+   int count = retro_atomic_load_acquire_int(&gfx_display_effect_count);
+   for (i = 0; i < count; i++)
+   {
+      gfx_display_effects[i].program = NULL;
+      gfx_display_effects[i].made    = false;
+   }
+   dispgfx_st.bloom_effect = NULL;
+   dispgfx_st.bloom_wanted = false;
+   dispgfx_st.bloom_ready  = false;
+   retro_atomic_store_release_int(&gfx_display_effects_pending, 1);
+}
+
+#ifdef HAVE_SHADERPIPELINE
+/* Every installed effect's program, made at once, so that a menu
+ * switching effects later never waits on a compile */
+static void gfx_display_effects_make(gfx_display_ctx_driver_t *dispctx,
+      void *userdata)
+{
+   int i, count;
+   if (!retro_atomic_load_acquire_int(&gfx_display_effects_pending))
+      return;
+   retro_atomic_store_release_int(&gfx_display_effects_pending, 0);
+   count = retro_atomic_load_acquire_int(&gfx_display_effect_count);
+   for (i = 0; i < count; i++)
+   {
+      gfx_display_effect_t *fx = &gfx_display_effects[i];
+      if (fx->made)
+         continue;
+      fx->made    = true;
+      fx->program = dispctx->effect_install
+         ? dispctx->effect_install(userdata, fx->desc) : NULL;
+   }
+}
+#endif
+
+/* An effect, drawn with the program the driver made of it: over the
+ * background's draw state, with the effect's own geometry */
+#ifdef HAVE_SHADERPIPELINE
+/* Borrow the immutable light strip from its owning ribbon mesh. A separate
+ * identity lets drivers retain this view on the GPU; no geometry is copied.
+ * It is submitted synchronously and never outlives the source mesh. */
+static void gfx_display_ribbon_draw_dust(gfx_display_t *p_disp,
+      gfx_display_ctx_driver_t *dispctx, void *userdata, unsigned video_dims,
+      gfx_display_ctx_draw_t *draw, const gfx_display_mesh_t *mesh,
+      retro_time_t now)
+{
+   unsigned layer, i;
+   unsigned first = mesh->vertex_count - GFX_DISPLAY_RIBBON_STAR_VERTICES;
+   unsigned dims = gfx_display_output_dims(p_disp, video_dims);
+   float scale = (float)VIDEO_SCALE_H(dims) / 1080.0f;
+   scale = MIN(2.0f, MAX(0.5f, scale));
+   if (gfx_display_ribbon_dust_source != mesh->id)
+   {
+      gfx_display_ribbon_dust_mesh = *mesh;
+      gfx_display_ribbon_dust_mesh.vertices = mesh->vertices + first;
+      gfx_display_ribbon_dust_mesh.positions = mesh->positions + first * 2;
+      gfx_display_ribbon_dust_mesh.vertex_count = GFX_DISPLAY_RIBBON_STAR_VERTICES;
+      gfx_display_ribbon_dust_mesh.id = (uint32_t)retro_atomic_fetch_add_int(
+            &gfx_display_mesh_next_id, 1);
+      gfx_display_ribbon_dust_source = mesh->id;
+   }
+   p_disp->effect_mesh = &gfx_display_ribbon_dust_mesh;
+   p_disp->effect_vertices = GFX_DISPLAY_RIBBON_STAR_VERTICES;
+   for (layer = 0; layer < GFX_DISPLAY_RIBBON_DUST_COHORTS; layer++)
+   {
+      menu_ribbon_t *dust = &gfx_display_ribbon_dust[layer];
+      dust->seed = (layer + 1) * 0x9e3779b9u;
+      menu_ribbon_update_phase(dust, now * 0.000001,
+            VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), draw->color[3],
+            gfx_display_ribbon_st.time);
+      /* Small full-resolution lights, rather than a second sheet bloom.
+       * Write into the uniforms consumed by this draw, without a staging copy. */
+      for (i = 0; i < MENU_RIBBON_PARTICLES; i++)
+      {
+         /* Keep the narrow bright core sampled at 720p/1080p. The shader's
+          * dim outer halo stays small, even at the 2x viewport scale cap. */
+         const menu_ribbon_particle_t *particle = &dust->particles[i];
+         float radius = (2.0f + 1.2f * particle->depth) * scale;
+         /* Retain soft near lights and breathing glints among the fine dust. */
+         if (i % 8 == 3 || !(i % 4))
+            radius = MAX(radius, dust->data[1 + i][2]);
+         /* A two-pixel radius keeps the narrow core sampled even when
+          * its centre falls between four pixels on a small output. */
+         dust->data[1 + i][2] = MAX(2.0f, radius);
+         if (particle->depth < 0.35f)
+            dust->data[1 + i][1] += (particle->phase * 0.15915494f - 0.35f) * 1.1f;
+         dust->data[1 + i][3] *= 0.5f + 0.3f * dust->particles[i].depth;
+      }
+      p_disp->ribbon = dust;
+      if (dispctx->draw_pipeline)
+         dispctx->draw_pipeline(draw, p_disp, userdata, video_dims);
+      gfx_display_draw(dispctx, draw, userdata, video_dims);
+   }
+   p_disp->ribbon = &gfx_display_ribbon_st;
+   p_disp->effect_mesh = mesh;
+   p_disp->effect_vertices = mesh->vertex_count;
+}
+#endif
+
 static void gfx_display_mesh_draw_effect(gfx_display_t *p_disp,
       gfx_display_ctx_driver_t *dispctx, void *userdata,
       unsigned video_dims, const gfx_display_mesh_t *mesh,
@@ -828,6 +1125,15 @@ static void gfx_display_mesh_draw_effect(gfx_display_t *p_disp,
 #ifdef HAVE_SHADERPIPELINE
    gfx_display_ctx_draw_t draw;
    struct video_coords coords;
+   retro_time_t now;
+   unsigned flags;
+
+   if (!md->effect)
+      return;
+   gfx_display_effects_make(dispctx, userdata);
+   if (!md->effect->program)
+      return;
+   flags             = md->effect->desc->flags;
 
    draw.pos          = VIDEO_POS_PACK(0, 0);
    draw.texture      = md->texture;
@@ -837,147 +1143,158 @@ static void gfx_display_mesh_draw_effect(gfx_display_t *p_disp,
    draw.tex_coord    = NULL;
    draw.vertex_count = 4;
    draw.pipeline_id  = 0;
+   draw.effect       = NULL;
    /* The drivers that stream an effect's geometry read its positions */
    if (!md->color || !mesh->positions)
       return;
    /* The colour keeps the alpha it carries */
    gfx_display_draw_bg(p_disp, &draw, &coords, userdata, true,
          md->color[3]);
+   draw.effect       = md->effect->program;
 
-   switch (md->program)
+   now = md->time;
+   if (!p_disp->effect_start_time || now < p_disp->effect_start_time)
+      p_disp->effect_start_time = now;
+   p_disp->effect_time = (float)fmod(
+         (now - p_disp->effect_start_time) * 0.0000006, 65536.0);
+   if (flags & GFX_EFFECT_RIBBON)
    {
-      case GFX_MESH_PROGRAM_RIBBON:
-         draw.pipeline_id = VIDEO_SHADER_MENU;
-         break;
-      case GFX_MESH_PROGRAM_RIBBON_SIMPLE:
-         draw.pipeline_id = VIDEO_SHADER_MENU_2;
-         break;
-      case GFX_MESH_PROGRAM_SNOW_SIMPLE:
-         draw.pipeline_id = VIDEO_SHADER_MENU_3;
-         break;
-      case GFX_MESH_PROGRAM_SNOW:
-         draw.pipeline_id = VIDEO_SHADER_MENU_4;
-         break;
-      case GFX_MESH_PROGRAM_BOKEH:
-         draw.pipeline_id = VIDEO_SHADER_MENU_5;
-         break;
-      case GFX_MESH_PROGRAM_SNOWFLAKE:
-         draw.pipeline_id = VIDEO_SHADER_MENU_6;
-         break;
-      default:
-         draw.pipeline_id = VIDEO_SHADER_STOCK_BLEND;
-         break;
+      unsigned dims  = gfx_display_output_dims(p_disp, video_dims);
+      p_disp->ribbon = &gfx_display_ribbon_st;
+      /* Moved on by the prepass already, for the glow it drew */
+      if (p_disp->ribbon_fresh)
+         p_disp->ribbon->data[49][2] = md->color[3];
+      else
+         menu_ribbon_update(p_disp->ribbon, now * 0.000001,
+               VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), md->color[3]);
+      p_disp->ribbon_fresh = false;
    }
-
-   p_disp->effect_mesh = mesh;
+   p_disp->effect_mesh     = mesh;
+   p_disp->effect_vertices = (md->vertex_count
+         && md->vertex_count < mesh->vertex_count)
+      ? md->vertex_count : mesh->vertex_count;
+   if (     (flags & GFX_EFFECT_RIBBON) && md->bloom
+         && dispctx->bloom_begin && dispctx->bloom_end)
+   {
+      unsigned output_dims = gfx_display_output_dims(p_disp, video_dims);
+      unsigned effect_vertices = p_disp->effect_vertices;
+      unsigned bloom_vertices = effect_vertices;
+      /* Point lights keep their full-resolution halo. The wide sheet
+       * blur turns them into a visible grid of repeated samples. */
+      if (mesh->vertex_count > GFX_DISPLAY_RIBBON_STAR_VERTICES)
+      {
+         unsigned sheet = mesh->vertex_count - GFX_DISPLAY_RIBBON_STAR_VERTICES;
+         if (bloom_vertices > sheet)
+            bloom_vertices = sheet;
+      }
+      gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
+      if (dispctx->bloom_composite)
+      {
+         p_disp->bloom_mesh     = mesh;
+         p_disp->bloom_effect   = draw.effect;
+         p_disp->bloom_vertices = bloom_vertices;
+         p_disp->bloom_dims     = output_dims;
+         p_disp->bloom_alpha  = md->color[3];
+         p_disp->bloom_wanted = true;
+      }
+      if (p_disp->bloom_ready)
+         dispctx->bloom_composite(userdata, output_dims);
+      else
+      {
+         unsigned bloom_dims = dispctx->bloom_begin(userdata, output_dims,
+               false);
+         if (bloom_dims)
+         {
+            draw.dims = bloom_dims;
+            p_disp->effect_vertices = bloom_vertices;
+            if (dispctx->draw_pipeline)
+               dispctx->draw_pipeline(&draw, p_disp, userdata, bloom_dims);
+            dispctx->draw(&draw, userdata, bloom_dims);
+            dispctx->bloom_end(userdata, output_dims, false);
+            p_disp->effect_vertices = effect_vertices;
+            draw.dims = video_dims;
+         }
+      }
+      p_disp->bloom_ready = false;
+   }
    if (dispctx->draw_pipeline)
       dispctx->draw_pipeline(&draw, p_disp, userdata, video_dims);
    gfx_display_draw(dispctx, &draw, userdata, video_dims);
+   if ((flags & GFX_EFFECT_RIBBON) && mesh->id && mesh->vertices
+         && mesh->vertex_count > GFX_DISPLAY_RIBBON_STAR_VERTICES
+         && p_disp->effect_vertices == mesh->vertex_count)
+      gfx_display_ribbon_draw_dust(p_disp, dispctx, userdata, video_dims,
+            &draw, mesh, now);
    p_disp->effect_mesh = NULL;
 
-   /* Wrapped where the step is still exact: 0.01 stays representable
-    * to about 167772, and a wrap every 30 hours of menu is not seen */
-   p_disp->effect_time += 0.01f;
-   if (p_disp->effect_time > 65536.0f)
-      p_disp->effect_time -= 65536.0f;
 #endif
 }
 
-/* A plain program on a driver that does not draw meshes itself: every
- * vertex transformed here into the display's 0..1 space and the whole
- * mesh sent as one strip, triangles joined by repeated vertices */
-static void gfx_display_mesh_draw_cpu(gfx_display_t *p_disp,
-      gfx_display_ctx_driver_t *dispctx, void *userdata,
-      unsigned video_dims, const gfx_display_mesh_t *mesh,
-      const gfx_display_mesh_draw_t *md)
+void gfx_display_bloom_prepass(void *userdata, retro_time_t now)
+{
+#ifdef HAVE_SHADERPIPELINE
+   gfx_display_t *p_disp             = &dispgfx_st;
+   gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
+   const gfx_display_mesh_t *mesh    = p_disp->bloom_mesh;
+   gfx_display_ctx_draw_t draw;
+   struct video_coords coords;
+   float color[16];
+   unsigned i, bloom_dims;
+   unsigned output_dims              = p_disp->bloom_dims;
+
+   p_disp->bloom_ready  = false;
+   p_disp->ribbon_fresh = false;
+   if (     !p_disp->bloom_wanted || !mesh || !dispctx
+         || !dispctx->bloom_composite || !output_dims
+         || !p_disp->bloom_effect)
+      return;
+   p_disp->bloom_wanted = false;
+
+   p_disp->ribbon = &gfx_display_ribbon_st;
+   menu_ribbon_update(p_disp->ribbon,
+         now * 0.000001,
+         VIDEO_SCALE_W(output_dims), VIDEO_SCALE_H(output_dims),
+         p_disp->bloom_alpha);
+   p_disp->ribbon_fresh = true;
+   if (!(bloom_dims = dispctx->bloom_begin(userdata, output_dims, true)))
+      return;
+
+   for (i = 0; i < 16; i++)
+      color[i] = 1.0f;
+   draw.pos          = VIDEO_POS_PACK(0, 0);
+   draw.texture      = 0;
+   draw.dims         = bloom_dims;
+   draw.color        = color;
+   draw.vertex       = NULL;
+   draw.tex_coord    = NULL;
+   draw.vertex_count = 4;
+   draw.pipeline_id  = 0;
+   draw.effect       = NULL;
+   gfx_display_draw_bg(p_disp, &draw, &coords, userdata, true,
+         p_disp->bloom_alpha);
+   draw.effect       = p_disp->bloom_effect;
+
+   p_disp->effect_mesh     = mesh;
+   p_disp->effect_vertices = (p_disp->bloom_vertices
+         && p_disp->bloom_vertices < mesh->vertex_count)
+      ? p_disp->bloom_vertices : mesh->vertex_count;
+   gfx_display_blend_begin(dispctx, userdata);
+   if (dispctx->draw_pipeline)
+      dispctx->draw_pipeline(&draw, p_disp, userdata, bloom_dims);
+   dispctx->draw(&draw, userdata, bloom_dims);
+   gfx_display_blend_end(dispctx, userdata);
+   p_disp->effect_mesh     = NULL;
+   dispctx->bloom_end(userdata, output_dims, true);
+   p_disp->bloom_ready     = true;
+#endif
+}
+
+static void gfx_display_mesh_submit_cpu(gfx_display_ctx_driver_t *dispctx,
+      void *userdata, unsigned video_dims, const gfx_display_mesh_draw_t *md,
+      float *xy, float *uv, float *col, unsigned out)
 {
    gfx_display_ctx_draw_t draw;
    struct video_coords coords;
-   const float *m   = md->mvp;
-   unsigned count   = mesh->indices ? mesh->index_count : mesh->vertex_count;
-   unsigned n_out   = (mesh->topology == GFX_MESH_TRIANGLES)
-      ? (count / 3) * 5 : count;
-   unsigned i, out  = 0;
-   float tint[4];
-   float *xy, *uv, *col;
-
-   if (!dispctx->handles_vertex_strip || !n_out)
-      return;
-   if ((size_t)n_out * 8 > gfx_display_mesh_scratch_cap)
-   {
-      float *grown = (float*)realloc(gfx_display_mesh_scratch,
-            (size_t)n_out * 8 * sizeof(float));
-      if (!grown)
-         return;
-      gfx_display_mesh_scratch     = grown;
-      gfx_display_mesh_scratch_cap = (size_t)n_out * 8;
-   }
-   xy  = gfx_display_mesh_scratch;
-   uv  = xy + 2 * (size_t)n_out;
-   col = uv + 2 * (size_t)n_out;
-
-   for (i = 0; i < 4; i++)
-      tint[i] = md->color ? md->color[i] : 1.0f;
-
-   for (i = 0; i < count; )
-   {
-      /* A triangle is five strip vertices, a b c with a and c twice;
-       * a strip is its vertices as they are */
-      unsigned take = (mesh->topology == GFX_MESH_TRIANGLES) ? 3 : 1;
-      unsigned k, j;
-      float cx[3], cy[3], cw[3];
-      const gfx_display_mesh_vertex_t *v[3];
-      bool behind = false;
-
-      for (k = 0; k < take; k++)
-      {
-         const gfx_display_mesh_vertex_t *p = &mesh->vertices[
-            mesh->indices ? mesh->indices[i + k] : i + k];
-         v[k] = p;
-         if (m)
-         {
-            cx[k] = m[0] * p->x + m[4] * p->y + m[8]  * p->z + m[12];
-            cy[k] = m[1] * p->x + m[5] * p->y + m[9]  * p->z + m[13];
-            cw[k] = m[3] * p->x + m[7] * p->y + m[11] * p->z + m[15];
-         }
-         else
-         {
-            cx[k] = p->x;
-            cy[k] = p->y;
-            cw[k] = 1.0f;
-         }
-         if (cw[k] <= 1e-6f)
-            behind = true;
-      }
-      i += take;
-
-      /* No near clipping: a triangle reaching behind the eye is not
-       * drawn rather than drawn inside out */
-      if (behind)
-      {
-         if (take == 1)
-            return;
-         continue;
-      }
-
-      for (j = 0; j < ((take == 3) ? 5u : 1u); j++)
-      {
-         static const unsigned tri_order[5] = { 0, 0, 1, 2, 2 };
-         unsigned c = (take == 3) ? tri_order[j] : 0;
-         const gfx_display_mesh_vertex_t *p = v[c];
-         xy [2 * out]     = (cx[c] / cw[c] + 1.0f) * 0.5f;
-         xy [2 * out + 1] = (cy[c] / cw[c] + 1.0f) * 0.5f;
-         uv [2 * out]     = p->u * (1.0f / 65535.0f);
-         uv [2 * out + 1] = p->v * (1.0f / 65535.0f);
-         col[4 * out]     = p->rgba[0] * (1.0f / 255.0f) * tint[0];
-         col[4 * out + 1] = p->rgba[1] * (1.0f / 255.0f) * tint[1];
-         col[4 * out + 2] = p->rgba[2] * (1.0f / 255.0f) * tint[2];
-         col[4 * out + 3] = p->rgba[3] * (1.0f / 255.0f) * tint[3];
-         out++;
-      }
-   }
-   if (out < 3)
-      return;
 
    coords.vertices      = out;
    coords.vertex        = xy;
@@ -991,6 +1308,7 @@ static void gfx_display_mesh_draw_cpu(gfx_display_t *p_disp,
    draw.texture         = (md->program == GFX_MESH_PROGRAM_TEXTURED)
       ? md->texture : 0;
    draw.pipeline_id     = 0;
+   draw.effect          = NULL;
    draw.scale_factor    = 1.0f;
    draw.rotation        = 0.0f;
    draw.color           = col;
@@ -1002,20 +1320,157 @@ static void gfx_display_mesh_draw_cpu(gfx_display_t *p_disp,
    gfx_display_draw(dispctx, &draw, userdata, video_dims);
 }
 
-void gfx_display_mesh_draw(gfx_display_t *p_disp, void *userdata,
+/* Both CPU buffers are overwritten on every draw. Grow in small
+ * increments so adding one glyph need not replace both buffers.
+ * Keep the old allocation on failure and never copy stale vertices. */
+static void *gfx_display_mesh_grow(void *old, size_t *capacity,
+      size_t count, size_t element_size)
+{
+   size_t bytes, rounded;
+   void *grown;
+   if (count > (size_t)-1 / element_size)
+      return NULL;
+   bytes   = count * element_size;
+   rounded = (bytes + 1023) & ~(size_t)1023;
+   if (rounded < bytes)
+      rounded = bytes;
+   grown = malloc(rounded);
+   if (!grown && rounded != bytes)
+   {
+      rounded = bytes;
+      grown   = malloc(bytes);
+   }
+   if (grown)
+   {
+      free(old);
+      *capacity = rounded / element_size;
+   }
+   return grown;
+}
+
+/* Convert independent triangles one backend batch at a time. A strip
+ * needs its full span since a later vertex can invalidate the strip. */
+static void gfx_display_mesh_draw_cpu(gfx_display_t *p_disp,
+      gfx_display_ctx_driver_t *dispctx, void *userdata,
       unsigned video_dims, const gfx_display_mesh_t *mesh,
       const gfx_display_mesh_draw_t *md)
 {
-   gfx_display_ctx_driver_t *dispctx;
+   const float *m   = md->mvp;
+   unsigned count   = mesh->indices ? mesh->index_count : mesh->vertex_count;
+   unsigned n_out   = (mesh->topology == GFX_MESH_TRIANGLES)
+      ? (count / 3) * 5 : count;
+   unsigned i, out  = 0;
+   static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+   const float *tint = md->color ? md->color : white;
+   const gfx_display_mesh_vertex_t *vertices = mesh->vertices;
+   float *xy, *uv, *col;
 
-   if (!p_disp || !mesh || !md || !(dispctx = p_disp->dispctx))
+   if (!dispctx->handles_vertex_strip || n_out < 3)
       return;
-   if (md->program >= GFX_MESH_PROGRAM_BLEND)
+
+   if (!mesh->id)
    {
-      gfx_display_mesh_draw_effect(p_disp, dispctx, userdata, video_dims,
-            mesh, md);
-      return;
+      const gfx_display_mesh_stream_t *stream = (const gfx_display_mesh_stream_t*)mesh->vertices;
+      if (count > gfx_display_mesh_stream_capacity)
+      {
+         gfx_display_mesh_vertex_t *grown = (gfx_display_mesh_vertex_t*)
+               gfx_display_mesh_grow(gfx_display_mesh_stream_scratch,
+                     &gfx_display_mesh_stream_capacity, count, sizeof(*grown));
+         if (!grown)
+            return;
+         gfx_display_mesh_stream_scratch = grown;
+      }
+      if (!stream || !stream->write
+            || stream->write(stream->user, gfx_display_mesh_stream_scratch) != count) return;
+      vertices = gfx_display_mesh_stream_scratch;
    }
+   /* Five strip vertices per triangle, so no seam crosses a batch. */
+   if (mesh->topology == GFX_MESH_TRIANGLES && n_out > 8000)
+      n_out = 8000;
+   if (n_out > gfx_display_mesh_scratch_cap)
+   {
+      float *grown = (float*)gfx_display_mesh_grow(gfx_display_mesh_scratch,
+            &gfx_display_mesh_scratch_cap, n_out, 8 * sizeof(float));
+      if (!grown)
+         return;
+      gfx_display_mesh_scratch = grown;
+   }
+   xy  = gfx_display_mesh_scratch;
+   uv  = xy + 2 * (size_t)n_out;
+   col = uv + 2 * (size_t)n_out;
+
+   for (i = 0; i < count; )
+   {
+      /* A triangle is five strip vertices, a b c with a and c twice;
+       * a strip is its vertices as they are */
+      unsigned take = (mesh->topology == GFX_MESH_TRIANGLES) ? 3 : 1;
+      unsigned j, start = out;
+
+      /* Leave room for the first seam. A rejected triangle rewinds
+       * to start, so its partial output never reaches the driver. */
+      if (take == 3)
+         out++;
+      for (j = 0; j < take; j++)
+      {
+         const gfx_display_mesh_vertex_t *p = &vertices[
+            mesh->indices ? mesh->indices[i + j] : i + j];
+         float x = p->x;
+         float y = p->y;
+
+         /* Menu glyphs are already in clip space. */
+         if (m)
+         {
+            float w = m[3] * p->x + m[7] * p->y + m[11] * p->z + m[15];
+            if (w <= 1e-6f)
+               break;
+            x = (m[0] * p->x + m[4] * p->y + m[8]  * p->z + m[12]) / w;
+            y = (m[1] * p->x + m[5] * p->y + m[9]  * p->z + m[13]) / w;
+         }
+         xy [2 * out]     = (x + 1.0f) * 0.5f;
+         xy [2 * out + 1] = (y + 1.0f) * 0.5f;
+         uv [2 * out]     = p->u * (1.0f / 65535.0f);
+         uv [2 * out + 1] = p->v * (1.0f / 65535.0f);
+         col[4 * out]     = p->rgba[0] * (1.0f / 255.0f) * tint[0];
+         col[4 * out + 1] = p->rgba[1] * (1.0f / 255.0f) * tint[1];
+         col[4 * out + 2] = p->rgba[2] * (1.0f / 255.0f) * tint[2];
+         col[4 * out + 3] = p->rgba[3] * (1.0f / 255.0f) * tint[3];
+         out++;
+      }
+      i += take;
+      if (j != take)
+      {
+         if (take == 1)
+            return;
+         out = start;
+         continue;
+      }
+      if (take == 3)
+      {
+         /* A A B C C, reusing the converted endpoints. */
+         memmove(xy  + 2 * (out - 4), xy  + 2 * (out - 3), 2 * sizeof(float));
+         memmove(uv  + 2 * (out - 4), uv  + 2 * (out - 3), 2 * sizeof(float));
+         memmove(col + 4 * (out - 4), col + 4 * (out - 3), 4 * sizeof(float));
+         memmove(xy  + 2 * out, xy  + 2 * (out - 1), 2 * sizeof(float));
+         memmove(uv  + 2 * out, uv  + 2 * (out - 1), 2 * sizeof(float));
+         memmove(col + 4 * out, col + 4 * (out - 1), 4 * sizeof(float));
+         out++;
+      }
+      if (out == n_out)
+      {
+         gfx_display_mesh_submit_cpu(dispctx, userdata, video_dims,
+               md, xy, uv, col, out);
+         out = 0;
+      }
+   }
+   if (out >= 3)
+      gfx_display_mesh_submit_cpu(dispctx, userdata, video_dims,
+            md, xy, uv, col, out);
+}
+
+static bool gfx_display_mesh_draw_native(gfx_display_t *p_disp,
+      gfx_display_ctx_driver_t *dispctx, void *userdata, unsigned video_dims,
+      const gfx_display_mesh_t *mesh, const gfx_display_mesh_draw_t *md)
+{
    if (dispctx->mesh_draw)
    {
       /* Clip space to the display's 0..1, before the perspective
@@ -1026,32 +1481,76 @@ void gfx_display_mesh_draw(gfx_display_t *p_disp, void *userdata,
          0.0f, 0.5f, 0.0f, 0.0f,
          0.0f, 0.0f, 0.0f, 0.0f,
          0.5f, 0.5f, 0.0f, 1.0f };
-      float mvp[16];
-      float tint[4];
+      static const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+      float transformed[16];
+      const float *mvp = to_display;
       uintptr_t texture = (md->program == GFX_MESH_PROGRAM_TEXTURED)
             ? md->texture : 0;
-      unsigned r, c, k;
-      for (k = 0; k < 4; k++)
-         tint[k] = md->color ? md->color[k] : 1.0f;
+
       if (md->mvp)
       {
-         for (c = 0; c < 4; c++)
-            for (r = 0; r < 4; r++)
-            {
-               float sum = 0.0f;
-               for (k = 0; k < 4; k++)
-                  sum += to_display[k * 4 + r] * md->mvp[c * 4 + k];
-               mvp[c * 4 + r] = sum;
-            }
+         unsigned i;
+         /* Only x and y need arithmetic. Scale before adding to
+          * preserve the order of the original matrix product. */
+         for (i = 0; i < 16; i += 4)
+         {
+            float w = md->mvp[i + 3];
+            transformed[i]     = 0.5f * md->mvp[i]     + 0.5f * w;
+            transformed[i + 1] = 0.5f * md->mvp[i + 1] + 0.5f * w;
+            transformed[i + 2] = 0.0f;
+            transformed[i + 3] = w;
+         }
+         mvp = transformed;
       }
-      else
-         memcpy(mvp, to_display, sizeof(mvp));
       gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
-      if (dispctx->mesh_draw(userdata, video_dims, mesh, mvp, texture, tint))
-         return;
+      if (dispctx->mesh_draw(userdata, video_dims, mesh, mvp, texture,
+               md->color ? md->color : white))
+         return true;
    }
+   return false;
+}
+
+bool gfx_display_music_mesh_draw(gfx_display_t *p_disp, void *userdata,
+      unsigned video_dims, const gfx_display_mesh_t *mesh,
+      const gfx_display_mesh_draw_t *md)
+{
+   return p_disp && p_disp->dispctx && p_disp->dispctx->music_upload_row
+      && mesh && mesh->music && md && gfx_display_mesh_draw_native(p_disp,
+            p_disp->dispctx, userdata, video_dims, mesh, md);
+}
+
+void gfx_display_mesh_draw(gfx_display_t *p_disp, void *userdata,
+      unsigned video_dims, const gfx_display_mesh_t *mesh,
+      const gfx_display_mesh_draw_t *md)
+{
+   gfx_display_ctx_driver_t *dispctx;
+
+   if (!p_disp || !mesh || !md || !(dispctx = p_disp->dispctx))
+      return;
+   if (md->program == GFX_MESH_PROGRAM_EFFECT)
+   {
+      gfx_display_mesh_draw_effect(p_disp, dispctx, userdata, video_dims,
+            mesh, md);
+      return;
+   }
+   if (gfx_display_mesh_draw_native(p_disp, dispctx, userdata, video_dims, mesh, md)) return;
    gfx_display_mesh_draw_cpu(p_disp, dispctx, userdata, video_dims,
          mesh, md);
+}
+
+void gfx_display_mesh_stream_draw(gfx_display_t *p_disp, void *userdata,
+      unsigned video_dims, const gfx_display_mesh_stream_t *stream,
+      const gfx_display_mesh_draw_t *draw)
+{
+   gfx_display_mesh_t mesh;
+   if (!stream || !stream->write || !stream->vertex_count
+         || stream->vertex_count > GFX_DISPLAY_MESH_STREAM_MAX_VERTICES
+         || stream->vertex_count % 3) return;
+   memset(&mesh, 0, sizeof(mesh));
+   mesh.vertices = (gfx_display_mesh_vertex_t*)stream;
+   mesh.vertex_count = stream->vertex_count;
+   mesh.topology = GFX_MESH_TRIANGLES;
+   gfx_display_mesh_draw(p_disp, userdata, video_dims, &mesh, draw);
 }
 
 void gfx_display_flush_batch(gfx_display_t *p_disp)
@@ -1115,13 +1614,79 @@ void gfx_display_blend_end(gfx_display_ctx_driver_t *dispctx,
  * the helpers above it, which is what lets this file know the order
  * things are drawn in - and, when quads start being gathered rather
  * than drawn one at a time, where the gathered ones have to go out. */
+bool gfx_display_draw_media_shader(gfx_display_ctx_driver_t *dispctx,
+      void *userdata, uintptr_t texture, unsigned source_dims,
+      unsigned video_dims, unsigned pos, unsigned dims)
+{
+   gfx_display_t *p_disp = disp_get_ptr();
+   if (!dispctx || !dispctx->media_shader_draw) return false;
+   gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
+   if (gfx_display_stretched(p_disp, video_dims))
+   {
+      int x = VIDEO_POS_X(pos);
+      int x1 = gfx_display_stretch_x(p_disp, video_dims,
+            x + (int)VIDEO_SCALE_W(dims));
+      x = gfx_display_stretch_x(p_disp, video_dims, x);
+      pos = VIDEO_POS_PACK(x, VIDEO_POS_Y(pos));
+      dims = VIDEO_SCALE_PACK(x1 - x, VIDEO_SCALE_H(dims));
+      video_dims = p_disp->output_dims;
+   }
+   return dispctx->media_shader_draw(userdata, texture, source_dims,
+         video_dims, pos, dims);
+}
+
 void gfx_display_draw(gfx_display_ctx_driver_t *dispctx,
       gfx_display_ctx_draw_t *draw, void *userdata,
       unsigned video_dims)
 {
-   gfx_display_flush_as(disp_get_ptr(), GFX_DISPLAY_FLUSH_DRAW);
-   if (dispctx && dispctx->draw && draw)
-      dispctx->draw(draw, userdata, video_dims);
+   gfx_display_t *p_disp = disp_get_ptr();
+   gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
+   if (!dispctx || !dispctx->draw || !draw)
+      return;
+   if (gfx_display_stretched(p_disp, video_dims))
+   {
+      /* Lent stretched for the call, and put back */
+      unsigned pos  = draw->pos;
+      unsigned dims = draw->dims;
+      int x         = VIDEO_POS_X(pos);
+      int x1        = gfx_display_stretch_x(p_disp, video_dims,
+            x + (int)VIDEO_SCALE_W(dims));
+      x             = gfx_display_stretch_x(p_disp, video_dims, x);
+      draw->pos     = VIDEO_POS_PACK(x, VIDEO_POS_Y(pos));
+      draw->dims    = VIDEO_SCALE_PACK(x1 - x, VIDEO_SCALE_H(dims));
+      dispctx->draw(draw, userdata, p_disp->output_dims);
+      draw->pos     = pos;
+      draw->dims    = dims;
+      return;
+   }
+   dispctx->draw(draw, userdata, video_dims);
+}
+
+bool gfx_display_draw_blur(
+      gfx_display_t *p_disp,
+      void *data,
+      unsigned video_dims,
+      int x, int y, unsigned dims,
+      float alpha, float dim)
+{
+   gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
+   unsigned w = VIDEO_SCALE_W(dims);
+   unsigned h = VIDEO_SCALE_H(dims);
+   if (     !dispctx || !dispctx->blur_rect || alpha <= 0.0f
+         || w < 8 || h < 8)
+      return false;
+   if (gfx_display_stretched(p_disp, video_dims))
+   {
+      int x1     = gfx_display_stretch_x(p_disp, video_dims, x + (int)w);
+      x          = gfx_display_stretch_x(p_disp, video_dims, x);
+      dims       = VIDEO_SCALE_PACK((unsigned)(x1 - x), h);
+      video_dims = p_disp->output_dims;
+   }
+   /* What is under it is drawn first */
+   gfx_display_flush_batch(p_disp);
+   return dispctx->blur_rect(data, video_dims, x, y, dims,
+         alpha > 1.0f ? 1.0f : alpha,
+         dim < 0.0f ? 0.0f : dim > 1.0f ? 1.0f : dim);
 }
 
 void gfx_display_draw_quad(
@@ -1142,9 +1707,34 @@ void gfx_display_draw_quad(
    gfx_display_ctx_driver_t
       *dispctx             = p_disp->dispctx;
 
+   if (gfx_display_stretched(p_disp, video_dims))
+   {
+      int x1     = gfx_display_stretch_x(p_disp, video_dims, x + (int)w);
+      x          = gfx_display_stretch_x(p_disp, video_dims, x);
+      w          = (unsigned)(x1 - x);
+      width      = gfx_display_stretch_x(p_disp, video_dims, (int)width);
+      dims       = VIDEO_SCALE_PACK(w, h);
+      video_dims = p_disp->output_dims;
+   }
    if (w == 0 || h == 0)
       return;
    if (!dispctx || !color)
+      return;
+
+   draw.texture = texture ? *texture : 0;
+   draw.pos     = VIDEO_POS_PACK(x, (int)height - y - (int)h);
+
+   /* Gathered rather than drawn, where the driver can be handed a
+    * strip of quads instead of one at a time. What is gathered goes
+    * out before anything else draws, so the order is unchanged. */
+   if (     dispctx->handles_vertex_strip
+         && gfx_display_batch_add(p_disp, draw.texture, color, data,
+            video_dims,
+            (float)x, (float)(x + (int)w),
+            (float)VIDEO_POS_Y(draw.pos), (float)(VIDEO_POS_Y(draw.pos) + (int)h),
+            (float)width, (float)height,
+            VIDEO_POS_X(draw.pos), VIDEO_POS_Y(draw.pos),
+            dims))
       return;
 
    coords.vertices      = 4;
@@ -1153,36 +1743,16 @@ void gfx_display_draw_quad(
    coords.lut_tex_coord = NULL;
    coords.color         = color;
 
-   draw.pos             = VIDEO_POS_PACK(x, (int)height - y - (int)h);
    draw.dims            = dims;
    draw.coords          = &coords;
    draw.matrix_data     = NULL;
-   draw.texture         = texture ? *texture : 0;
    draw.pipeline_id     = 0;
+   draw.effect          = NULL;
    draw.scale_factor    = 1.0f;
    draw.rotation        = 0.0f;
 
-   /* Gathered rather than drawn, where the driver can be handed a
-    * strip of quads instead of one at a time. What is gathered goes
-    * out before anything else draws, so the order is unchanged. */
-   if (     dispctx->handles_vertex_strip
-         && gfx_display_batch_add(p_disp, draw.texture, color, data,
-            video_dims,
-            (float)x / (float)width,
-            (float)(x + (int)w) / (float)width,
-            (float)VIDEO_POS_Y(draw.pos) / (float)height,
-            (float)(VIDEO_POS_Y(draw.pos) + (int)h) / (float)height,
-            VIDEO_POS_X(draw.pos), VIDEO_POS_Y(draw.pos),
-            draw.dims))
-      return;
-
    gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
-   if (dispctx->blend_begin)
-      dispctx->blend_begin(data);
-   if (dispctx->draw)
-      dispctx->draw(&draw, data, video_dims);
-   if (dispctx->blend_end)
-      dispctx->blend_end(data);
+   gfx_display_draw_blended(p_disp, &draw, data, video_dims);
 }
 
 /* Draw the texture split into 9 sections, without scaling the corners.
@@ -1208,8 +1778,6 @@ void gfx_display_draw_texture_slice(
    gfx_display_ctx_draw_t draw;
    struct video_coords coords;
    gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
-   /* The top left piece; the grid below walks out from it */
-   float V_BL[2], V_TL[2];
    /* Nine pieces of four vertices, with two more at each of the eight
     * seams that join them into one strip */
    float tex_coord[52 * 2];
@@ -1229,15 +1797,14 @@ void gfx_display_draw_texture_slice(
       1.0f, 1.0f, 1.0f, 1.0f
    };
 
-   /* What is gathered goes out before this draws */
-   gfx_display_flush_as(disp_get_ptr(), GFX_DISPLAY_FLUSH_DRAW);
-
    /* Early-out: guard against division by zero from
     * zero display dimensions or zero texture dimensions */
    if (width == 0 || height == 0 || w == 0 || h == 0)
       return;
    if (!dispctx || !dispctx->draw)
       return;
+
+   gfx_display_flush_as(p_disp, GFX_DISPLAY_FLUSH_DRAW);
 
    /* To prevent visible seams between the corners and
     * middle segments of the sliced texture, the texture
@@ -1282,19 +1849,7 @@ void gfx_display_draw_texture_slice(
 
    /* Normalized coordinates for the start position of the image */
    norm_x = x / (float)width;
-   norm_y = (height - y) / (float)height;
-
-   /* The four vertices of the top-left corner of the image,
-    * used as a starting point for all the other sections
-    * BL - Bottom Left
-    * BR - Bottom Right
-    * TL - Top Left
-    * TR - Top Right
-    */
-   V_BL[0] = norm_x;
-   V_BL[1] = norm_y;
-   V_TL[0] = norm_x;
-   V_TL[1] = norm_y + vert_hoff;
+   norm_y = ((int)height - y) / (float)height;
 
    coords.vertices          = 4;
    coords.vertex            = vert_coord;
@@ -1304,41 +1859,28 @@ void gfx_display_draw_texture_slice(
    draw.coords              = &coords;
    draw.matrix_data         = mymat;
    draw.pipeline_id         = 0;
-   coords.color             = (const float*)(color == NULL ? colors : color);
+   draw.effect              = NULL;
+   coords.color             = color ? color : colors;
 
    draw.texture             = texture;
    draw.pos                 = VIDEO_POS_PACK(0, 0);
    draw.scale_factor        = 1.0f;
    draw.rotation            = 0.0f;
 
-   /* vertex coords are specified bottom-up in this order: BL BR TL TR */
-   /* texture coords are specified top-down in this order: BL BR TL TR */
-
-   /* If someone wants to change this to not draw several times, the
-    * coordinates will need to be modified because of the triangle strip usage. */
-
-   /* One strip for the nine pieces rather than nine draws of four
-    * vertices each. The pieces are a three by three grid: four vertical
-    * lines and four horizontal ones in both vertex and texture space,
-    * and every piece is the rectangle between two of each. Consecutive
-    * pieces are joined by repeating a vertex at each end of the seam,
-    * which the rasteriser drops as zero-area - the price of a strip,
-    * and cheaper than nine viewport sets and nine blend pairs. */
+   /* Four grid lines per axis define all nine rectangles. */
    {
-      unsigned row, col, v  = 0;
-      const float *src_col  = (const float*)(color == NULL ? colors : color);
-      /* Vertex space: V_* describe the top left piece, so the lines are
-       * its edges walked across and down by the middle's size. */
+      unsigned row, col, v = 0;
+      bool strip = dispctx->handles_vertex_strip;
       float vx[4];
       float vy[4];
       float tx[4];
       float ty[4];
 
-      vx[0] = V_BL[0];
+      vx[0] = norm_x;
       vx[1] = vx[0] + vert_woff;
       vx[2] = vx[1] + vert_scaled_mid_width;
       vx[3] = vx[2] + vert_woff;
-      vy[0] = V_TL[1];
+      vy[0] = norm_y + vert_hoff;
       vy[1] = vy[0] - vert_hoff;
       vy[2] = vy[1] - vert_scaled_mid_height;
       vy[3] = vy[2] - vert_hoff;
@@ -1351,76 +1893,82 @@ void gfx_display_draw_texture_slice(
       ty[2] = ty[1] + tex_mid_height;
       ty[3] = 1.0f;
 
+      /* Matching top and bottom colours let each column share its
+       * horizontal edges, including when the tint varies left to right.
+       * Walk bottom to top to keep the triangle diagonals and winding. */
+      if (strip && offset <= w / 2 && offset <= h / 2
+            && (!color || !memcmp(color, color + 8, 8 * sizeof(float))))
+      {
+         for (col = 0; col < 3; col++)
+         {
+            float *xy = vert_coord + 20 * col;
+            float *uv = tex_coord + 20 * col;
+            float *dst = vert_color + 40 * col;
+            if (col)
+            {
+               /* Previous top right, then this bottom left. */
+               xy[-4] = xy[-2] = vx[col];
+               xy[-3] = vy[0];
+               xy[-1] = vy[3];
+               uv[-4] = uv[-2] = tx[col];
+               uv[-3] = ty[0];
+               uv[-1] = ty[3];
+               memcpy(dst - 8, coords.color + 4, 8 * sizeof(float));
+            }
+            gfx_display_slice_rect(xy, vx[col], vx[col + 1], vy[3], vy[2]);
+            gfx_display_slice_rect(xy + 8, vx[col], vx[col + 1], vy[1], vy[0]);
+            gfx_display_slice_rect(uv, tx[col], tx[col + 1], ty[3], ty[2]);
+            gfx_display_slice_rect(uv + 8, tx[col], tx[col + 1], ty[1], ty[0]);
+            memcpy(dst, coords.color, 16 * sizeof(float));
+            memcpy(dst + 16, coords.color, 16 * sizeof(float));
+         }
+         coords.vertices = 28;
+         coords.color    = vert_color;
+         dispctx->draw(&draw, userdata, video_dims);
+         return;
+      }
+
       for (row = 0; row < 3; row++)
       {
          for (col = 0; col < 3; col++)
          {
-            /* BL BR TL TR, the order the strip wants */
-            float qx[4];
-            float qy[4];
-            float qu[4];
-            float qv[4];
-            unsigned i;
-
-            qx[0] = vx[col];     qx[1] = vx[col + 1];
-            qx[2] = vx[col];     qx[3] = vx[col + 1];
-            qy[0] = vy[row + 1]; qy[1] = vy[row + 1];
-            qy[2] = vy[row];     qy[3] = vy[row];
-            qu[0] = tx[col];     qu[1] = tx[col + 1];
-            qu[2] = tx[col];     qu[3] = tx[col + 1];
-            qv[0] = ty[row + 1]; qv[1] = ty[row + 1];
-            qv[2] = ty[row];     qv[3] = ty[row];
-
-            if (v && !dispctx->handles_vertex_strip)
-            {
-               /* A driver that reads a fixed four vertices gets one
-                * piece at a time, as it did before the pieces were
-                * joined: it ends in a blit, and a blit has no use for
-                * geometry it cannot walk. */
-               coords.vertices = v;
-               coords.color    = vert_color;
-               dispctx->draw(&draw, userdata,
-                     video_dims);
-               v = 0;
-            }
             if (v)
             {
-               /* Seam: the piece before ends where this one starts */
-               unsigned c;
-               vert_coord[v * 2]     = vert_coord[(v - 1) * 2];
-               vert_coord[v * 2 + 1] = vert_coord[(v - 1) * 2 + 1];
-               tex_coord [v * 2]     = tex_coord [(v - 1) * 2];
-               tex_coord [v * 2 + 1] = tex_coord [(v - 1) * 2 + 1];
-               for (c = 0; c < 4; c++)
-                  vert_color[v * 4 + c] = vert_color[(v - 1) * 4 + c];
-               v++;
-               vert_coord[v * 2]     = qx[0];
-               vert_coord[v * 2 + 1] = qy[0];
-               tex_coord [v * 2]     = qu[0];
-               tex_coord [v * 2 + 1] = qv[0];
-               for (c = 0; c < 4; c++)
-                  vert_color[v * 4 + c] = src_col[c];
-               v++;
+               /* Join the previous top right and the next bottom left. */
+               vert_coord[2 * v]     = vert_coord[2 * v - 2];
+               vert_coord[2 * v + 1] = vert_coord[2 * v - 1];
+               vert_coord[2 * v + 2] = vx[col];
+               vert_coord[2 * v + 3] = vy[row + 1];
+               tex_coord[2 * v]      = tex_coord[2 * v - 2];
+               tex_coord[2 * v + 1]  = tex_coord[2 * v - 1];
+               tex_coord[2 * v + 2]  = tx[col];
+               tex_coord[2 * v + 3]  = ty[row + 1];
+               memcpy(vert_color + 4 * v, coords.color + 12, 4 * sizeof(float));
+               memcpy(vert_color + 4 * v + 4, coords.color, 4 * sizeof(float));
+               v += 2;
             }
 
-            for (i = 0; i < 4; i++)
+            gfx_display_slice_rect(vert_coord + 2 * v,
+                  vx[col], vx[col + 1], vy[row + 1], vy[row]);
+            gfx_display_slice_rect(tex_coord + 2 * v,
+                  tx[col], tx[col + 1], ty[row + 1], ty[row]);
+            if (strip)
             {
-               unsigned c;
-               vert_coord[v * 2]     = qx[i];
-               vert_coord[v * 2 + 1] = qy[i];
-               tex_coord [v * 2]     = qu[i];
-               tex_coord [v * 2 + 1] = qv[i];
-               for (c = 0; c < 4; c++)
-                  vert_color[v * 4 + c] = src_col[i * 4 + c];
-               v++;
+               memcpy(vert_color + 4 * v, coords.color, 16 * sizeof(float));
+               v += 4;
             }
+            else
+               /* A four-vertex driver can borrow the caller's colours. */
+               dispctx->draw(&draw, userdata, video_dims);
          }
       }
 
-      coords.vertices = v;
-      coords.color    = vert_color;
-      dispctx->draw(&draw, userdata,
-            video_dims);
+      if (strip)
+      {
+         coords.vertices = v;
+         coords.color    = vert_color;
+         dispctx->draw(&draw, userdata, video_dims);
+      }
    }
 }
 
@@ -1428,22 +1976,29 @@ void gfx_display_rotate_z(gfx_display_t *p_disp,
       math_matrix_4x4 *matrix, float cosine, float sine, void *data)
 {
    gfx_display_ctx_driver_t *dispctx  = p_disp->dispctx;
-   math_matrix_4x4 *b                 = (dispctx->get_default_mvp)
-      ? (math_matrix_4x4*)dispctx->get_default_mvp(data)
+   const math_matrix_4x4 *base = dispctx->get_default_mvp
+      ? (const math_matrix_4x4*)dispctx->get_default_mvp(data)
       : NULL;
-   if (b)
+   unsigned col;
+
+   if (!base)
+      return;
+   if (cosine == 1.0f && sine == 0.0f)
    {
-      math_matrix_4x4 rot             = {
-         {  0.0f,          0.0f,          0.0f,          0.0f ,
-            0.0f,          0.0f,          0.0f,          0.0f ,
-            0.0f,          0.0f,          1.0f,          0.0f ,
-            0.0f,          0.0f,          0.0f,          1.0f }
-      };
-      MAT_ELEM_4X4(rot, 0, 0)            = cosine;
-      MAT_ELEM_4X4(rot, 0, 1)            = -sine;
-      MAT_ELEM_4X4(rot, 1, 0)            = sine;
-      MAT_ELEM_4X4(rot, 1, 1)            = cosine;
-      matrix_4x4_multiply(*matrix, rot, *b);
+      *matrix = *base;
+      return;
+   }
+
+   /* Left multiplication by a Z rotation changes only x and y.
+    * Read both before writing so the output may alias the source. */
+   for (col = 0; col < 4; col++)
+   {
+      float x = MAT_ELEM_4X4(*base, 0, col);
+      float y = MAT_ELEM_4X4(*base, 1, col);
+      MAT_ELEM_4X4(*matrix, 0, col) = cosine * x - sine * y;
+      MAT_ELEM_4X4(*matrix, 1, col) = sine * x + cosine * y;
+      MAT_ELEM_4X4(*matrix, 2, col) = MAT_ELEM_4X4(*base, 2, col);
+      MAT_ELEM_4X4(*matrix, 3, col) = MAT_ELEM_4X4(*base, 3, col);
    }
 }
 
@@ -1485,41 +2040,50 @@ void gfx_display_draw_cursor(
    draw.matrix_data     = NULL;
    draw.texture         = texture;
    draw.pipeline_id     = 0;
+   draw.effect          = NULL;
    draw.scale_factor    = 1.0f;
    draw.rotation        = 0.0f;
 
-   if (dispctx->blend_begin)
-      dispctx->blend_begin(userdata);
-   if (dispctx->draw)
-      dispctx->draw(&draw, userdata,
-            video_dims);
-   if (dispctx->blend_end)
-      dispctx->blend_end(userdata);
+   gfx_display_draw_blended(p_disp, &draw, userdata, video_dims);
+}
+
+void gfx_display_osk_key_rect(unsigned dims, unsigned index,
+      int *x, int *y, int *width, int *height)
+{
+   int w = VIDEO_SCALE_W(dims);
+   int h = VIDEO_SCALE_H(dims);
+   int cell_h = h / 10;
+   int cell_w = MIN(w / 11, cell_h);
+
+   *width  = cell_w;
+   *height = cell_h;
+   *x = w / 2 - (11 * cell_w) / 2 + (int)(index % 11) * cell_w;
+   *y = h / 2 + cell_h / 2 + (int)(index / 11) * h / 10;
 }
 
 /* Returns the OSK key at a given position */
 int gfx_display_osk_ptr_at_pos(void *data, int x, int y,
       unsigned dims)
 {
-   unsigned i;
-   int ptr_width  = VIDEO_SCALE_W(dims) / 11;
-   int ptr_height = VIDEO_SCALE_H(dims) / 10;
+   int left, top, width, height, row, col;
+   int h = VIDEO_SCALE_H(dims);
 
-   if (ptr_width > ptr_height)
-      ptr_width = ptr_height;
+   gfx_display_osk_key_rect(dims, 0, &left, &top, &width, &height);
+   if (x <= left || x >= left + 11 * width
+         || y <= top || y >= top + 3 * h / 10 + height)
+      return -1;
 
-   for (i = 0; i < 44; i++)
-   {
-      int line_y    = (int)((i / 11) * VIDEO_SCALE_H(dims) / 10);
-      int ptr_x     = (int)(VIDEO_SCALE_W(dims) / 2 - (11 * ptr_width) / 2 + (i % 11) * ptr_width);
-      int ptr_y     = (int)(VIDEO_SCALE_H(dims) / 2 + ptr_height * 3 / 2 + line_y - ptr_height);
-
-      if (x > ptr_x && x < ptr_x + ptr_width
-       && y > ptr_y && y < ptr_y + ptr_height)
-         return i;
-   }
-
-   return -1;
+   /* Key edges are excluded. Rows start at floor(row * h / 10),
+    * so dividing by the rounded key height would drift on odd sizes.
+    * The bounds above also exclude zero-width and zero-height keys. */
+   x -= left;
+   y -= top;
+   col = x / width;
+   row = y * 10 / h;
+   y -= row * h / 10;
+   if (x == col * width || y <= 0 || y >= height)
+      return -1;
+   return row * 11 + col;
 }
 
 void gfx_display_draw_keyboard(
@@ -1534,7 +2098,7 @@ void gfx_display_draw_keyboard(
    unsigned video_width  = VIDEO_SCALE_W(video_dims);
    unsigned video_height = VIDEO_SCALE_H(video_dims);
    unsigned i;
-   int ptr_width, ptr_height;
+   int left, top, ptr_width, ptr_height;
    gfx_display_ctx_driver_t *dispctx = p_disp->dispctx;
 
    static const float white[16]    =  {
@@ -1544,15 +2108,15 @@ void gfx_display_draw_keyboard(
       1.00f, 1.00f, 1.00f, 1.00f,
    };
    static const float osk_dark[16] =  {
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
-      0.00f, 0.00f, 0.00f, 0.85f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
+      0.00f, 0.00f, 0.00f, 1.00f,
    };
 
    /* A native keyboard panel is already covering the screen; drawing
     * the built-in one on top of it gives two keyboards at once. */
-   if (input_osk_native_active())
+   if (!font || input_osk_native_active())
       return;
 
    gfx_display_draw_quad(
@@ -1566,14 +2130,11 @@ void gfx_display_draw_keyboard(
          (float*)osk_dark,
          NULL);
 
-   ptr_width  = video_width  / 11;
-   ptr_height = video_height / 10;
-
-   if (ptr_width > ptr_height)
-      ptr_width = ptr_height;
+   gfx_display_osk_key_rect(video_dims, 0, &left, &top, &ptr_width, &ptr_height);
 
    for (i = 0; i < 44; i++)
    {
+      int key_x      = left + (int)(i % 11) * ptr_width;
       int line_y     = (int)((i / 11) * video_height / 10);
       unsigned color = 0xffffffff;
 
@@ -1586,8 +2147,7 @@ void gfx_display_draw_keyboard(
            p_disp,
            userdata,
            video_dims,
-           (int)(video_width / 2 - (11 * ptr_width) / 2 + (i % 11) * ptr_width),
-           (int)(video_height / 2 + ptr_height * 3 / 2 + line_y - ptr_height),
+           key_x, top + line_y,
            VIDEO_SCALE_PACK(ptr_width, ptr_height),
            video_dims,
            (float*)white,
@@ -1600,8 +2160,7 @@ void gfx_display_draw_keyboard(
       }
 
       gfx_display_draw_text(font, grid[i],
-            (float)(video_width / 2 - (11 * ptr_width) / 2
-               + (i % 11) * ptr_width + ptr_width / 2),
+            (float)(key_x + ptr_width / 2),
             (float)(video_height / 2 + ptr_height + line_y)
                + font->size / 3.0f,
             video_dims,
@@ -1639,14 +2198,27 @@ enum texture_filter_type gfx_display_texture_filter_latched(void)
 void gfx_display_free(void)
 {
    gfx_display_t *p_disp       = &dispgfx_st;
+#ifdef HAVE_SHADERPIPELINE
+   memset(&gfx_display_ribbon_st, 0, sizeof(gfx_display_ribbon_st));
+   memset(gfx_display_ribbon_dust, 0, sizeof(gfx_display_ribbon_dust));
+   memset(&gfx_display_ribbon_dust_mesh, 0, sizeof(gfx_display_ribbon_dust_mesh));
+   gfx_display_ribbon_dust_source = 0;
+#endif
+   p_disp->ribbon = NULL;
+   p_disp->bloom_mesh   = NULL;
+   p_disp->bloom_effect = NULL;
+   p_disp->bloom_wanted = false;
+   p_disp->bloom_ready  = false;
+   p_disp->ribbon_fresh = false;
+   free(gfx_display_mesh_stream_scratch);
+   gfx_display_mesh_stream_scratch = NULL;
+   gfx_display_mesh_stream_capacity = 0;
    free(gfx_display_mesh_scratch);
    gfx_display_mesh_scratch     = NULL;
    gfx_display_mesh_scratch_cap = 0;
 
-   free(p_disp->batch_mem);
-   p_disp->batch_mem           = NULL;
+   free(p_disp->batch_vertex);
    p_disp->batch_vertex        = NULL;
-   p_disp->batch_tex           = NULL;
    p_disp->batch_color         = NULL;
    p_disp->batch_quads         = 0;
    p_disp->blend_on            = false;
@@ -1655,7 +2227,7 @@ void gfx_display_free(void)
    p_disp->header_height       = 0;
    p_disp->framebuf_dims       = 0;
    p_disp->framebuf_pitch      = 0;
-   p_disp->menu_driver_id      = MENU_DRIVER_ID_UNKNOWN;
+   p_disp->scale_policy        = NULL;
    p_disp->dispctx             = NULL;
 }
 
@@ -1689,7 +2261,9 @@ bool gfx_display_init_first_driver(gfx_display_t *p_disp,
             && (!string_is_equal(video_driver, ident)))
          continue;
       RARCH_LOG("[Display] Found display driver: \"%s\".\n", ident);
-      p_disp->dispctx = dispctx;
+      /* Widget restarts leave the render owner's driver unchanged. */
+      if (p_disp->dispctx != dispctx)
+         p_disp->dispctx = dispctx;
       return true;
    }
    return false;

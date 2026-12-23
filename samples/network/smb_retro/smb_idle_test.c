@@ -18,6 +18,7 @@
 #include <net/net_compat.h>
 #include <vfs/vfs.h>
 #include <vfs/vfs_implementation.h>
+#include <vfs/vfs_implementation_file.h>
 #include "../../../libretro-common/vfs/vfs_implementation_smb.h"
 
 #define SIZE 65536
@@ -26,6 +27,22 @@ static int write_at(libretro_vfs_implementation_file *s, const uint8_t *p,
       int64_t len)
 {
    return retro_vfs_file_write_smb(s, p, (uint64_t)len) == len;
+}
+
+static int browse_shares(const char *server, const char *share)
+{
+   char url[512];
+   smb_dir_handle *dir;
+   struct smbc_dirent *ent;
+   int found = 0;
+   snprintf(url, sizeof(url), "smb://%s", server);
+   if (!(dir = retro_vfs_opendir_smb(url, false)))
+      return 0;
+   while ((ent = retro_vfs_readdir_smb(dir)))
+      if (!strcmp(ent->name, share))
+         found = 1;
+   retro_vfs_closedir_smb(dir);
+   return found;
 }
 
 int main(int argc, char **argv)
@@ -47,7 +64,7 @@ int main(int argc, char **argv)
       data[i] = (uint8_t)(i * 7 + (i >> 8));
    memset(&cfg, 0, sizeof(cfg));
    cfg.server_address = argv[1];
-   cfg.share          = argv[2];
+   cfg.share          = "";
    cfg.username       = argv[3];
    cfg.password       = argv[4];
    cfg.workgroup      = argv[5];
@@ -95,6 +112,11 @@ int main(int argc, char **argv)
       fprintf(stderr, "FAIL: private read before the pause\n");
       fails++;
    }
+   if (!browse_shares(argv[1], argv[2]))
+   {
+      fprintf(stderr, "FAIL: share list before the pause\n");
+      return 1;
+   }
    printf("idle for %u s with the files open\n", idle);
    fflush(stdout);
    for (i = 0; i < idle; i++)
@@ -102,6 +124,11 @@ int main(int argc, char **argv)
 
    if (gone)
    {
+      if (browse_shares(argv[1], argv[2]))
+      {
+         fprintf(stderr, "FAIL: share list with the server gone\n");
+         fails++;
+      }
       if (retro_vfs_file_read_smb(&r, back, 4096) >= 0
             || retro_vfs_file_read_smb(&p, back, 4096) >= 0)
       {
@@ -117,6 +144,11 @@ int main(int argc, char **argv)
       return fails;
    }
 
+   if (!browse_shares(argv[1], argv[2]))
+   {
+      fprintf(stderr, "FAIL: share list after the pause\n");
+      fails++;
+   }
    if (write_first)
    {
       if (!write_at(&w, data + 8192, 8192))

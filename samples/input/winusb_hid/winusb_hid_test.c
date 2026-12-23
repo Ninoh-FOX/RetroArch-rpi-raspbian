@@ -28,7 +28,24 @@
  *                  answer that never comes given up on; the player lit
  *                  once it reports */
 
+/* The driver leaves a request's event to the I/O manager: it never
+ * resets one itself */
+#include <windows.h>
+#include <setupapi.h>
+
+/* The fixture opens its own stand-ins. Host devices must not claim
+ * their slots during the initial scan or a notification rescan. */
+#define SetupDiGetClassDevsA(g, e, w, f) INVALID_HANDLE_VALUE
+static unsigned driver_resets;
+static BOOL test_driver_reset(HANDLE h)
+{
+   driver_resets++;
+   return ResetEvent(h);
+}
+#define ResetEvent test_driver_reset
 #include "input/drivers_hid/winusb_hid.c"
+#undef ResetEvent
+#undef SetupDiGetClassDevsA
 #include "input/common/sony_pad_output.h"
 #include "../joypad_bridge_checked/bridge_view.h"
 #include "input/common/input_ignore_devices.h"
@@ -38,6 +55,20 @@ bool input_device_ignored(uint16_t vid, uint16_t pid)
 { return input_ignore_devices_check(NULL, vid, pid); }
 
 /* winusb as the HID joypad driver (hid_joypad.c) has it */
+static unsigned test_view_reads, test_button_copies;
+
+static const input_pad_view_t *test_generic_view(void *data)
+{
+   test_view_reads++;
+   return winusb_generic_view(data);
+}
+
+static void test_generic_buttons(void *data, input_bits_t *buttons)
+{
+   test_button_copies++;
+   winusb_generic_get_buttons(data, buttons);
+}
+
 static void *bridge_hid;
 static int32_t bridge_button(unsigned pad, uint16_t key)
 { return winusb_hid.button(bridge_hid, pad, key); }
@@ -129,6 +160,13 @@ static UCHAR *read_buffer;
 static ULONG read_len;
 static OVERLAPPED *read_ov;
 
+/* The I/O manager clears a request's event as it takes the request */
+static void io_take(OVERLAPPED *ov)
+{
+   if (ov && ov->hEvent)
+      ResetEvent(ov->hEvent);
+}
+
 static BOOL WINAPI f_initialize(HANDLE file, void **usb)
 {
    *usb = (void*)0x1234;
@@ -140,6 +178,7 @@ static BOOL WINAPI f_control(void *usb, winusb_setup_packet_t s,
       UCHAR *data, ULONG len, ULONG *got, OVERLAPPED *ov)
 {
    int i = n_setups++ & 31;
+   io_take(ov);
    setups[i] = s;
    if (s.RequestType == 0x21)
       memcpy(setup_data[i], data, len < 64 ? len : 64);
@@ -180,6 +219,7 @@ static void complete_read(void)
 static BOOL WINAPI f_read(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
       ULONG *got, OVERLAPPED *ov)
 {
+   io_take(ov);
    if (InterlockedExchange(&pause_submit, 0))
    {
       SetEvent(submit_entered);
@@ -484,6 +524,7 @@ static void h_complete(void)
 static BOOL WINAPI h_read(HANDLE file, LPVOID buf, DWORD len, LPDWORD got,
       LPOVERLAPPED ov)
 {
+   io_take(ov);
    EnterCriticalSection(&q_lock);
    h_ov      = ov;
    h_buf     = (uint8_t*)buf;
@@ -508,6 +549,7 @@ static BOOL WINAPI h_write(HANDLE file, LPCVOID buf, DWORD len, LPDWORD got,
       LPOVERLAPPED ov)
 {
    int i = n_writes++ & 15;
+   io_take(ov);
    memcpy(writes[i], buf, len < WINUSB_OUT_MAX ? len : WINUSB_OUT_MAX);
    write_len[i] = len;
    if (write_hold)
@@ -772,6 +814,40 @@ static void test_hidclass(const char *path)
             "hid class: a pad with no handler: its state, hat and all, is not lent");
       CHECK(!bridge_check(hid), "hid class: a pad with no handler: its reads say what the bridge would not");
    }
+   {
+      pad_connection_interface_t *original = hid->slots[0].iface;
+      pad_connection_interface_t counted = *original;
+      rarch_joypad_info_t info;
+      uint16_t keys[RARCH_FIRST_CUSTOM_BIND];
+      uint32_t axes[RARCH_FIRST_CUSTOM_BIND];
+      unsigned i;
+      int16_t state;
+      memset(&info, 0, sizeof(info));
+      for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
+      {
+         keys[i] = 1;
+         axes[i] = AXIS_NONE;
+      }
+      keys[0] = 2;
+      keys[1] = HAT_MAP(0, HAT_RIGHT_MASK);
+      axes[2] = AXIS_NEG(1);
+      counted.view = test_generic_view;
+      counted.get_buttons = test_generic_buttons;
+      hid->slots[0].iface = &counted;
+      test_view_reads = test_button_copies = 0;
+      state = winusb_hid.state(hid, &info, keys, axes, 0);
+      CHECK(state == 7 && test_view_reads == 1 && !test_button_copies,
+            "bound buttons, hat and axis should share one borrowed view");
+      test_button_copies = 0;
+      CHECK(winusb_hid.button(hid, 0, 2) && !test_button_copies,
+            "a single button should read the borrowed view");
+      counted.view = NULL;
+      test_button_copies = 0;
+      state = winusb_hid.state(hid, &info, keys, axes, 0);
+      hid->slots[0].iface = original;
+      CHECK(state == 5 && test_button_copies == 1,
+            "without a view the binds should share one button snapshot");
+   }
    g_value[0x39] = 8;    /* at rest: out of the hat's range */
    push_hreport(r, 9);
    wait_hreader();
@@ -994,6 +1070,7 @@ static BOOL WINAPI w2_write(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
       ULONG *got, OVERLAPPED *ov)
 {
    int i = w2_writes++ & 15;
+   io_take(ov);
    memcpy(w2_cmd[i], buf, len < 32 ? len : 32);
    w2_len[i] = len;
    if (usb != (void*)0x5678 || pipe != 0x02)
@@ -1006,6 +1083,7 @@ static BOOL WINAPI w2_write(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
 static BOOL WINAPI w2_read(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
       ULONG *got, OVERLAPPED *ov)
 {
+   io_take(ov);
    w2_reads++;
    if (w2_silent)
    {
@@ -1120,6 +1198,7 @@ static BOOL WINAPI ga_write(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
       ULONG *got, OVERLAPPED *ov)
 {
    int i = ga_writes++ & 7;
+   io_take(ov);
    memcpy(ga_out[i], buf, len < 40 ? len : 40);
    ga_out_len[i]  = len;
    ga_out_pipe[i] = pipe;
@@ -1131,6 +1210,7 @@ static BOOL WINAPI ga_write(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
 static BOOL WINAPI ga_read(void *usb, UCHAR pipe, UCHAR *buf, ULONG len,
       ULONG *got, OVERLAPPED *ov)
 {
+   io_take(ov);
    ga_read_pipe = pipe;
    ga_read_ov   = ov;
    SetLastError(ERROR_IO_PENDING);
@@ -1428,6 +1508,7 @@ int main(void)
    CloseHandle(abort_seen);
    DeleteCriticalSection(&q_lock);
    DeleteFileA(path);
+   CHECK(!driver_resets, "the driver reset a request's event itself");
    if (failures)
    {
       printf("%d failure(s)\n", failures);

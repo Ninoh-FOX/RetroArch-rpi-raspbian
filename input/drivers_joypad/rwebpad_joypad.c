@@ -15,64 +15,104 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #include <boolean.h>
+#include <compat/intrinsics.h>
+#include <compat/strl.h>
 #include <retro_miscellaneous.h>
 #include <emscripten/html5.h>
 #include "../../frontend/drivers/platform_emscripten.h"
 
 #include "../input_driver.h"
+#include "../include/input_pad_view.h"
 
 #include "../../tasks/tasks_internal.h"
 #include "../../verbosity.h"
 
 #define CLAMPDOUBLE(x) MIN(1.0, MAX(-1.0, (x)))
-#define NUM_BUTTONS 64
-#define NUM_AXES 64
+#define RWEBPAD_NUM_AXES 64
 
 struct rwebpad_joypad_rumble_state
 {
    uint16_t pending_strong;
    uint16_t pending_weak;
-   uint16_t strong;
-   uint16_t weak;
+   bool active;
 };
 
-typedef struct
+struct rwebpad_slot
 {
-   struct EmscriptenGamepadEvent pads[DEFAULT_MAX_PADS];
-   struct rwebpad_joypad_rumble_state rumble[DEFAULT_MAX_PADS];
-   bool live_pads[DEFAULT_MAX_PADS];
-} rwebpad_joypad_data_t;
+   input_pad_view_t view;
+   int16_t axes_hi[RWEBPAD_NUM_AXES - INPUT_PAD_VIEW_AXES];
+   unsigned axes;
+   char name[sizeof(((EmscriptenGamepadEvent*)0)->id)];
+   struct rwebpad_joypad_rumble_state rumble;
+};
 
-/* TODO/FIXME - static globals */
-static rwebpad_joypad_data_t *rwebpad_joypad_data = NULL;
+static struct rwebpad_slot rwebpad_slots[DEFAULT_MAX_PADS];
+static uint32_t rwebpad_live;
+/* Odd while registered. A browser event already queued to the program
+ * thread can outlive the callbacks it was sent to. */
+static uintptr_t rwebpad_generation;
+
+static bool rwebpad_joypad_query_pad(unsigned port)
+{
+   return port < DEFAULT_MAX_PADS && (rwebpad_live & (1u << port));
+}
+
+/* The event belongs to the callback or the current poll. Keep only
+ * the values the readers use after it returns. */
+static void rwebpad_joypad_make_view(struct rwebpad_slot *slot,
+      const EmscriptenGamepadEvent *ev)
+{
+   unsigned i;
+   unsigned buttons = ev->numButtons > 0 ? (unsigned)ev->numButtons : 0;
+   unsigned axes    = ev->numAxes > 0 ? (unsigned)ev->numAxes : 0;
+   input_pad_view_t *v = &slot->view;
+
+   if (buttons > ARRAY_SIZE(ev->digitalButton))
+      buttons = ARRAY_SIZE(ev->digitalButton);
+   BIT256_CLEAR_ALL(v->buttons);
+   for (i = 0; i < buttons; i++)
+      if (ev->digitalButton[i])
+         BIT256_SET(v->buttons, i);
+
+   if (axes > ARRAY_SIZE(ev->axis))
+      axes = ARRAY_SIZE(ev->axis);
+   if (axes > RWEBPAD_NUM_AXES)
+      axes = RWEBPAD_NUM_AXES;
+   slot->axes = axes;
+   for (i = 0; i < INPUT_PAD_VIEW_AXES; i++)
+      v->axes[i] = i < axes ? (int16_t)(CLAMPDOUBLE(ev->axis[i]) * 0x7FFF) : 0;
+   for (; i < axes; i++)
+      slot->axes_hi[i - INPUT_PAD_VIEW_AXES] =
+         (int16_t)(CLAMPDOUBLE(ev->axis[i]) * 0x7FFF);
+}
 
 static EM_BOOL rwebpad_gamepad_cb(int event_type,
    const EmscriptenGamepadEvent *gamepad_event, void *user_data)
 {
-   unsigned vid = 1;
-   unsigned pid = 1;
+   unsigned port = (unsigned)gamepad_event->index;
+   struct rwebpad_slot *slot;
 
-   if (gamepad_event->index >= DEFAULT_MAX_PADS)
+   if (port >= DEFAULT_MAX_PADS || !(rwebpad_generation & 1)
+         || (uintptr_t)user_data != rwebpad_generation)
       return EM_FALSE;
+   slot = &rwebpad_slots[port];
 
    switch (event_type)
    {
       case EMSCRIPTEN_EVENT_GAMEPADCONNECTED:
-         rwebpad_joypad_data->pads[gamepad_event->index] = *gamepad_event;
-         rwebpad_joypad_data->live_pads[gamepad_event->index] = true;
-         input_autoconfigure_connect(
-               gamepad_event->id,    /* name */
-               NULL, NULL,           /* display names */
-               rwebpad_joypad.ident, /* driver */
-               gamepad_event->index, /* idx */
-               vid,                  /* vid */
-               pid);                 /* pid */
+         strlcpy(slot->name, gamepad_event->id, sizeof(slot->name));
+         rwebpad_joypad_make_view(slot, gamepad_event);
+         rwebpad_live |= 1u << port;
+         input_autoconfigure_connect(slot->name, NULL, NULL,
+               rwebpad_joypad.ident, port, 1, 1);
          break;
       case EMSCRIPTEN_EVENT_GAMEPADDISCONNECTED:
-         rwebpad_joypad_data->live_pads[gamepad_event->index] = false;
-         input_autoconfigure_disconnect(gamepad_event->index,
+         rwebpad_live &= ~(1u << port);
+         memset(&slot->rumble, 0, sizeof(slot->rumble));
+         input_autoconfigure_disconnect(port,
                rwebpad_joypad.ident);
          break;
       default:
@@ -84,88 +124,89 @@ static EM_BOOL rwebpad_gamepad_cb(int event_type,
 
 static void *rwebpad_joypad_init(void *data)
 {
-   EMSCRIPTEN_RESULT r = emscripten_sample_gamepad_data();
-   if (r == EMSCRIPTEN_RESULT_NOT_SUPPORTED)
-      return NULL;
+   int i, count;
+   EmscriptenGamepadEvent event;
+   void *token;
 
-   if (!rwebpad_joypad_data)
+   if (rwebpad_generation & 1)
+      return (void*)(-1);
+   token = (void*)(++rwebpad_generation);
+   if (emscripten_set_gamepadconnected_callback(token, false,
+            rwebpad_gamepad_cb) != EMSCRIPTEN_RESULT_SUCCESS)
+      goto error;
+   if (emscripten_set_gamepaddisconnected_callback(token, false,
+            rwebpad_gamepad_cb) != EMSCRIPTEN_RESULT_SUCCESS)
    {
-      rwebpad_joypad_data = (rwebpad_joypad_data_t*)calloc(1, sizeof(rwebpad_joypad_data_t));
-      if (!rwebpad_joypad_data)
-         return NULL;
+      emscripten_set_gamepadconnected_callback(NULL, false, NULL);
+      goto error;
    }
 
-   /* callbacks need to be registered for gamepads to connect */
-   r = emscripten_set_gamepadconnected_callback(NULL, false,
-      rwebpad_gamepad_cb);
-
-   r = emscripten_set_gamepaddisconnected_callback(NULL, false,
-      rwebpad_gamepad_cb);
-
+   /* A controller held across a driver restart need not connect again. */
+   if (emscripten_sample_gamepad_data() == EMSCRIPTEN_RESULT_SUCCESS)
+   {
+      count = emscripten_get_num_gamepads();
+      for (i = 0; i < count && i < DEFAULT_MAX_PADS; i++)
+         if (emscripten_get_gamepad_status(i, &event) == EMSCRIPTEN_RESULT_SUCCESS
+               && event.connected)
+            rwebpad_gamepad_cb(EMSCRIPTEN_EVENT_GAMEPADCONNECTED, &event, token);
+   }
    return (void*)(-1);
+
+error:
+   rwebpad_generation++;
+   return NULL;
 }
 
 static const char *rwebpad_joypad_name(unsigned port)
 {
-   if (port >= DEFAULT_MAX_PADS || !rwebpad_joypad_data->live_pads[port])
+   if (!rwebpad_joypad_query_pad(port))
       return "";
-   return rwebpad_joypad_data->pads[port].id;
+   return rwebpad_slots[port].name;
+}
+
+/* The live pad on @port's view; NULL with none there */
+static const input_pad_view_t *rwebpad_joypad_view(unsigned port)
+{
+   if (!rwebpad_joypad_query_pad(port))
+      return NULL;
+   return &rwebpad_slots[port].view;
 }
 
 static int32_t rwebpad_joypad_button(unsigned port, uint16_t joykey)
 {
-   EmscriptenGamepadEvent gamepad_state;
-   if (port >= DEFAULT_MAX_PADS || !rwebpad_joypad_data->live_pads[port])
-      return 0;
-   gamepad_state = rwebpad_joypad_data->pads[port];
-   if (joykey < gamepad_state.numButtons)
-      return gamepad_state.digitalButton[joykey];
-   return 0;
+   const input_pad_view_t *v = rwebpad_joypad_view(port);
+   return v ? input_pad_view_button(v, joykey) : 0;
 }
 
 static void rwebpad_joypad_get_buttons(unsigned port, input_bits_t *state)
 {
-   EmscriptenGamepadEvent gamepad_state;
-   unsigned i;
-   if (port >= DEFAULT_MAX_PADS || !rwebpad_joypad_data->live_pads[port])
-   {
+   const input_pad_view_t *v = rwebpad_joypad_view(port);
+   if (v)
+      *state = v->buttons;
+   else
       BIT256_CLEAR_ALL_PTR(state);
-      return;
-   }
-   gamepad_state = rwebpad_joypad_data->pads[port];
-   for (i = 0; i < gamepad_state.numButtons; i++)
-   {
-      if (gamepad_state.digitalButton[i])
-         BIT256_SET_PTR(state, i);
-   }
-}
-
-static int16_t rwebpad_joypad_axis_state(
-      EmscriptenGamepadEvent *gamepad_state,
-      unsigned port, uint32_t joyaxis)
-{
-   if (AXIS_NEG_GET(joyaxis) < gamepad_state->numAxes)
-   {
-      int16_t val = CLAMPDOUBLE(
-            gamepad_state->axis[AXIS_NEG_GET(joyaxis)]) * 0x7FFF;
-      if (val < 0)
-         return val;
-   }
-   else if (AXIS_POS_GET(joyaxis) < gamepad_state->numAxes)
-   {
-      int16_t val = CLAMPDOUBLE(
-            gamepad_state->axis[AXIS_POS_GET(joyaxis)]) * 0x7FFF;
-      if (val > 0)
-         return val;
-   }
-   return 0;
 }
 
 static int16_t rwebpad_joypad_axis(unsigned port, uint32_t joyaxis)
 {
-   if (port >= DEFAULT_MAX_PADS || !rwebpad_joypad_data->live_pads[port])
+   int16_t val;
+   const input_pad_view_t *v = rwebpad_joypad_view(port);
+   if (!v)
       return 0;
-   return rwebpad_joypad_axis_state(&rwebpad_joypad_data->pads[port], port, joyaxis);
+   if (     AXIS_NEG_GET(joyaxis) < INPUT_PAD_VIEW_AXES
+         || AXIS_POS_GET(joyaxis) < INPUT_PAD_VIEW_AXES)
+      return input_pad_view_axis(v, joyaxis);
+   if (AXIS_NEG_GET(joyaxis) < 0xFFFF)
+   {
+      if (AXIS_NEG_GET(joyaxis) >= rwebpad_slots[port].axes)
+         return 0;
+      val = rwebpad_slots[port].axes_hi[AXIS_NEG_GET(joyaxis) - INPUT_PAD_VIEW_AXES];
+      return (val < 0) ? val : 0;
+   }
+   if (AXIS_POS_GET(joyaxis) >= rwebpad_slots[port].axes)
+      return 0;
+   val = rwebpad_slots[port].axes_hi[AXIS_POS_GET(joyaxis) - INPUT_PAD_VIEW_AXES];
+   return (val > 0) ? val : 0;
 }
 
 static int16_t rwebpad_joypad_state(
@@ -175,49 +216,39 @@ static int16_t rwebpad_joypad_state(
       unsigned port)
 {
    unsigned i;
-   EmscriptenGamepadEvent gamepad_state;
-   int16_t ret                          = 0;
-   uint16_t port_idx                    = joypad_info->joy_idx;
-   if (port_idx >= DEFAULT_MAX_PADS || !rwebpad_joypad_data->live_pads[port])
+   int16_t ret               = 0;
+   uint16_t port_idx         = joypad_info->joy_idx;
+   const input_pad_view_t *v = rwebpad_joypad_view(port_idx);
+   if (!v)
       return 0;
-   gamepad_state = rwebpad_joypad_data->pads[port];
    for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
    {
-      const uint64_t joykey  = joykeys[i];
-      const uint32_t joyaxis = joyaxes[i];
-      if (
-               (uint16_t)joykey != NO_BTN 
-            && (joykey < gamepad_state.numButtons)
-            && gamepad_state.digitalButton[(uint16_t)joykey]
-         )
-         ret |= ( 1 << i);
-      else if (joyaxis != AXIS_NONE &&
-            ((float)abs(rwebpad_joypad_axis_state(
-                  &gamepad_state, port_idx, joyaxis)) 
+      if (joykeys[i] != NO_BTN && input_pad_view_button(v, joykeys[i]))
+         ret |= (1 << i);
+      else if (joyaxes[i] != AXIS_NONE &&
+            ((float)abs(rwebpad_joypad_axis(port_idx, joyaxes[i]))
              / 0x8000) > joypad_info->axis_threshold)
          ret |= (1 << i);
    }
-
    return ret;
 }
 
 static void rwebpad_joypad_update_rumble(unsigned port)
 {
-   bool rumble_old_state = rwebpad_joypad_data->rumble[port].strong || rwebpad_joypad_data->rumble[port].weak;
-   bool rumble_new_state = rwebpad_joypad_data->rumble[port].pending_strong || rwebpad_joypad_data->rumble[port].pending_weak;
-   rwebpad_joypad_data->rumble[port].strong = rwebpad_joypad_data->rumble[port].pending_strong;
-   rwebpad_joypad_data->rumble[port].weak   = rwebpad_joypad_data->rumble[port].pending_weak;
+   struct rwebpad_joypad_rumble_state *rumble = &rwebpad_slots[port].rumble;
 
-   if (rumble_new_state)
+   if (rumble->pending_strong || rumble->pending_weak)
    {
+      rumble->active = true;
       EM_ASM({
          try {
             JSEvents?.lastGamepadState?.[$0]?.vibrationActuator?.playEffect?.("dual-rumble", {"startDelay": 0, "duration": 200, "strongMagnitude": $1 / 65535, "weakMagnitude": $2 / 65535});
          } catch (e) {}
-      }, port, rwebpad_joypad_data->rumble[port].strong, rwebpad_joypad_data->rumble[port].weak);
+      }, port, rumble->pending_strong, rumble->pending_weak);
    }
-   else if (rumble_old_state && !rumble_new_state)
+   else if (rumble->active)
    {
+      rumble->active = false;
       EM_ASM({
          try {
             JSEvents?.lastGamepadState?.[$0]?.vibrationActuator?.reset?.();
@@ -228,39 +259,39 @@ static void rwebpad_joypad_update_rumble(unsigned port)
 
 static void rwebpad_joypad_do_poll(void *data)
 {
-   unsigned port;
-   emscripten_sample_gamepad_data();
-   for (port = 0; port < DEFAULT_MAX_PADS; port++)
+   uint32_t active;
+   EmscriptenGamepadEvent event;
+   if (emscripten_sample_gamepad_data() != EMSCRIPTEN_RESULT_SUCCESS)
+      return;
+   for (active = rwebpad_live; active; active &= active - 1)
    {
-      if (!rwebpad_joypad_data->live_pads[port])
-         continue;
-      emscripten_get_gamepad_status(port, &rwebpad_joypad_data->pads[port]);
+      unsigned port = (unsigned)compat_ctz(active);
+      if (emscripten_get_gamepad_status(port, &event) == EMSCRIPTEN_RESULT_SUCCESS)
+         rwebpad_joypad_make_view(&rwebpad_slots[port], &event);
       rwebpad_joypad_update_rumble(port);
    }
 }
 
 static void rwebpad_joypad_poll(void)
 {
-   platform_emscripten_run_on_browser_thread_sync(rwebpad_joypad_do_poll, NULL);
-}
-
-static bool rwebpad_joypad_query_pad(unsigned port)
-{
-   return rwebpad_joypad_data->live_pads[port];
+   /* Connection callbacks run on the registering thread even when
+    * there is no pad to sample on the browser thread. */
+   if (rwebpad_live)
+      platform_emscripten_run_on_browser_thread_sync(rwebpad_joypad_do_poll, NULL);
 }
 
 static bool rwebpad_joypad_set_rumble(unsigned port, enum retro_rumble_effect effect, uint16_t strength)
 {
-   if (port >= DEFAULT_MAX_PADS || !rwebpad_joypad_data->live_pads[port])
+   if (!rwebpad_joypad_query_pad(port))
       return false;
 
    switch (effect)
    {
       case RETRO_RUMBLE_STRONG:
-         rwebpad_joypad_data->rumble[port].pending_strong = strength;
+         rwebpad_slots[port].rumble.pending_strong = strength;
          break;
       case RETRO_RUMBLE_WEAK:
-         rwebpad_joypad_data->rumble[port].pending_weak = strength;
+         rwebpad_slots[port].rumble.pending_weak = strength;
          break;
       default:
          return false;
@@ -269,7 +300,16 @@ static bool rwebpad_joypad_set_rumble(unsigned port, enum retro_rumble_effect ef
    return true;
 }
 
-static void rwebpad_joypad_destroy(void) { }
+static void rwebpad_joypad_destroy(void)
+{
+   if (!(rwebpad_generation & 1))
+      return;
+   rwebpad_generation++;
+   emscripten_set_gamepadconnected_callback(NULL, false, NULL);
+   emscripten_set_gamepaddisconnected_callback(NULL, false, NULL);
+   rwebpad_live = 0;
+   memset(rwebpad_slots, 0, sizeof(rwebpad_slots));
+}
 
 input_device_driver_t rwebpad_joypad = {
    rwebpad_joypad_init,
@@ -286,4 +326,9 @@ input_device_driver_t rwebpad_joypad = {
    NULL, /* get_sensor_input */
    rwebpad_joypad_name,
    "rwebpad",
+   NULL, /* get_bt_host */
+   NULL, /* set_bt_host */
+   NULL, /* survives_video */
+   NULL, /* set_player */
+   rwebpad_joypad_view
 };

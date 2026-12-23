@@ -46,27 +46,15 @@ jobs:
       with:
         java-version: '25'
         distribution: 'temurin'
-        cache: 'gradle'
 
     - name: Compile RA
       run: |
         cd pkg/android/phoenix
-        # A repository that answers with a server error is retried with
-        # a backoff (2 s doubling, six tries) before Gradle gives up on
-        # it for the rest of the build. A build that still fails to fetch
-        # a dependency is run again, keeping what it already fetched and
-        # built; any other failure fails the step at once.
-        set -o pipefail
-        for i in 1 2 3; do
-          ./gradlew assembleDebug \
-            -Dorg.gradle.internal.repository.max.tentatives=6 \
-            -Dorg.gradle.internal.repository.initial.backoff=2000 \
-            2>&1 | tee gradle.log && break
-          grep -qE 'Could not (resolve|GET|HEAD|download)' gradle.log \
-            && [ $i != 3 ] || exit 1
-          echo "dependency fetch failed (attempt $i); retrying in 30s"
-          sleep 30
-        done
+        # The runner's own SDK, NDK and build tools, no Gradle and no
+        # Maven: nothing is downloaded, so nothing is rate limited.
+        # build_apk.py reads build.gradle and the manifests and builds
+        # every flavor that takes no Maven artifact.
+        python3 build_apk.py
         find . -iname "*.apk" -exec ls -l "{}" \;
 
     - name: Verify 64-bit APK alignment
@@ -106,12 +94,16 @@ jobs:
           set -eu
           bin="$MEDIA_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           unity="$RUNNER_TEMP/android-record-unity.c"
-          : > "$unity"
-          for source in gfx/common/mediacodec_inventory.c record/record_mediacodec_encoder.c \
-              record/record_mux_mediacodec.c record/record_mediacodec_worker.c \
-              record/record_mediacodec_surface.c record/record_android_capture_images.c \
-              record/record_android_capture_submit.c record/record_android_capture_gl.c \
-              record/record_android_capture_draw.c record/record_mediacodec_gpu_worker.c \
+          # The unity takes the pieces of record_android_capture.c and
+          # record_mediacodec.c it took as files before they were joined.
+          printf '%s\n' '#define RECORD_ANDROID_CAPTURE_ONLY' '#define RECORD_ANDROID_CAPTURE_WITH_IMAGES' \
+            '#define RECORD_ANDROID_CAPTURE_WITH_SUBMIT' '#define RECORD_ANDROID_CAPTURE_WITH_GL' \
+            '#define RECORD_ANDROID_CAPTURE_WITH_DRAW' \
+            '#define RECORD_MEDIACODEC_ONLY' '#define RECORD_MEDIACODEC_WITH_ENCODER' \
+            '#define RECORD_MEDIACODEC_WITH_WORKER' '#define RECORD_MEDIACODEC_WITH_SURFACE' \
+            '#define RECORD_MEDIACODEC_WITH_GPU_WORKER' > "$unity"
+          for source in gfx/common/mediacodec_inventory.c record/record_mediacodec.c \
+              record/record_mux_mediacodec.c record/record_android_capture.c \
               record/record_mediacodec_file.c record/record_gpu_queue.c \
               record/record_audio_queue.c libretro-common/queues/retro_spsc.c; do
             printf '#include "%s/%s"\n' "$PWD" "$source" >> "$unity"
@@ -123,7 +115,7 @@ jobs:
                 if [ "$offset" = 64 ]; then extra="-D_FILE_OFFSET_BITS=64"; fi
                 CC="$bin/$target$api-clang $extra" python3 libretro-common/samples/formats/vp9/check_stack.py
                 "$bin/$target$api-clang" $extra -O1 -std=c89 -pedantic -Wall -Wextra -Werror \
-                  -Wno-long-long -Wno-c99-extensions -Wframe-larger-than=2048 \
+                  -Wno-long-long -Wno-c99-extensions -Wno-c11-extensions -Wframe-larger-than=2048 \
                   -DHAVE_THREADS -DHAVE_DYLIB -Ilibretro-common/include -Igfx/include \
                   -c "$unity" -o "$RUNNER_TEMP/record-$target-$api-$offset.o"
                 if "$bin/llvm-nm" -u "$RUNNER_TEMP/record-$target-$api-$offset.o" | \
@@ -132,11 +124,9 @@ jobs:
                   exit 1
                 fi
                 for source in android_image_queue android_image_ndk mediacodec_session android_frame \
-                    mediacodec_color mediacodec_frame_export vulkan_android_device \
-                    vulkan_android_image vulkan_android_pipeline vulkan_android_sync \
-                    vulkan_android_submit vulkan_android_cache_entry vulkan_android_cache vulkan_android_queue; do
+                    mediacodec_color mediacodec_frame_export vulkan_android vulkan_android_queue; do
                   "$bin/$target$api-clang" $extra -O1 -std=c89 -pedantic -Wall -Wextra -Werror \
-                    -Wno-long-long -Wno-c99-extensions -Wframe-larger-than=2048 \
+                    -Wno-long-long -Wno-c99-extensions -Wno-c11-extensions -Wframe-larger-than=2048 \
                     -DHAVE_THREADS -DHAVE_DYLIB -Ilibretro-common/include -Igfx/include \
                     -c "gfx/common/$source.c" -o "$RUNNER_TEMP/$source-$target-$api-$offset.o"
                 done

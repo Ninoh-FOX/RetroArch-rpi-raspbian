@@ -42,6 +42,7 @@
 #include "../gfx/gfx_animation.h"
 #include "../gfx/gfx_display.h"
 #include "../gfx/gfx_thumbnail.h"
+#include "../camera/camera_driver.h"
 #include "../gfx/font_driver.h"
 #include "../performance_counters.h"
 
@@ -55,6 +56,35 @@ RETRO_BEGIN_DECLS
 #ifndef MAX_CHEAT_COUNTERS
 #define MAX_CHEAT_COUNTERS 6000
 #endif
+
+/* Only shorten rendered file labels. The original path and the user's
+ * extension visibility policy stay with the entry resolver. */
+static INLINE bool menu_entry_is_filename(unsigned type)
+{
+   return type == FILE_TYPE_PLAIN || type == FILE_TYPE_CARCHIVE
+       || type == FILE_TYPE_IN_CARCHIVE || type == FILE_TYPE_IMAGE
+       || type == FILE_TYPE_IMAGEVIEWER || type == FILE_TYPE_MOVIE
+       || type == FILE_TYPE_MUSIC;
+}
+
+/* Drivers that hide all browser badges can skip the value request.
+ * Size and date metadata use the same callbacks and must stay enabled. */
+static INLINE bool menu_entry_has_browser_badge(const menu_rows_t *list, size_t i)
+{
+   const struct menu_row *item;
+   const menu_file_list_cbs_t *cbs;
+   if (!list->browser_sortable && !list->browser_preview)
+      return false;
+   item = &list->list[i];
+   if (item->type == FILE_TYPE_PARENT_DIRECTORY)
+   {
+      unsigned width;
+      return menu_cbs_get_file_badge(item, &width) != NULL;
+   }
+   cbs  = (const menu_file_list_cbs_t*)item->actiondata;
+   return cbs && !cbs->setting && !cbs->file_unit
+         && (menu_entry_is_filename(item->type) || item->type == FILE_TYPE_DIRECTORY);
+}
 
 #define SCROLL_INDEX_SIZE          (2 * (26 + 2) + 1)
 
@@ -78,7 +108,31 @@ RETRO_BEGIN_DECLS
 #define MENU_LIST_GET_STACK_SIZE(list, idx) ((list)->menu_stack[(idx)]->size)
 
 #define MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, idx) ((menu_st->entries.list) ? MENU_LIST_GET_SELECTION(menu_st->entries.list, (unsigned)idx) : NULL)
+/* Or'd into the selection handed to update_savestate_thumbnail_path:
+ * reload the thumbnail even when its path is unchanged, as after the
+ * state under it was saved again or deleted. A list holds nowhere
+ * near this many rows. */
+#define MENU_SAVESTATE_THUMBNAIL_FORCE_RELOAD 0x80000000u
+
 #define MENU_ENTRIES_NEEDS_REFRESH(menu_st) (!((menu_st->flags & MENU_ST_FLAG_ENTRIES_NONBLOCKING_REFRESH) || !(menu_st->flags & MENU_ST_FLAG_ENTRIES_NEED_REFRESH)))
+
+/* How long a press marks a controller's rows */
+#define MENU_PAD_PRESSED_HOLD_US 1000000
+
+/* Whether a press on the controller in @slot marks its rows now */
+/* menu_state.frame_work: what a frame has to do beyond drawing */
+enum menu_frame_work
+{
+   /* a deferred playlist read (playlist_init_cached_deferred()) */
+   MENU_FRAME_WORK_PLAYLIST = (1 << 0),
+   /* presses to look for: two connected controllers show one name,
+    * or did at the last frame */
+   MENU_FRAME_WORK_PAD_FIND = (1 << 1),
+   MENU_FRAME_WORK_PYROWAVE = (1 << 2)
+};
+
+#define MENU_PAD_MARKED(menu_st, slot) ((slot) < MAX_INPUT_DEVICES \
+      && (((menu_st)->pads_marked >> (slot)) & 1))
 
 #define MENU_SETTINGS_CORE_INFO_NONE             0xffff
 #define MENU_SETTINGS_CORE_OPTION_NONE           0xffff
@@ -110,6 +164,7 @@ enum menu_settings_type
    MENU_SETTING_DROPDOWN_ITEM_RESOLUTION,
    MENU_SETTING_DROPDOWN_ITEM_CRT_SUPER_RESOLUTION,
    MENU_SETTING_DROPDOWN_ITEM_HEADSET_REFRESH_RATE,
+   MENU_SETTING_DROPDOWN_ITEM_VIDEO_SCREEN_SHADER,
    MENU_SETTING_DROPDOWN_ITEM_VIDEO_SHADER_PARAM,
    MENU_SETTING_DROPDOWN_ITEM_VIDEO_SHADER_PRESET_PARAM,
    MENU_SETTING_DROPDOWN_ITEM_VIDEO_SHADER_NUM_PASS,
@@ -118,6 +173,9 @@ enum menu_settings_type
    MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_RIGHT_THUMBNAIL_MODE,
    MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_LEFT_THUMBNAIL_MODE,
    MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_SORT_MODE,
+   MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_SORT,
+   MENU_SETTING_DROPDOWN_ITEM_PLAYLIST_VIEW_GROUP,
+
    MENU_SETTING_DROPDOWN_ITEM_SCAN_METHOD,
    MENU_SETTING_DROPDOWN_ITEM_SCAN_USE_DB,
    MENU_SETTING_DROPDOWN_ITEM_SCAN_DB_SELECT,
@@ -128,6 +186,8 @@ enum menu_settings_type
    MENU_SETTING_DROPDOWN_ITEM_INPUT_DEVICE_TYPE,
    MENU_SETTING_DROPDOWN_ITEM_INPUT_DEVICE_INDEX,
    MENU_SETTING_DROPDOWN_ITEM_INPUT_SELECT_RESERVED_DEVICE,
+   MENU_SETTING_DROPDOWN_ITEM_INPUT_PLAYS_AS,
+   MENU_SETTING_DROPDOWN_ITEM_INPUT_PLAYS_AS_ADD,
 #ifdef ANDROID
     MENU_SETTING_DROPDOWN_ITEM_INPUT_SELECT_PHYSICAL_KEYBOARD,
 #endif
@@ -179,8 +239,12 @@ enum menu_settings_type
    MENU_SETTING_ACTION_RESET,
    MENU_SETTING_ACTION_CORE_LOCK,
    MENU_SETTING_ACTION_CORE_SET_STANDALONE_EXEMPT,
+   MENU_SETTING_ACTION_CORE_SIGNATURE_CHECK,
+   MENU_SETTING_ACTION_CORE_TRUST,
    MENU_SETTING_ACTION_CORE_DELETE,
    MENU_SETTING_ACTION_FAVORITES_DIR, /* "Start Directory" */
+   MENU_SETTING_ACTION_CHEAT_USER_DIR,
+   MENU_SETTING_ACTION_CHEAT_DOWNLOADED_DIR,
    MENU_SETTING_STRING_OPTIONS,
    MENU_SETTING_GROUP,
    MENU_SETTING_SUBGROUP,
@@ -213,6 +277,8 @@ enum menu_settings_type
    MENU_SETTINGS_SHADER_PASS_FILTER_LAST = MENU_SETTINGS_SHADER_PASS_FILTER_0  + (GFX_MAX_SHADERS - 1),
    MENU_SETTINGS_SHADER_PASS_SCALE_0,
    MENU_SETTINGS_SHADER_PASS_SCALE_LAST = MENU_SETTINGS_SHADER_PASS_SCALE_0  + (GFX_MAX_SHADERS - 1),
+   MENU_SETTINGS_SHADER_PASS_SIMULATED_RES_0,
+   MENU_SETTINGS_SHADER_PASS_SIMULATED_RES_LAST = MENU_SETTINGS_SHADER_PASS_SIMULATED_RES_0 + (GFX_MAX_SHADERS - 1),
 
    MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_INDEX,
    MENU_SETTINGS_CORE_DISK_OPTIONS_DISK_IMAGE_APPEND,
@@ -254,17 +320,29 @@ enum menu_settings_type
    MENU_SETTINGS_INPUT_ANALOG_DPAD_MODE,
    MENU_SETTINGS_INPUT_INPUT_REMAP_PORT,
    MENU_SETTINGS_INPUT_BEGIN,
-   MENU_SETTINGS_INPUT_END = MENU_SETTINGS_INPUT_BEGIN + RARCH_CUSTOM_BIND_LIST_END + 7,
+   /* Begin+ count needs to synced with setting_append_list_input_player_options() header items */
+   MENU_SETTINGS_INPUT_BINDS_BEGIN = MENU_SETTINGS_INPUT_BEGIN + 13,
+   MENU_SETTINGS_INPUT_END = MENU_SETTINGS_INPUT_BINDS_BEGIN + RARCH_CUSTOM_BIND_LIST_END,
    MENU_SETTINGS_INPUT_DESC_BEGIN,
    MENU_SETTINGS_INPUT_DESC_END = MENU_SETTINGS_INPUT_DESC_BEGIN + (RARCH_ANALOG_BIND_LIST_END * MAX_USERS),
    MENU_SETTINGS_INPUT_DESC_KBD_BEGIN,
    MENU_SETTINGS_INPUT_DESC_KBD_END = MENU_SETTINGS_INPUT_DESC_KBD_BEGIN + (RARCH_MAX_KEYS * MAX_USERS),
    MENU_SETTINGS_REMAPPING_PORT_BEGIN,
    MENU_SETTINGS_REMAPPING_PORT_END = MENU_SETTINGS_REMAPPING_PORT_BEGIN + (MAX_USERS),
+   /* Settings > Input > Controllers: a connected controller by its
+    * slot, then from MAX_INPUT_DEVICES the Plays As entry of one that
+    * is gone */
+   MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN,
+   MENU_SETTINGS_INPUT_PLAYS_AS_END = MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN + (MAX_INPUT_DEVICES + MAX_USERS),
 
    MENU_SETTINGS_SUBSYSTEM_LOAD,
    MENU_SETTINGS_SUBSYSTEM_ADD,
    MENU_SETTINGS_SUBSYSTEM_LAST = MENU_SETTINGS_SUBSYSTEM_ADD + RARCH_MAX_SUBSYSTEMS,
+   MENU_SETTINGS_SESSION_CORE,
+   MENU_SETTINGS_SESSION_CLEAR,
+   MENU_SETTINGS_SESSION_START,
+   MENU_SETTINGS_SESSION_SLOT_BASE,
+   MENU_SETTINGS_SESSION_SLOT_LAST = MENU_SETTINGS_SESSION_SLOT_BASE + (4 - 1),
    MENU_SETTINGS_CHEAT_MATCH,
 
    MENU_SET_SCREEN_BRIGHTNESS,
@@ -331,9 +409,9 @@ enum menu_settings_type
 
 struct menu_list
 {
-   file_list_t **menu_stack;
+   menu_rows_t **menu_stack;
    size_t menu_stack_size;
-   file_list_t **selection_buf;
+   menu_rows_t **selection_buf;
    size_t selection_buf_size;
 };
 
@@ -344,6 +422,13 @@ typedef struct menu_ctx_load_image
    void *data;
    enum menu_image_type type;
 } menu_ctx_load_image_t;
+
+enum menu_thumbnail_refresh_reason
+{
+   MENU_THUMBNAIL_REFRESH_CONTENT,
+   MENU_THUMBNAIL_REFRESH_TYPE,
+   MENU_THUMBNAIL_REFRESH_ICON
+};
 
 typedef struct menu_ctx_driver
 {
@@ -387,18 +472,18 @@ typedef struct menu_ctx_driver
    /* Initializes a new menu list. */
    bool  (*lists_init)(void*);
    void  (*list_insert)(void *userdata,
-         file_list_t *list, const char *, const char *, const char *, size_t,
+         menu_rows_t *list, const char *, const char *, const char *, size_t,
          unsigned);
    int   (*list_prepend)(void *userdata,
-         file_list_t *list, const char *, const char *, size_t);
-   void  (*list_free)(file_list_t *list, size_t, size_t);
-   void  (*list_clear)(file_list_t *list);
+         menu_rows_t *list, const char *, const char *, size_t);
+   void  (*list_free)(menu_rows_t *list, size_t, size_t);
+   void  (*list_clear)(menu_rows_t *list);
    void  (*list_cache)(void *data, enum menu_list_type, unsigned);
    int   (*list_push)(void *data, void *userdata, menu_displaylist_info_t*, unsigned);
    size_t(*list_get_selection)(void *data);
    size_t(*list_get_size)(void *data, enum menu_list_type type);
    void *(*list_get_entry)(void *data, enum menu_list_type type, unsigned i);
-   void  (*list_set_selection)(void *data, file_list_t *list);
+   void  (*list_set_selection)(void *data, menu_rows_t *list);
    int   (*bind_init)(menu_file_list_cbs_t *cbs,
          const char *path, const char *label, unsigned type, size_t idx);
    /* Load an image for use by the menu driver */
@@ -407,7 +492,8 @@ typedef struct menu_ctx_driver
    int (*environ_cb)(enum menu_environ_cb type, void *data, void *userdata);
    void (*update_thumbnail_path)(void *data, unsigned i, char pos);
    void (*update_thumbnail_image)(void *data);
-   void (*refresh_thumbnail_image)(void *data, size_t i);
+   void (*refresh_thumbnail_image)(void *data, size_t i,
+         enum menu_thumbnail_refresh_reason reason);
    void (*set_thumbnail_content)(void *data, const char *s);
    int  (*osk_ptr_at_pos)(void *data, int x, int y, unsigned dims);
    bool (*osk_pointer_over_textbox)(void *data, int x, int y, unsigned dims);
@@ -440,6 +526,14 @@ typedef struct
 
    char *core_buf;
    size_t core_len;
+   /* The Content Downloader's directory index, kept apart from core_buf
+    * so backing out of a category rebuilds it without a new fetch. */
+   char *core_dirs_buf;
+   size_t core_dirs_len;
+   /* The newest fetch into each of the two: an older one that lands
+    * after it is dropped rather than overwriting the newer list. */
+   const void *core_buf_transfer;
+   const void *core_dirs_buf_transfer;
 
    /* This is used for storing intermediary variables
     * that get used later on during menu actions -
@@ -477,6 +571,9 @@ typedef struct
    } last_start_content;
 
    char menu_state_msg[MENU_LABEL_MAX_LENGTH];
+   /* A string that outlives the iteration (msg_hash's) shown in place
+    * of menu_state_msg without copying it there; NULL for the buffer */
+   const char *menu_state_text;
    /* Scratchpad variables. These are used for instance
     * by the filebrowser when having to store intermediary
     * paths (subdirs/previous dirs/current dir/path, etc).
@@ -488,14 +585,26 @@ typedef struct
    char filebrowser_label[NAME_MAX_LENGTH];
    char detect_content_path[PATH_MAX_LENGTH];
 
-   /* The Content Downloader directory the user last stepped into. */
-   char core_content_dir[NAME_MAX_LENGTH];
-
    /* A playlist entry was run from its Load State list: the content
     * load starts at state_slot_run (-1 for Auto). Consumed by the
     * load it was pushed with, which may run frames later. */
    bool state_slot_run_pending;
+
+   /* The Controllers row to put the cursor back on: a controller's
+    * row type less MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN, and one, or
+    * PLAYS_AS_ROW_HEADSET for Headset Controls (menu_displaylist.c);
+    * 0 for none. */
+   unsigned plays_as_row;
+   /* Port N Controls > Controllers as last made, N and the index of
+    * its first link, while no other list was made since; N is 0 for
+    * none. */
+   unsigned plays_as_page;
+   unsigned plays_as_rows;
 } menu_handle_t;
+
+/* The text the menu's message box shows */
+#define MENU_STATE_TEXT(menu) ((menu)->menu_state_text \
+      ? (menu)->menu_state_text : (menu)->menu_state_msg)
 
 struct menu_state
 {
@@ -509,16 +618,39 @@ struct menu_state
     * time the button was held. */
    retro_time_t input_time_us;
    retro_time_t input_last_time_us;
+   /* The user sends input through a physical pad slot. Profile zero
+    * means no poll yet, otherwise the last classified slot plus one. */
+   unsigned legend_port;
+   unsigned legend_pad;
+   unsigned legend_profile;
+   unsigned legend_family;
+   unsigned legend_generation;
+   uint32_t legend_held[MAX_USERS]; /* pad below, mapped keys above */
+   uint16_t legend_keys;
+   uint16_t legend_sticks[MAX_USERS];
+#ifdef HAVE_OVERLAY
+   uint8_t overlay_clip_keys, overlay_clip_held;
+#endif
+   bool legend_keyboard;
+   bool legend_pointer;
    menu_input_t input_state;               /* retro_time_t alignment */
 
    /* How long a held direction has been repeating, in real time: held
     * Left/Right on a number speeds up by it. Set by menu_event(). */
    retro_time_t action_press_time;
 
+   /* When each controller slot last had a button pressed while a list
+    * of the controllers was shown and two connected ones shared a
+    * name; 0 for not since */
+   retro_time_t pad_pressed_us[MAX_INPUT_DEVICES];
+
    struct menu_bind_state input_binds;     /* uint64_t alignment */
 
    gfx_thumbnail_path_data_t *thumbnail_path_data;
    menu_handle_t *driver_data;
+#if defined(HAVE_THREADS) && defined(HAVE_LANGEXTRA) && (defined(HAVE_RGUI) || defined(HAVE_PIX16))
+   struct bitmapfont_preload *han_preload;
+#endif
    void *userdata;
    const menu_ctx_driver_t *driver_ctx;
    const char **input_dialog_keyboard_buffer;
@@ -530,6 +662,7 @@ struct menu_state
       size_t begin;
    } entries;
    size_t   selection_ptr;
+   size_t   external_image_row; /* One-based selection for the open pasted/dropped image. */
    size_t   contentless_core_ptr;
 
    /* Quick jumping indices with L/R.
@@ -549,6 +682,12 @@ struct menu_state
    /* unsigned alignment */
    unsigned input_dialog_kb_idx;
    unsigned video_screen_selected;
+   /* The slots whose rows read "Pressed", a bit each */
+   uint32_t pads_marked;
+   /* Each slot's buttons and hats down at the last scan, folded */
+   uint32_t pad_down[MAX_INPUT_DEVICES];
+   /* The slots whose axes' rest is in pad_axis_rest, a bit each */
+   uint32_t pad_rest_known;
    menu_dialog_t dialog_st;
    enum menu_input_dialog_kb_text_type input_dialog_kb_text_type;
 #ifdef HAVE_RUNAHEAD
@@ -557,6 +696,12 @@ struct menu_state
 
    /* int16_t alignment */
    menu_input_pointer_hw_state_t input_pointer_hw_state;
+   /* Where each slot's axes were as the scan began: a trigger rests at
+    * one end, a stick in the middle */
+   int16_t pad_axis_rest[MAX_INPUT_DEVICES][INPUT_PAD_VIEW_AXES];
+   /* Each slot's axes half their range off that rest at the last scan,
+    * a bit each */
+   uint16_t pad_axis_off[MAX_INPUT_DEVICES];
 
    uint16_t flags;
 #ifdef HAVE_OVERLAY
@@ -567,12 +712,6 @@ struct menu_state
     * the entry with a label matching 'pending_selection' will
     * be selected automatically */
    char pending_selection[PATH_MAX_LENGTH];
-   /* Filled with current content path when a core calls
-    * RETRO_ENVIRONMENT_SHUTDOWN. Value is required in
-    * generic_menu_entry_action(), and must be cached
-    * since RETRO_ENVIRONMENT_SHUTDOWN will cause
-    * RARCH_PATH_CONTENT to be cleared */
-   char pending_env_shutdown_content_path[PATH_MAX_LENGTH];
    /* Path of a configuration file whose load has been deferred
     * (see MENU_ST_FLAG_PENDING_CONFIG_REPLACE). The actual
     * config_replace() is performed from runloop_check_state(),
@@ -581,7 +720,6 @@ struct menu_state
 
 #ifdef HAVE_MENU
    char input_dialog_kb_label_setting[256];
-   char input_dialog_kb_label[256];
 
    /* The on-screen keyboard, which is the menu's widget: what its keys
     * show, where its cursor is, and which page of keys is up. What it
@@ -598,6 +736,19 @@ struct menu_state
     * that frame at 4312 where this tree allows four thousand. One is
     * looked at a time, on the thread that iterates. */
    menu_entry_t iterate_entry;
+
+   /* A list of the controllers is shown and two connected ones show one
+    * name: Ozone's footer says a press finds one */
+   bool pad_find_hint;
+   /* The list on screen lists the controllers: kept while two of them
+    * show one name (menu_driver_pads_list_made()) */
+   bool pads_listed;
+   /* enum menu_frame_work: a frame with none tests this alone */
+   uint8_t frame_work;
+   /* enum menu_timedate_date_order of the host's zone, taken on the main
+    * thread when the menu opens and when Lakka's zone changes */
+   uint8_t timedate_zone_order;
+
 };
 
 typedef struct menu_content_ctx_defer_info
@@ -661,6 +812,15 @@ typedef struct
 } contentless_core_info_entry_t;
 
 #if defined(HAVE_LIBRETRODB)
+/* Stop at the next database value separator or the terminating NUL.
+ * Explore and the database detail screen use the same delimiter. */
+static INLINE const char *menu_database_value_end(const char *s)
+{
+   while (*s && !(*s == ' ' && s[1] == '/' && s[2] == ' '))
+      s++;
+   return s;
+}
+
 explore_state_t *menu_explore_build_list(const char *directory_playlist,
       const char *directory_database);
 
@@ -674,6 +834,10 @@ explore_state_t *menu_explore_build_list(const char *directory_playlist,
 typedef struct explore_build explore_build_t;
 explore_build_t *menu_explore_build_begin(const char *directory_playlist,
       const char *directory_database);
+/* As above, but the caller keeps both paths alive and unchanged
+ * until menu_explore_build_end() or menu_explore_build_abort(). */
+explore_build_t *menu_explore_build_begin_borrowed(const char *directory_playlist,
+      const char *directory_database);
 int menu_explore_build_step(explore_build_t *b,
       bool (*within)(void*), void *ud);
 explore_state_t *menu_explore_build_end(explore_build_t *b);
@@ -686,9 +850,10 @@ size_t menu_explore_state_entry_count(const explore_state_t *state);
 uintptr_t menu_explore_get_entry_icon(unsigned type);
 ssize_t menu_explore_get_entry_playlist_index(unsigned type,
       playlist_t **playlist, const struct playlist_entry **entry,
-      file_list_t *list, size_t *list_pos, size_t *list_size);
+      menu_rows_t *list, size_t *list_pos, size_t *list_size);
 ssize_t menu_explore_set_playlist_thumbnail(unsigned type,
       gfx_thumbnail_path_data_t *thumbnail_path_data); /* returns list index */
+void menu_explore_push_thumbnail_match(playlist_t *playlist);
 bool menu_explore_is_content_list(void);
 void menu_explore_context_init(void);
 void menu_explore_context_deinit(void);
@@ -699,11 +864,18 @@ void menu_explore_set_state(explore_state_t *state);
 
 const char *menu_driver_ident(void);
 
+/* Two connected controllers came to show one name, or no longer do. */
+void menu_driver_pads_alike_changed(void);
+
+/* A list was made for the screen: tested as one load while every
+ * connected controller shows a name of its own */
+void menu_driver_pads_list_made(void);
+
 bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data);
 
 void menu_driver_frame(bool menu_is_alive, video_frame_info_t *video_info);
 
-int menu_driver_deferred_push_content_list(file_list_t *list);
+int menu_driver_deferred_push_content_list(menu_rows_t *list);
 
 bool menu_driver_init(bool video_is_threaded);
 
@@ -713,9 +885,35 @@ void menu_driver_context_rebuild(void);
 
 retro_time_t menu_driver_get_current_time(void);
 
-size_t menu_display_timedate(gfx_display_ctx_datetime_t *datetime, char *s, size_t len);
+/* The clock in @style with @separator, rebuilt once a second or when
+ * either changes. Returns the string, valid until the next call; its
+ * length goes in @len and in @gen a number, never zero, that moves only
+ * when the text does, either one when not NULL. Drawing thread only. */
+const char *menu_display_timedate(unsigned style, unsigned separator,
+      size_t *len, unsigned *gen);
+
+void menu_get_powerstate(gfx_display_ctx_powerstate_t *powerstate);
 
 size_t menu_display_powerstate(gfx_display_ctx_powerstate_t *powerstate, char *s, size_t len);
+
+/* The cap for a menu wallpaper, which is drawn over the whole window:
+ * the display's size (gfx_thumbnail_downscale_cap), so a wallpaper
+ * larger than the display is decoded straight to it - less memory to
+ * decode, a smaller texture, and one good reduction rather than the
+ * GPU minifying it every frame.  0 under RGUI, which crops the image
+ * as it is. */
+unsigned menu_display_wallpaper_cap(void);
+
+/* gfx_surface_submit_file for a wallpaper: decoded at
+ * menu_display_wallpaper_cap, straight to that size where the decoder
+ * can.  Here rather than in gfx_surface.c, which builds without the
+ * scaler.  Main thread. */
+/* The struct by its tag: gfx_surface.h is not included here, as Qt's
+ * 'slots' keyword would meet its fields in every C++ file that includes
+ * this header */
+struct gfx_surface;
+bool menu_display_submit_wallpaper_file(struct gfx_surface *s,
+      const char *path, bool supports_rgba);
 
 void menu_display_handle_wallpaper_upload(retro_task_t *task,
       void *task_data,
@@ -731,9 +929,574 @@ void menu_contentless_cores_get_info(const char *core_id,
       const contentless_core_info_entry_t **info);
 void menu_contentless_cores_flush_runtime(void);
 
-/* Returns true if search filter is enabled
- * for the specified menu list */
+enum menu_meter_style
+{
+   MENU_METER_THUMB,
+   MENU_METER_LINE,
+   MENU_METER_SEGMENTS,
+   MENU_METER_PALETTE
+};
+
+enum menu_grid_style
+{
+   MENU_GRID_MATERIAL,
+   MENU_GRID_OZONE,
+   MENU_GRID_XMB,
+   MENU_GRID_PIX16,
+   MENU_GRID_RGUI
+};
+
+typedef void (*menu_grid_rect_t)(void *, unsigned, int, int, unsigned, unsigned, uint32_t);
+typedef void (*menu_grid_span_t)(void *, unsigned, int, int, unsigned, uint32_t);
+typedef void (*menu_grid_label_t)(void *, unsigned, int, int, int, const char *, uint32_t);
+bool menu_grid_open(unsigned *draft);
+bool menu_grid_captures_pointer(void);
+bool menu_settings_take_redraw(void);
+void menu_picker_tracks_clear(void);
+void menu_picker_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, int marker, int thumb);
+bool menu_picker_set_channel(unsigned row, unsigned value);
+#ifdef HAVE_OVERLAY
+bool menu_overlay_canvas_open(unsigned *selection);
+bool menu_overlay_canvas_key(bool down, unsigned code, bool command);
+#endif
+void menu_grid_draw(void *ctx, unsigned dims, enum menu_grid_style style, menu_grid_rect_t rect, menu_grid_label_t label, menu_grid_span_t blend);
+void menu_grid_gpu(gfx_display_t *disp, void *userdata, unsigned dims, enum menu_grid_style style, font_data_t *font);
+
+/* Opaque ARGB for the selected color or an adjacent palette swatch. */
+uint32_t menu_picker_neighbor(int delta);
+uint32_t menu_setting_color_preview(const menu_entry_t *entry);
+/* Plain choices have no preview ID but share the same saved marker. */
+static INLINE bool menu_entry_is_dropdown(const menu_entry_t *entry)
+{
+   return entry->type >= MENU_SETTING_DROPDOWN_ITEM
+       && entry->type <= MENU_SETTING_DROPDOWN_SETTING_UINT_ITEM_SPECIAL;
+}
+
+static INLINE bool menu_picker_channel(const menu_entry_t *entry)
+{
+   return entry->enum_idx >= MENU_ENUM_LABEL_VALUE_PICKER_RED
+       && entry->enum_idx <= MENU_ENUM_LABEL_VALUE_PICKER_BLUE;
+}
+
+/* Vary just this channel while preserving the other two draft bytes. */
+static INLINE uint32_t menu_picker_sample(const menu_entry_t *entry,
+      uint32_t rgb, unsigned value)
+{
+   unsigned shift = 8 * (MENU_ENUM_LABEL_VALUE_PICKER_BLUE - entry->enum_idx);
+   return (rgb & ~(255u << shift)) | (value << shift);
+}
+
+static INLINE const char *menu_shader_value_format(float v)
+{
+   /* Keep ordinary hundredths aligned despite float rounding. */
+   float cents = v * 100.0f;
+   float error;
+   if (!(v > -1000000.0f && v < 1000000.0f))
+      return "%.7g";
+   error = cents - (int)(cents + (cents < 0 ? -0.5f : 0.5f));
+   return error > -0.0001f && error < 0.0001f ? "%.2f" : "%.7g";
+}
+
+static INLINE bool menu_shader_parameter_type(unsigned type)
+{
+   return type >= MENU_SETTINGS_SHADER_PARAMETER_0
+         && type <= MENU_SETTINGS_SHADER_PRESET_PARAMETER_LAST;
+}
+
+static INLINE bool menu_shader_slider(const menu_entry_t *entry)
+{
+   return menu_shader_parameter_type(entry->type) && entry->shader_fraction >= 0.0f;
+}
+
+static INLINE bool menu_setting_is_stream_gain(const menu_entry_t *entry)
+{
+#ifdef HAVE_AUDIOMIXER
+   return entry->type >= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_VOLUME_BEGIN
+       && entry->type <= MENU_SETTINGS_AUDIO_MIXER_STREAM_ACTIONS_VOLUME_END;
+#else
+   (void)entry;
+   return false;
+#endif
+}
+
+static INLINE bool menu_setting_is_gain(const menu_entry_t *entry)
+{
+   return entry->enum_idx == MENU_ENUM_LABEL_AUDIO_VOLUME
+       || entry->enum_idx == MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME
+       || menu_setting_is_stream_gain(entry);
+}
+
+/* Keep the first step on either side of unity visible on coarse meters.
+ * Gain scales use a multiple of four segments. */
+static INLINE unsigned menu_setting_meter_steps(const menu_entry_t *entry,
+      float fraction, unsigned count)
+{
+   unsigned steps = (unsigned)(fraction * count + 0.5f);
+#ifdef HAVE_OVERLAY
+   /* A single millisecond must remain distinguishable from zero. */
+   if (entry->enum_idx == MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_HOLD_MSEC
+         || entry->enum_idx == MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_DTAP_MSEC)
+   {
+      if (!steps && fraction > 0.0f)
+         return 1;
+      if (steps == count && fraction < 1.0f)
+         return count - 1;
+   }
+#endif
+   /* Keep the first and last percentage steps distinct from
+    * the endpoints on coarse meters. Allow for float step rounding. */
+   if (entry->enum_idx == MENU_ENUM_LABEL_MIDI_VOLUME
+#ifdef HAVE_OVERLAY
+         || entry->enum_idx == MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SPEED
+         || entry->enum_idx == MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_SWIPE_THRESHOLD
+#endif
+         || entry->enum_idx == MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY
+         || entry->enum_idx == MENU_ENUM_LABEL_AUDIO_RATE_CONTROL_DELTA
+         || entry->enum_idx == MENU_ENUM_LABEL_AUDIO_MAX_TIMING_SKEW)
+   {
+      if (!steps && fraction >= 0.01f)
+         return 1;
+      if (steps == count && fraction <= 0.99f)
+         return count - 1;
+   }
+   if (menu_setting_is_gain(entry) && steps == count * 3 / 4)
+   {
+      if (fraction < 0.75f)
+         return steps - 1;
+      if (fraction > 0.75f)
+         return steps + 1;
+   }
+   return steps;
+}
+
+static INLINE bool menu_setting_is_response(const menu_entry_t *entry)
+{
+   return entry->setting_type == ST_FLOAT
+         && (entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_RESPONSE_CURVE
+          || entry->enum_idx == MENU_ENUM_LABEL_INPUT_ANALOG_ANTI_DEADZONE);
+}
+
+const char *menu_setting_meter_sample(enum msg_hash_enums id);
+
+/* Reserve room for signed gain, 32768 frames or a rate up to 50.0x. */
+static INLINE bool menu_setting_needs_five_chars(enum msg_hash_enums id)
+{
+   if (id == MENU_ENUM_LABEL_AUDIO_VOLUME
+         || id == MENU_ENUM_LABEL_AUDIO_MIXER_VOLUME
+         || id == MENU_ENUM_LABEL_FASTFORWARD_RATIO
+         || id == MENU_ENUM_LABEL_SLOWMOTION_RATIO
+         || id == MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY
+         || id == MENU_ENUM_LABEL_INPUT_HOTKEY_TAP_DELAY)
+      return true;
+#ifdef HAVE_OVERLAY
+   if (id == MENU_ENUM_LABEL_INPUT_OVERLAY_CONTACT_SCALE)
+      return true;
+#endif
+#ifdef HAVE_REWIND
+   return id == MENU_ENUM_LABEL_REWIND_GRANULARITY;
+#else
+   (void)id;
+   return false;
+#endif
+}
+
+static INLINE bool menu_setting_is_runahead_count(enum msg_hash_enums id)
+{
+#ifdef HAVE_RUNAHEAD
+   return id == MENU_ENUM_LABEL_RUN_AHEAD_FRAMES
+       || id == MENU_ENUM_LABEL_PREEMPT_FRAMES;
+#else
+   (void)id;
+   return false;
+#endif
+}
+
+static INLINE bool menu_setting_is_overlay_separation(enum msg_hash_enums id)
+{
+#ifdef HAVE_OVERLAY
+   return id == MENU_ENUM_LABEL_OVERLAY_X_SEPARATION_LANDSCAPE
+       || id == MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_LANDSCAPE
+       || id == MENU_ENUM_LABEL_OVERLAY_X_SEPARATION_PORTRAIT
+       || id == MENU_ENUM_LABEL_OVERLAY_Y_SEPARATION_PORTRAIT;
+#else
+   (void)id;
+   return false;
+#endif
+}
+
+static INLINE bool menu_setting_is_overlay_position(enum msg_hash_enums id)
+{
+#ifdef HAVE_OVERLAY
+   return id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_LANDSCAPE
+       || id == MENU_ENUM_LABEL_OVERLAY_ASPECT_ADJUST_PORTRAIT
+       || menu_setting_is_overlay_separation(id)
+       || id == MENU_ENUM_LABEL_OVERLAY_X_OFFSET_LANDSCAPE
+       || id == MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_LANDSCAPE
+       || id == MENU_ENUM_LABEL_OVERLAY_X_OFFSET_PORTRAIT
+       || id == MENU_ENUM_LABEL_OVERLAY_Y_OFFSET_PORTRAIT;
+#else
+   (void)id;
+   return false;
+#endif
+}
+
+static INLINE bool menu_setting_is_interval(enum msg_hash_enums id)
+{
+   return id == MENU_ENUM_LABEL_FPS_UPDATE_INTERVAL
+       || id == MENU_ENUM_LABEL_MEMORY_UPDATE_INTERVAL
+       || id == MENU_ENUM_LABEL_AUTOSAVE_INTERVAL
+       || id == MENU_ENUM_LABEL_SAVESTATE_AUTOMATIC_INTERVAL
+       || id == MENU_ENUM_LABEL_REPLAY_CHECKPOINT_INTERVAL;
+}
+
+static INLINE bool menu_setting_has_fixed_diagram_for(enum msg_hash_enums id, unsigned type)
+{
+   if (type == ST_BOOL)
+      return id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY_AUTO
+          || id == MENU_ENUM_LABEL_VIDEO_HARD_SYNC
+          || id == MENU_ENUM_LABEL_VIDEO_ALLOW_ROTATE
+          || id == MENU_ENUM_LABEL_VIDEO_WAITABLE_SWAPCHAINS
+#ifdef HAVE_REWIND
+          || id == MENU_ENUM_LABEL_REWIND_ENABLE
+#endif
+          || id == MENU_ENUM_LABEL_FASTFORWARD_FRAMESKIP
+          || id == MENU_ENUM_LABEL_VIDEO_SKIP_DUPE_FRAMES
+          || id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER
+          || id == MENU_ENUM_LABEL_VIDEO_SMOOTH
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_SHOW_DECORATIONS
+          || id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOWED_FULLSCREEN
+          || id == MENU_ENUM_LABEL_VIDEO_CROP_OVERSCAN
+          || id == MENU_ENUM_LABEL_VIDEO_GPU_SCREENSHOT
+#ifdef GEKKO
+          || id == MENU_ENUM_LABEL_VIDEO_VFILTER
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_CUSTOM_SIZE_ENABLE
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_SAVE_POSITION
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY;
+   if (type == ST_STRING_OPTIONS)
+      return id == MENU_ENUM_LABEL_AUDIO_RESAMPLER_DRIVER
+#ifdef HAVE_MICROPHONE
+          || id == MENU_ENUM_LABEL_MICROPHONE_RESAMPLER_DRIVER
+#endif
+          ;
+   if (type == ST_INT)
+      return id == MENU_ENUM_LABEL_INPUT_TURBO_BIND
+          || id == MENU_ENUM_LABEL_VIDEO_MAX_FRAME_LATENCY
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_X
+#ifdef HAVE_OVERLAY
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_PORT
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_Y;
+   if (type == ST_FLOAT)
+      return id == MENU_ENUM_LABEL_VIDEO_FONT_SIZE
+#ifdef HAVE_GFX_WIDGETS
+          || id == MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR
+#if !defined(RARCH_CONSOLE) && !defined(RARCH_MOBILE)
+          || id == MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR_WINDOWED
+#endif
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_MESSAGE_BGCOLOR_OPACITY
+          || id == MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_X
+          || id == MENU_ENUM_LABEL_VIDEO_MESSAGE_POS_Y
+          || id == MENU_ENUM_LABEL_FASTFORWARD_RATIO
+          || id == MENU_ENUM_LABEL_AUDIO_RATE_CONTROL_DELTA
+          || id == MENU_ENUM_LABEL_AUDIO_MAX_TIMING_SKEW
+          || id == MENU_ENUM_LABEL_SLOWMOTION_RATIO
+#ifdef HAVE_OVERLAY
+          || id == MENU_ENUM_LABEL_OVERLAY_SCALE_LANDSCAPE
+          || id == MENU_ENUM_LABEL_OVERLAY_SCALE_PORTRAIT
+          || menu_setting_is_overlay_position(id)
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_X
+#ifdef RARCH_MOBILE
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_PORTRAIT_X
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_PORTRAIT_Y
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_Y;
+   return type == ST_UINT
+         && (id == MENU_ENUM_LABEL_AUDIO_OUTPUT_LAYOUT
+          || id == MENU_ENUM_LABEL_AUDIO_FORMAT_NEGOTIATION
+          || id == MENU_ENUM_LABEL_AUDIO_LATENCY
+          || menu_setting_is_interval(id)
+#if defined(HAVE_SCREENSHOTS) && defined(HAVE_GFX_WIDGETS)
+          || id == MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_DURATION
+          || id == MENU_ENUM_LABEL_NOTIFICATION_SHOW_SCREENSHOT_FLASH
+#endif
+          || id == MENU_ENUM_LABEL_MIDI_VOLUME
+          || id == MENU_ENUM_LABEL_AUDIO_OUTPUT_RATE
+          || id == MENU_ENUM_LABEL_AUDIO_LATENCY_FLOOR
+#ifdef HAVE_MICROPHONE
+          || id == MENU_ENUM_LABEL_MICROPHONE_INPUT_RATE
+          || id == MENU_ENUM_LABEL_MICROPHONE_LATENCY
+#endif
+          || id == MENU_ENUM_LABEL_AUDIO_RESAMPLER_QUALITY
+#ifdef HAVE_MICROPHONE
+          || id == MENU_ENUM_LABEL_MICROPHONE_RESAMPLER_QUALITY
+#endif
+          || id == MENU_ENUM_LABEL_SAVESTATE_SLOT_SIZE
+          || id == MENU_ENUM_LABEL_SAVESTATE_MAX_KEEP
+          || id == MENU_ENUM_LABEL_REPLAY_MAX_KEEP
+          || id == MENU_ENUM_LABEL_MENU_FRAME_RATE
+          || id == MENU_ENUM_LABEL_VIDEO_FRAME_DELAY
+#ifdef HAVE_OVERLAY
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TRIGGER_DELAY
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_TWO_TOUCH_INPUT
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_THREE_TOUCH_INPUT
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_LIGHTGUN_FOUR_TOUCH_INPUT
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_METHOD
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_METHOD
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_CONTACT_SCALE
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_ABXY_DIAGONAL_SENSITIVITY
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_ANALOG_RECENTER_ZONE
+#endif
+#ifdef HAVE_REWIND
+          || id == MENU_ENUM_LABEL_REWIND_GRANULARITY
+#endif
+#ifdef HAVE_RUNAHEAD
+          || menu_setting_is_runahead_count(id)
+#endif
+#ifdef HAVE_VIDEO_FILTER
+          || id == MENU_ENUM_LABEL_VIDEO_FILTER_THREADS
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_HARD_SYNC_FRAMES
+          || id == MENU_ENUM_LABEL_VIDEO_SWAP_INTERVAL
+          || id == MENU_ENUM_LABEL_VIDEO_MAX_SWAPCHAIN_IMAGES
+          || id == MENU_ENUM_LABEL_VIDEO_SHADER_SUBFRAMES
+          || id == MENU_ENUM_LABEL_VIDEO_BLACK_FRAME_INSERTION
+          || id == MENU_ENUM_LABEL_VIDEO_BFI_DARK_FRAMES
+          || id == MENU_ENUM_LABEL_VIDEO_SCALE
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN
+#ifdef GEKKO
+          || id == MENU_ENUM_LABEL_VIDEO_VI_WIDTH
+          || id == MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_TOP
+          || id == MENU_ENUM_LABEL_VIDEO_OVERSCAN_CORRECTION_BOTTOM
+#endif
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_WIDTH
+          || id == MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_HEIGHT
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_WIDTH
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_HEIGHT
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX
+          || id == MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX
+          || id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN_X
+          || id == MENU_ENUM_LABEL_VIDEO_MONITOR_INDEX
+          || id == MENU_ENUM_LABEL_VIDEO_FSE_NEGOTIATION
+          || id == MENU_ENUM_LABEL_VIDEO_FULLSCREEN_Y
+          || id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_AXIS
+          || id == MENU_ENUM_LABEL_VIDEO_SCALE_INTEGER_SCALING
+          || id == MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO_INDEX
+          || id == MENU_ENUM_LABEL_VIDEO_ROTATION
+          || id == MENU_ENUM_LABEL_SCREEN_ORIENTATION
+          || id == MENU_ENUM_LABEL_INPUT_ROTATION
+          || id == MENU_ENUM_LABEL_INPUT_SOCD_HORIZONTAL
+          || id == MENU_ENUM_LABEL_INPUT_SOCD_VERTICAL
+#ifdef HAVE_OZONE
+          || id == MENU_ENUM_LABEL_OZONE_FONT_SCALE
+          || id == MENU_ENUM_LABEL_OZONE_HEADER_SEPARATOR
+#endif
+          || id == MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT
+          || id == MENU_ENUM_LABEL_MENU_SCREENSAVER_ANIMATION
+#ifdef HAVE_MATERIALUI
+          || id == MENU_ENUM_LABEL_MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION
+          || id == MENU_ENUM_LABEL_MATERIALUI_MENU_TRANSITION_ANIMATION
+          || id == MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_PORTRAIT
+          || id == MENU_ENUM_LABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_LANDSCAPE
+#endif
+#ifdef HAVE_XMB
+          || id == MENU_ENUM_LABEL_XMB_CONTROLS
+          || id == MENU_ENUM_LABEL_XMB_LAYOUT
+          || id == MENU_ENUM_LABEL_XMB_CURRENT_MENU_ICON
+          || id == MENU_ENUM_LABEL_XMB_RIBBON_ENABLE
+          || id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT
+          || id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_OPENING_MAIN_MENU
+          || id == MENU_ENUM_LABEL_MENU_XMB_ANIMATION_MOVE_UP_DOWN
+#endif
+          || id == MENU_ENUM_LABEL_THUMBNAILS
+          || id == MENU_ENUM_LABEL_LEFT_THUMBNAILS
+          || id == MENU_ENUM_LABEL_ICON_THUMBNAILS
+          || id == MENU_ENUM_LABEL_MENU_TICKER_TYPE
+          || id == MENU_ENUM_LABEL_MENU_THUMBNAIL_PREVIEW_THREADS
+          || id == MENU_ENUM_LABEL_MENU_SCROLL_DELAY
+          || id == MENU_ENUM_LABEL_INPUT_HOTKEY_BLOCK_DELAY
+          || id == MENU_ENUM_LABEL_INPUT_HOTKEY_TAP_DELAY
+          || id == MENU_ENUM_LABEL_INPUT_POLL_TYPE_BEHAVIOR
+          || id == MENU_ENUM_LABEL_INPUT_TOUCH_SCALE
+          || id == MENU_ENUM_LABEL_INPUT_BIND_HOLD
+          || id == MENU_ENUM_LABEL_INPUT_BIND_TIMEOUT
+          || id == MENU_ENUM_LABEL_INPUT_RUMBLE_GAIN
+          || id == MENU_ENUM_LABEL_INPUT_TURBO_BUTTON
+          || id == MENU_ENUM_LABEL_INPUT_TURBO_MODE
+          || id == MENU_ENUM_LABEL_INPUT_TURBO_PERIOD
+          || id == MENU_ENUM_LABEL_INPUT_TURBO_DUTY_CYCLE);
+}
+
+static INLINE bool menu_setting_has_fixed_diagram(const menu_entry_t *entry)
+{
+   return menu_setting_has_fixed_diagram_for(entry->enum_idx, entry->setting_type);
+}
+
+static INLINE bool menu_setting_is_deadzone(enum msg_hash_enums id)
+{
+   return id == MENU_ENUM_LABEL_INPUT_ANALOG_DEADZONE
+         || id == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
+         || id == MENU_ENUM_LABEL_INPUT_ANALOG_TRIGGER_DEADZONE;
+}
+
+/* Pass an empty slot during layout; lend it to the same row's draw only. */
+bool menu_setting_has_diagram_row(const menu_entry_t *entry, rarch_setting_t **row);
+bool menu_setting_has_diagram(const menu_entry_t *entry);
+
+static INLINE unsigned menu_slider_thumb_width(unsigned width)
+{
+   return 2 * MAX(1u, width / 30);
+}
+
+#ifdef HAVE_MATERIALUI
+int menu_materialui_slider_index(enum msg_hash_enums id);
+#endif
+
+/* Return the registered handle offset, or -1 for a preview-only meter. */
+int menu_slider_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, float fraction);
+void menu_dropdown_draw(const menu_entry_t *entry, void *ctx, unsigned dims,
+      int x, int y, unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect);
+void menu_dropdown_draw_row(const menu_entry_t *entry, void *ctx, unsigned dims,
+      int x, int y, unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect,
+      rarch_setting_t **row);
+void menu_dropdown_swatches(gfx_display_t *disp, void *userdata, unsigned dims,
+      int x, int y, unsigned width, unsigned alpha, uint32_t bg, uint32_t panel,
+      uint32_t accent, uint32_t text);
+void menu_dropdown_gpu(gfx_display_t *disp, void *userdata, unsigned dims,
+      const menu_entry_t *entry, int x, int y, unsigned width, uint32_t color);
+void menu_dropdown_gpu_row(gfx_display_t *disp, void *userdata, unsigned dims,
+      const menu_entry_t *entry, int x, int y, unsigned width, uint32_t color,
+      rarch_setting_t **row);
+void menu_fixed_diagram_draw(const menu_entry_t *entry, void *ctx, unsigned dims, int x, int y,
+      int view_x, int view_y,
+      unsigned unit, uint32_t color, uint32_t idle, menu_grid_rect_t rect);
+
+#define MENU_RESPONSE_SAMPLES 10
+/* Keep adjacent steps touching on steep curves. The first step
+ * starts at zero to show the jump caused by anti-deadzone. */
+static INLINE unsigned menu_response_stroke(unsigned level, unsigned previous,
+      unsigned thickness)
+{
+   return MAX(level - previous, thickness);
+}
+int menu_response_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, int thumb);
+const float *menu_setting_response_samples(void);
+bool menu_setting_has_scale(const menu_entry_t *entry);
+
+static INLINE bool menu_setting_has_zero_center(enum msg_hash_enums id)
+{
+   return id == MENU_ENUM_LABEL_INPUT_ANALOG_SENSITIVITY
+       || id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN
+       || id == MENU_ENUM_LABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET;
+}
+
+bool menu_settings_groups_at_root(const menu_rows_t *stack, size_t root);
+bool menu_has_settings_groups(const menu_rows_t *stack, unsigned root_type);
+unsigned menu_settings_group(const menu_rows_t *list, size_t i);
+
+/* Zero-initialize for a new viewport. Advance to end for the next group,
+ * or start at the focused row to visit only its contiguous neighbours. */
+typedef struct menu_settings_span
+{
+   size_t first, end;
+   unsigned next_group;
+   bool above, below;
+} menu_settings_span_t;
+
+void menu_settings_group_span(const menu_rows_t *list, size_t begin,
+      size_t limit, size_t row, menu_settings_span_t *span);
+
+bool menu_entry_is_settings_link(const menu_entry_t *entry);
+static INLINE bool menu_setting_is_choice_for(enum msg_hash_enums id, unsigned type)
+{
+   return type == ST_STRING_OPTIONS
+      || (type == ST_UINT
+         && (id == MENU_ENUM_LABEL_VIDEO_DRIVER_PACING
+          || id == MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DOWNSCALER
+#ifdef HAVE_OVERLAY
+          || id == MENU_ENUM_LABEL_INPUT_OVERLAY_MOUSE_ALT_TWO_TOUCH_INPUT
+#endif
+#if defined(HAVE_COMPRESSION) && defined(HAVE_RZSTD)
+          || id == MENU_ENUM_LABEL_SAVE_COMPRESSION_CODEC
+#endif
+         ));
+}
+
+static INLINE bool menu_setting_is_choice(const menu_entry_t *entry)
+{
+   return menu_setting_is_choice_for(entry->enum_idx, entry->setting_type);
+}
+
+unsigned menu_setting_choice_count(const menu_entry_t *entry, unsigned *index);
+
+/* Ten choices need three pixels each. Keep drag tracks at full size. */
+static INLINE unsigned menu_setting_meter_min_width(const menu_entry_t *entry)
+{
+   return menu_setting_is_choice(entry) || menu_setting_has_fixed_diagram(entry)
+         ? 32 : 40;
+}
+typedef struct menu_input_travel
+{
+   unsigned start, end, marker;
+} menu_input_travel_t;
+
+/* Mark the fixed end of the active range with a short tick.
+ * A collapsed range has only the movable handle. */
+static INLINE void menu_deadzone_tick(enum msg_hash_enums id,
+      const menu_input_travel_t *travel, void *ctx, unsigned dims,
+      int left, int y, int unit, uint32_t color, menu_grid_rect_t rect)
+{
+   unsigned pos, stroke;
+   if (travel->end <= travel->start)
+      return;
+   stroke = MIN(travel->end - travel->start, (unsigned)unit);
+   pos = id == MENU_ENUM_LABEL_INPUT_ANALOG_OUTER_DEADZONE
+         ? travel->start : travel->end - stroke;
+   rect(ctx, dims, left + (int)pos, y - 2 * unit, stroke, 5 * unit, color);
+}
+
+void menu_sensitivity_draw(const menu_input_travel_t *travel, void *ctx,
+      unsigned dims, int x, int y, unsigned width, unsigned thumb, int unit,
+      uint32_t color, menu_grid_rect_t rect);
+void menu_axis_threshold_draw(void *ctx, unsigned dims, int x, int y,
+      unsigned width, unsigned marker, unsigned thumb, int unit,
+      uint32_t color, menu_grid_rect_t rect);
+void menu_input_meter_track(const menu_entry_t *entry, int x, int y,
+      int width, int radius, int marker, int thumb);
+bool menu_setting_input_travel(const menu_entry_t *entry, unsigned width,
+      unsigned marker_width, menu_input_travel_t *travel);
+float menu_setting_meter_fraction(const menu_entry_t *entry);
+float menu_setting_meter_preview(const menu_entry_t *entry, uint32_t *preview);
+void menu_setting_meter_draw(gfx_display_t *disp, void *userdata,
+      unsigned dims, const menu_entry_t *entry, int x, int y,
+      unsigned width, uint32_t color, enum menu_meter_style style);
+void menu_setting_meter_draw_row(gfx_display_t *disp, void *userdata,
+      unsigned dims, const menu_entry_t *entry, int x, int y,
+      unsigned width, uint32_t color, enum menu_meter_style style,
+      rarch_setting_t *row);
+
+bool menu_settings_search_enabled(const char *label);
+bool menu_settings_search_active(void);
+unsigned menu_settings_search_build(menu_rows_t *out, settings_t *settings,
+      const menu_search_terms_t *terms);
+/* Returns true if search filter is enabled for the specified menu list. */
 bool menu_driver_search_filter_enabled(const char *label, unsigned type);
+
+/* Returns true if the menu may change the selected disc.
+ * With 'Auto Insert Selected Disc' disabled, the tray must
+ * be open first; a refusal is shown as a notification. */
+bool menu_driver_disk_index_selectable(void);
 
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
 void menu_driver_set_last_shader_preset_path(const char *path);
@@ -747,23 +1510,83 @@ void menu_driver_get_last_shader_pass_path(
 
 void menu_driver_set_pending_selection(const char *pending_selection);
 
+void menu_driver_request_entries_refresh(void);
 struct menu_state *menu_state_get_ptr(void);
 
-/* Hands @payload (local UTF-8 paths) to the selected menu entry on
- * the next menu frame. Any thread; takes ownership of @payload.
- * Returns false when the menu is not open, so the caller can fall
- * back to its own handling. */
-bool menu_driver_drop(struct string_list *payload);
+/* The file list is first so its normal ownership/free API also owns
+ * the event. Coordinates travel with the paths across the video thread. */
+struct menu_drop_row
+{
+   int x, y;
+   size_t index;
+   void *node;
+};
 
-/* As menu_driver_drop(), for the file:// entries of a text/uri-list.
+struct menu_file_drop
+{
+   char *data; /* First path, text, or encoded image bytes. */
+   size_t count;
+   int x, y;
+   bool text;
+   bool url;
+   size_t image_size;
+   size_t paths_size;
+};
+
+bool menu_drop_hits_thumbnail(const struct menu_file_drop *drop,
+      gfx_thumbnail_t *thumb, float x, float y, unsigned box,
+      enum gfx_thumbnail_alignment alignment);
+bool menu_thumbnail_replace(const struct menu_file_drop *drop, const char *shown,
+      const gfx_thumbnail_path_data_t *entry);
+struct menu_file_drop *menu_driver_drop_files_new(int x, int y);
+bool menu_driver_drop_add_path(struct menu_file_drop *drop, const char *path);
+void menu_driver_drop_discard(struct menu_file_drop *drop);
+/* Transfers ownership, including when the menu rejects the drop. */
+bool menu_driver_drop_files(struct menu_file_drop *drop);
+bool menu_driver_accepts_drop_text(void);
+bool menu_picker_parse_hex(const char *text, size_t len, void *userdata);
+void menu_picker_stage_rgb(unsigned rgb);
+void menu_picker_drop_begin(void);
+/* Read a single text path into a PATH_MAX_LENGTH buffer. */
+bool menu_driver_read_clipboard_path(char *path);
+bool menu_picker_active(void);
+bool menu_picker_clipboard_shortcut(bool paste);
+bool menu_directory_settings_active(void);
+bool menu_path_clipboard_shortcut(bool paste);
+bool menu_path_setting_supported(const rarch_setting_t *setting);
+int menu_path_setting_apply(rarch_setting_t *setting);
+bool menu_path_setting_store(rarch_setting_t *setting, const char *path);
+#ifdef HAVE_AUDIOMIXER
+bool menu_mixer_load_slot(unsigned slot, const char *source);
+#endif
+bool menu_driver_paste_load_content(void);
+unsigned menu_http_directory_rows(menu_rows_t *list);
+bool menu_driver_copy_viewer_image(void);
+void menu_driver_release_viewer_image(void);
+/* Allocate a writable image payload. Free it on failure or pass it
+ * to menu_driver_drop_files() to transfer ownership. */
+struct menu_file_drop *menu_driver_drop_image_new(size_t size, int x, int y,
+      char **bytes);
+bool menu_driver_drop_image(const void *data, size_t size, int x, int y);
+bool menu_driver_drop_text(const char *text, size_t len, int x, int y);
+
+/* As menu_driver_drop_files(), for the file:// entries of a text/uri-list.
  * Decodes @list in place. */
-bool menu_driver_drop_uri_list(char *list);
+bool menu_driver_drop_uri_list(char *list, int x, int y);
+
+/* Whether a picture, a movie or artwork fills the screen. */
+bool menu_driver_fullscreen_viewer(void);
+
+/* The menu toggle's answer to a fullscreen viewer: its shader options
+ * and back from its pages, or back to the list it was opened from
+ * where it has none. */
+bool menu_driver_dismiss_fullscreen(void);
 
 int generic_menu_entry_action(void *userdata, menu_entry_t *entry, size_t i, enum menu_action action);
 
 void menu_entries_build_scroll_indices(
       struct menu_state *menu_st,
-      file_list_t *list);
+      menu_rows_t *list);
 
 /* Teardown function for the menu driver. */
 void menu_driver_destroy(
@@ -817,6 +1640,21 @@ void menu_driver_toggle(
 
 /* Queue a fullscreen file-browser launch; NULL cancels it. */
 bool menu_driver_media_open(const char *path);
+bool menu_driver_open_external_image(const char *path);
+/* Whether menu_driver_media_open() would take path; queues nothing. */
+bool menu_driver_media_can_open(const char *path);
+#ifdef HAVE_NETWORKING
+struct gfx_anim_preview;
+struct gfx_anim_preview *menu_driver_take_http_preview(const char *url);
+bool menu_driver_http_movie_row(const char *url);
+bool menu_driver_http_movie_selected(const gfx_thumbnail_t *thumbnail);
+#else
+#define menu_driver_http_movie_row(url) false
+#define menu_driver_http_movie_selected(t) false
+#endif
+/* Queue content no single core claims: the menu opens on it in the file
+ * browser and offers the cores that support it. */
+bool menu_driver_detect_core_open(const char *path);
 /* Startup presentation is released only by the activated fullscreen view. */
 int menu_driver_media_startup_token(void);
 void menu_driver_media_startup_ready(int token);
@@ -833,6 +1671,34 @@ bool menu_driver_iterate(
 void menu_display_common_image_upload(void *data,
       void *user_data, unsigned type);
 
+/* Row @i's label in the current list, borrowed: valid until the list
+ * changes. NULL past the list's end. */
+const char *menu_entries_selection_label(size_t i);
+
+/* No save state slot belongs to the row */
+#define MENU_SAVESTATE_ROW_NONE (-2)
+
+/* The save state slot whose thumbnail row @i of the current list
+ * shows: @current_slot for the State Slot, Save State and Load State
+ * rows, the row's own slot in a slot dropdown (@slot_dropdown set),
+ * MENU_SAVESTATE_ROW_NONE for any other row. */
+int menu_savestate_row_slot(size_t i, int current_slot,
+      bool *slot_dropdown);
+
+/* Builds the thumbnail path of @state_slot of the running content's
+ * states into @s - the path a driver keeps - only when the slot or the
+ * content's state name differs from what *@key says @s holds, or
+ * @force is set; true when it did. Moving between rows of the same
+ * slot then builds and copies nothing. A driver that empties @s sets
+ * *@key to 0. */
+bool menu_savestate_thumbnail_path_update(char *s, size_t len,
+      uint64_t *key, int state_slot, bool force);
+
+/* The path keyed by @key is known to name no file: the state folder's
+ * last walk, still current, saw no thumbnail for its slot. A driver
+ * treats it as a missing file without asking the disk. */
+bool menu_savestate_thumbnail_known_missing(uint64_t key);
+
 size_t menu_update_fullscreen_thumbnail_label(
       char *s, size_t len,
       bool is_quick_menu, const char *title);
@@ -846,6 +1712,11 @@ void menu_input_remap_find_begin(unsigned port);
  * that takes the menu's input meanwhile. False if there is no such
  * combination. */
 bool menu_input_entry_capture_begin(unsigned number);
+
+/* Settings > Input > Controllers row @row (a slot, or from
+ * MAX_INPUT_DEVICES the entry of a controller that is gone) set to
+ * player @player, 0 for Auto; the controllers are placed again. */
+void menu_input_plays_as_change(unsigned row, unsigned player);
 
 bool menu_input_key_bind_set_mode(
       enum menu_input_binds_ctl_state state, void *data);
@@ -862,17 +1733,383 @@ size_t menu_playlist_random_selection(
  * inside an open playlist or Explore list. */
 size_t menu_playlists_tab_random_selection(size_t selection);
 
+const char *menu_dialog_firmware_path_line(const struct menu_state *menu_st,
+      const char *line, unsigned *state);
+/* One quad, gathered with the caller's: it opens no blend group */
+void menu_dialog_draw_path_underline(const struct menu_state *menu_st,
+      unsigned *state, const char *line, font_data_t *font,
+      gfx_display_t *p_disp, void *userdata, unsigned video_dims,
+      float x, float baseline, uint32_t color);
+/* The line, counted from 1, the heading of a box whose dialog has one
+ * (menu_dialog_t.heading) ends on once text is wrapped; 0 for a first
+ * line that is not a heading. Line ends in wrapped may be '\0'. */
+unsigned menu_dialog_rule_line(const char *text, const char *wrapped,
+      size_t wrapped_len, unsigned line_count);
+
 void menu_dialog_confirm_set(struct menu_state *menu_st,
       unsigned msg, unsigned cmd);
 void menu_dialog_confirm_clear(struct menu_state *menu_st);
+
+/* Pointer type persists between taps. A keyboard or pad event clears
+ * legend_pointer even when the last pointer was a touchscreen. */
+static INLINE bool menu_button_touch_only(const struct menu_state *menu)
+{
+   return menu->legend_pointer
+         && menu->input_state.pointer.type == MENU_POINTER_TOUCHSCREEN
+         && (menu->legend_pad >= MAX_USERS || !menu->legend_profile);
+}
+
+static INLINE bool menu_button_uses_keyboard(const struct menu_state *menu)
+{
+   return menu->legend_keyboard || menu->legend_pad >= MAX_USERS
+         || !menu->legend_profile;
+}
+
+/* Software menus retain only the source of the rendered legends.
+ * Profile strings are borrowed during drawing and can go away later. */
+typedef struct menu_button_state
+{
+   unsigned edits;
+   uint8_t port;
+   uint8_t pad;
+   uint8_t family;
+   bool keys;
+   bool unified;
+   bool swap;
+} menu_button_state_t;
+
+bool menu_button_state_update(menu_button_state_t *state,
+      const struct menu_state *menu, const settings_t *settings);
+
+/* Labels are borrowed until the next input configuration change. */
+const char *menu_button_label(enum menu_action action);
+/* When a standard family icon matches the label, also return its
+ * RetroPad position. Otherwise leave the caller a text-only hint. */
+const char *menu_button_style_label(enum menu_action action,
+      unsigned style, unsigned *icon);
+/* Positional artwork in RETRO_DEVICE_ID_JOYPAD order, followed by
+ * the driver's no-icon value. Only texture indices are shared. */
+#define MENU_BUTTON_TEXTURES(prefix, none) { \
+   prefix##BTN_D, prefix##BTN_L, prefix##SELECT, prefix##START, \
+   prefix##DPAD_U, prefix##DPAD_D, prefix##DPAD_L, prefix##DPAD_R, \
+   prefix##BTN_R, prefix##BTN_U, prefix##LB, prefix##RB, \
+   prefix##LT, prefix##RT, prefix##STCK_P, prefix##STCK_P, none }
+enum menu_button_symbol
+{
+   MENU_SYMBOL_NONE = 0,
+   MENU_SYMBOL_CIRCLE,
+   MENU_SYMBOL_CROSS,
+   MENU_SYMBOL_SQUARE,
+   MENU_SYMBOL_TRIANGLE,
+   MENU_SYMBOL_A,
+   MENU_SYMBOL_B,
+   MENU_SYMBOL_X,
+   MENU_SYMBOL_Y,
+   MENU_SYMBOL_KEY_SLASH,
+   MENU_SYMBOL_KEY_ENTER,
+   MENU_SYMBOL_KEY_BACKSPACE,
+   MENU_SYMBOL_KEY_LEFT,
+   MENU_SYMBOL_KEY_RIGHT,
+   MENU_SYMBOL_KEY_UP,
+   MENU_SYMBOL_KEY_DOWN,
+   MENU_SYMBOL_KEY_SPACE,
+   MENU_SYMBOL_KEY_DELETE,
+   MENU_SYMBOL_KEY_PGUP,
+   MENU_SYMBOL_KEY_PGDN,
+   MENU_SYMBOL_KEY_RSHIFT,
+   MENU_SYMBOL_KEY_A,
+   MENU_SYMBOL_KEY_Z = MENU_SYMBOL_KEY_A + 25,
+   MENU_SYMBOL_KEY_0,
+   MENU_SYMBOL_KEY_9 = MENU_SYMBOL_KEY_0 + 9,
+   MENU_SYMBOL_KEY_PLUS,
+   MENU_SYMBOL_KEY_MINUS,
+   MENU_SYMBOL_KEY_ASTERISK,
+   MENU_SYMBOL_KEY_DIVIDE,
+   MENU_SYMBOL_KEY_EQUALS,
+   MENU_SYMBOL_KEY_PERIOD,
+   MENU_SYMBOL_KEY_COMMA,
+   MENU_SYMBOL_KEY_BACKQUOTE,
+   MENU_SYMBOL_KEY_BACKSLASH,
+   MENU_SYMBOL_KEY_SEMICOLON,
+   MENU_SYMBOL_KEY_COLON,
+   MENU_SYMBOL_KEY_QUOTE,
+   MENU_SYMBOL_KEY_QUOTEDBL,
+   MENU_SYMBOL_KEY_LEFTBRACKET,
+   MENU_SYMBOL_KEY_RIGHTBRACKET,
+   MENU_SYMBOL_KEY_LEFTPAREN,
+   MENU_SYMBOL_KEY_RIGHTPAREN,
+   MENU_SYMBOL_KEY_CARET,
+   MENU_SYMBOL_KEY_UNDERSCORE,
+   MENU_SYMBOL_KEY_EXCLAIM,
+   MENU_SYMBOL_KEY_HASH,
+   MENU_SYMBOL_KEY_DOLLAR,
+   MENU_SYMBOL_KEY_AMPERSAND,
+   MENU_SYMBOL_KEY_LESS,
+   MENU_SYMBOL_KEY_GREATER,
+   MENU_SYMBOL_KEY_QUESTION,
+   MENU_SYMBOL_KEY_AT,
+   MENU_SYMBOL_KEY_EURO,
+   MENU_SYMBOL_KEY_SHIFT_ARROW,
+   MENU_SYMBOL_KEY_ESC,
+   MENU_SYMBOL_KEY_TAB,
+   MENU_SYMBOL_KEY_F1,
+   MENU_SYMBOL_KEY_F15 = MENU_SYMBOL_KEY_F1 + 14,
+   MENU_SYMBOL_KEY_KP0,
+   MENU_SYMBOL_KEY_KP9 = MENU_SYMBOL_KEY_KP0 + 9,
+   MENU_SYMBOL_KEY_KP_PERIOD,
+   MENU_SYMBOL_KEY_KP_DIVIDE,
+   MENU_SYMBOL_KEY_KP_MULTIPLY,
+   MENU_SYMBOL_KEY_KP_MINUS,
+   MENU_SYMBOL_KEY_KP_PLUS,
+   MENU_SYMBOL_KEY_KP_ENTER,
+   MENU_SYMBOL_KEY_KP_EQUALS,
+   MENU_SYMBOL_KEY_CLEAR,
+   MENU_SYMBOL_KEY_PAUSE,
+   MENU_SYMBOL_KEY_INSERT,
+   MENU_SYMBOL_KEY_HOME,
+   MENU_SYMBOL_KEY_END,
+   MENU_SYMBOL_KEY_NUMLOCK,
+   MENU_SYMBOL_KEY_CAPSLOCK,
+   MENU_SYMBOL_KEY_SCROLLOCK,
+   MENU_SYMBOL_KEY_RIGHT_SHIFT,
+   MENU_SYMBOL_KEY_LSHIFT,
+   MENU_SYMBOL_KEY_RCTRL,
+   MENU_SYMBOL_KEY_LCTRL,
+   MENU_SYMBOL_KEY_RALT,
+   MENU_SYMBOL_KEY_LALT,
+   MENU_SYMBOL_KEY_RMETA,
+   MENU_SYMBOL_KEY_LMETA,
+   MENU_SYMBOL_KEY_LSUPER,
+   MENU_SYMBOL_KEY_RSUPER,
+   MENU_SYMBOL_KEY_MODE,
+   MENU_SYMBOL_KEY_COMPOSE,
+   MENU_SYMBOL_KEY_HELP,
+   MENU_SYMBOL_KEY_PRINT,
+   MENU_SYMBOL_KEY_SYSREQ,
+   MENU_SYMBOL_KEY_BREAK,
+   MENU_SYMBOL_KEY_MENU,
+   MENU_SYMBOL_KEY_POWER,
+   MENU_SYMBOL_KEY_UNDO,
+   MENU_SYMBOL_KEY_OEM_102,
+   MENU_SYMBOL_KEY_BROWSER_BACK,
+   MENU_SYMBOL_KEY_BROWSER_FORWARD,
+   MENU_SYMBOL_KEY_BROWSER_REFRESH,
+   MENU_SYMBOL_KEY_BROWSER_STOP,
+   MENU_SYMBOL_KEY_BROWSER_SEARCH,
+   MENU_SYMBOL_KEY_BROWSER_FAVORITES,
+   MENU_SYMBOL_KEY_BROWSER_HOME,
+   MENU_SYMBOL_KEY_VOLUME_MUTE,
+   MENU_SYMBOL_KEY_VOLUME_DOWN,
+   MENU_SYMBOL_KEY_VOLUME_UP,
+   MENU_SYMBOL_KEY_MEDIA_NEXT,
+   MENU_SYMBOL_KEY_MEDIA_PREV,
+   MENU_SYMBOL_KEY_MEDIA_STOP,
+   MENU_SYMBOL_KEY_MEDIA_PLAY_PAUSE,
+   MENU_SYMBOL_KEY_LAUNCH_MAIL,
+   MENU_SYMBOL_KEY_LAUNCH_MEDIA,
+   MENU_SYMBOL_KEY_LAUNCH_APP1,
+   MENU_SYMBOL_KEY_LAUNCH_APP2,
+   MENU_SYMBOL_MOUSE_1,
+   MENU_SYMBOL_MOUSE_5 = MENU_SYMBOL_MOUSE_1 + 4,
+   /* Same order as RARCH_ANALOG_LEFT_X_PLUS through RIGHT_Y_MINUS. */
+   MENU_SYMBOL_AXIS_L_RIGHT,
+   MENU_SYMBOL_AXIS_L_LEFT,
+   MENU_SYMBOL_AXIS_L_DOWN,
+   MENU_SYMBOL_AXIS_L_UP,
+   MENU_SYMBOL_AXIS_R_RIGHT,
+   MENU_SYMBOL_AXIS_R_LEFT,
+   MENU_SYMBOL_AXIS_R_DOWN,
+   MENU_SYMBOL_AXIS_R_UP,
+   MENU_SYMBOL_AXIS_L2,
+   MENU_SYMBOL_AXIS_R2,
+   MENU_SYMBOL_AXIS_GENERIC,
+   MENU_SYMBOL_INSTALLED
+};
+
+unsigned menu_bind_key_symbol(unsigned key);
+unsigned menu_bind_key_pixels(unsigned binding, uint64_t rows[10]);
+unsigned menu_bind_key_width(unsigned binding);
+
+void menu_bind_key_draw(gfx_display_t *display, void *userdata, unsigned dims,
+      unsigned id, float x, float center_y, float height, uint32_t color);
+enum menu_button_symbol menu_key_symbol_id(const char *label);
+enum menu_button_symbol menu_button_symbol_id(const char *label);
+const uint8_t *menu_button_pixels(enum menu_button_symbol id);
+
+/* Ten-pixel keycap for the software menus. The six-bit legend sits
+ * inside a clipped outline with a thicker bottom edge. */
+static INLINE unsigned menu_key_row(const uint8_t *pixels, unsigned row)
+{
+   if (!row || row == 9)
+      return 0x1fe;
+   if (row == 8)
+      return 0x3ff;
+   return 0x201 | (row >= 2 ? pixels[row - 2] << 2 : 0);
+}
+
+/* Shared face glyphs write directly into the display's vertex lend. */
+#define MENU_BUTTON_STROKE_VERTICES 18 /* Core and two antialiased edges */
+
+typedef struct menu_button_glyph
+{
+   float x, y, size, width, height;
+   uint8_t rgba[4];
+   uint8_t strokes, ring, id;
+} menu_button_glyph_t;
+
+static INLINE bool menu_button_quads_only(const gfx_display_t *display)
+{
+   return display && display->dispctx && display->dispctx->draw
+         && !display->dispctx->handles_vertex_strip && !display->dispctx->mesh_draw;
+}
+
+void menu_button_textures_init(void);
+void menu_button_textures_free(void);
+uintptr_t menu_button_texture(enum menu_button_symbol id, float size);
+void menu_button_glyph_quads(const menu_button_glyph_t *glyph,
+      gfx_display_t *display, void *userdata, unsigned dims, uintptr_t texture);
+void menu_button_glyph_set_id(menu_button_glyph_t *hint, enum menu_button_symbol id);
+void menu_button_glyph_set(menu_button_glyph_t *glyph, const char *button);
+unsigned menu_button_glyph_write(void *data, gfx_display_mesh_vertex_t *vertices);
+
+/* The footer queues placement, tint and shape metadata.
+ * Initialize count and vertices to zero. A NULL batch draws immediately. */
+typedef struct menu_button_batch
+{
+   unsigned count, vertices;
+   menu_button_glyph_t glyphs[8];
+} menu_button_batch_t;
+
+void menu_button_batch_flush(menu_button_batch_t *batch, gfx_display_t *display,
+      void *userdata, unsigned dims);
+
+/* Draw a face glyph or borrowed text and return the fallback texture
+ * index otherwise. Touch without a pad keeps only directional icons. */
+unsigned menu_button_draw_legend(menu_button_batch_t *batch,
+      gfx_display_t *display, void *userdata,
+      font_data_t *font, enum menu_action action, float top,
+      float x, float y, float size, unsigned dims, uint32_t color,
+      const uint16_t *textures);
+const char *menu_dialog_legend(unsigned icon);
+bool menu_button_draw(menu_button_batch_t *batch,
+      gfx_display_t *display, void *userdata,
+      font_data_t *font, const char *key, float top,
+      float x, float y, float size, unsigned dims, uint32_t color);
+
+enum menu_dialog_icon
+{
+   MENU_DIALOG_ICON_NONE = 0,
+   MENU_DIALOG_ICON_CANCEL,
+   MENU_DIALOG_ICON_OK,
+   MENU_DIALOG_ICON_OK_DIM
+};
+
+static INLINE enum menu_action menu_dialog_button_action(unsigned icon)
+{
+   return icon == MENU_DIALOG_ICON_CANCEL ? MENU_ACTION_CANCEL : MENU_ACTION_OK;
+}
+
+typedef struct menu_dialog_buttons
+{
+   unsigned label[MENU_DIALOG_BUTTONS_MAX]; /* enum msg_hash_enums */
+   unsigned count;   /* 0: no confirm is up */
+   int highlight;    /* -1: none */
+   int hover;        /* -1: none */
+   uint8_t icon[MENU_DIALOG_BUTTONS_MAX];   /* enum menu_dialog_icon */
+   bool classic;     /* Cancel and OK */
+} menu_dialog_buttons_t;
+
+/* The confirm box's buttons, left to right. Only for the code that
+ * draws the box: it marks that box drawn for menu_dialog_set_hover() */
+void menu_dialog_get_buttons(struct menu_state *menu_st,
+      menu_dialog_buttons_t *b);
+/* The button under the pointer, -1 for none: drivers set it as they
+ * draw the box from menu_dialog_get_buttons() */
+void menu_dialog_set_hover(struct menu_state *menu_st, int idx);
+/* Places a row of buttons w wide, gap apart, in a box: the first at
+ * its left edge, the last at its right, the spare width shared out
+ * between them; one alone in the middle. Fills x unless it is NULL.
+ * Returns the width the row needs. */
+int menu_dialog_buttons_layout(const int *w, unsigned count, int gap,
+      int box_x, int box_w, int *x);
+
+/* Whether text, len long, is the input dialog's: label and the typed
+ * str (" " for none) on lines of their own. Lets a driver draw text
+ * it kept instead of joining them again every frame. */
+bool menu_input_dialog_text_is(const char *text, size_t len,
+      const char *label, const char *str);
+
+/* A box's button labels as last measured, kept by the driver on the
+ * thread that draws the box */
+typedef struct menu_dialog_label_widths
+{
+   const char *str[MENU_DIALOG_BUTTONS_MAX];
+   int w[MENU_DIALOG_BUTTONS_MAX];
+   font_data_t *font;
+   float size;
+   uint32_t font_generation;
+   unsigned language_generation;
+   unsigned label[MENU_DIALOG_BUTTONS_MAX];
+   unsigned count;
+} menu_dialog_label_widths_t;
+
+/* The width of each button's label in font, which the driver draws at
+ * size, in c: measured again only for a label, the language or the font
+ * that changed since c was filled */
+const int *menu_dialog_label_widths(menu_dialog_label_widths_t *c,
+      const menu_dialog_buttons_t *b, font_data_t *font, float size);
+/* False when the driver shows no screens (null) */
+bool menu_core_warning_can_open(void);
+#ifdef HAVE_CORE_SIGNATURES
+/* Raises the Security Warning's box for the request pending, or takes
+ * it down when none is; true on the frame it went up */
+bool menu_core_warning_iterate(struct menu_state *menu_st);
+#endif
+
+#if defined(HAVE_ONLINE_UPDATER) && defined(HAVE_NETWORKING) && defined(HAVE_COMPRESSION) && defined(HAVE_CONFIGFILE)
+void menu_first_run_download_start(void);
+#endif
 void menu_dialog_confirm(struct menu_state *menu_st);
 
 extern const menu_ctx_driver_t *menu_ctx_drivers[];
 
 extern menu_ctx_driver_t menu_ctx_ozone;
 extern menu_ctx_driver_t menu_ctx_rgui;
+extern menu_ctx_driver_t menu_ctx_pix16;
 extern menu_ctx_driver_t menu_ctx_mui;
+#ifdef HAVE_MATERIALUI
+bool materialui_popup_slider_matches(void *data, enum msg_hash_enums id,
+      const menu_rows_t *choices);
+void materialui_popup_slider_changed(struct menu_state *menu_st, rarch_setting_t *setting);
+#endif
 extern menu_ctx_driver_t menu_ctx_xmb;
+
+/* The camera preview. A menu driver shows it in a thumbnail of its own
+ * while menu_camera_preview_selected(), calling
+ * menu_camera_preview_frame() with that thumbnail every frame it is
+ * shown, and resets the thumbnail when it stops showing it, which
+ * closes the camera. The state says what, if anything, the thumbnail
+ * is receiving. */
+bool menu_camera_preview_selected(void);
+enum camera_preview_state menu_camera_preview_frame(gfx_thumbnail_t *thumbnail);
+void menu_camera_preview_stop(void);
+/* For a driver with a sink of its own (camera_driver_preview_open):
+ * polls the preview and tells the user once of a state that shows no
+ * picture. */
+enum camera_preview_state menu_camera_preview_poll(void);
+/* The two together, for a driver drawing with gfx_display: _update
+ * each frame, true while the preview is to be drawn (and the
+ * thumbnail reset once it is not); _draw a black box of @dims at
+ * @x, @y with the picture fitted in it. */
+bool menu_camera_preview_update(gfx_thumbnail_t *thumbnail);
+void menu_camera_preview_draw(gfx_thumbnail_t *thumbnail, void *userdata,
+      unsigned video_dims, float x, float y, unsigned dims);
+
+#if defined(HAVE_XMB) && defined(HAVE_GFX_WIDGETS)
+struct texture_image;
+/* A NULL image probes the built-in table without rasterising. */
+bool xmb_monochrome_image(const char *filename, struct texture_image *img);
+#endif
 
 RETRO_END_DECLS
 

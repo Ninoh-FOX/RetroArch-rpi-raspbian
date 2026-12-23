@@ -29,6 +29,7 @@
 #include <math.h>
 
 #include <vfs/vfs.h>
+#include <file/archive_mount.h>
 
 #include "../configuration.h"
 #include "../msg_hash.h"
@@ -54,10 +55,10 @@
  *
  * The bytes of one path are read once and handed to every font built
  * from it, and freed when the last of them is gone.  A rasterizer that
- * only reads what it is given (borrows_font_data) gets the shared
- * buffer; one that disposes of the bytes on its own schedule gets a
- * private copy - coretext, whose buffer is released by CoreGraphics
- * rather than at font teardown.
+ * only reads what it is given gets the shared buffer; one whose API
+ * lets go of the bytes on its own schedule (coretext: CoreGraphics'
+ * data provider) takes a hold of its own on the reference with
+ * font_driver_data_hold().
  * ------------------------------------------------------------------ */
 
 typedef struct font_file_ref
@@ -107,7 +108,7 @@ static font_list_head_t font_file_refs;
  * read into memory of their own. */
 static void font_file_data_free(RFILE *mapped, void *data)
 {
-#if defined(VFS_HAVE_FILE_MAPPING) && defined(HAVE_MMAP)
+#if defined(VFS_HAVE_FILE_MAPPING) && (defined(HAVE_MMAP) || defined(HAVE_ASSET_MOUNTS))
    if (mapped)
    {
       filestream_close(mapped);
@@ -125,41 +126,28 @@ static bool font_file_ref_read(font_file_ref_t *ref, const char *path)
    RFILE   *mapped = NULL;
    void    *data   = NULL;
    int64_t  len    = 0;
+   int64_t  ok;
 
 #if defined(VFS_HAVE_FILE_MAPPING) && defined(HAVE_MMAP)
-   /* Mapped where there is mmap(): the pages of a face are only read in
-    * as its glyphs are drawn, and stay the file's, so a fallback font
-    * of megabytes costs what is used of it rather than all of it. Every
-    * rasterizer only reads the bytes; one that keeps them is handed a
-    * copy. The file has to be replaced rather than rewritten while it
-    * is mapped - archive extraction renames each file into place - as
-    * a mapping does not survive the file being truncated under it.
-    * Win32 is left reading: a mapped file there cannot be replaced at
-    * all, which would stop the assets updating. */
-   {
-      RFILE *f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
-            RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS);
-      if (f)
-      {
-         int64_t        map_len = 0;
-         int64_t        size    = filestream_get_size(f);
-         const uint8_t *map     = filestream_get_mapped_ptr(f, &map_len);
-         if (map && size > 0 && map_len == size)
-         {
-            mapped = f;
-            data   = (void*)map;
-            len    = size;
-         }
-         else
-            filestream_close(f);
-      }
-   }
-   if (!mapped)
+   /* Only touch the pages used by this face. */
+   ok = filestream_read_file_or_map(path, &data, &len,
+         RETRO_VFS_FILE_ACCESS_HINT_FREQUENT_ACCESS, &mapped);
+   /* Some frontends refuse the mapping hint. */
+   if (!ok)
+      ok = filestream_read_file(path, &data, &len);
+#else
+#if defined(VFS_HAVE_FILE_MAPPING) && defined(HAVE_ASSET_MOUNTS)
+   /* Borrow archive bytes but keep loose Windows fonts replaceable. */
+   if (file_archive_mounted(0))
+      ok = filestream_read_file_or_map(path, &data, &len,
+            RETRO_VFS_FILE_ACCESS_HINT_SEQUENTIAL_BULK, &mapped);
+   else
 #endif
-   if (!filestream_read_file(path, &data, &len) || len <= 0)
+      ok = filestream_read_file(path, &data, &len);
+#endif
+   if (!ok || len <= 0)
    {
-      if (data)
-         free(data);
+      font_file_data_free(mapped, data);
       return false;
    }
 
@@ -261,8 +249,12 @@ static void font_file_ref_release(font_file_ref_t *ref)
    if (!ref)
       return;
 
+   /* A private copy is never in the list: no one takes it once its
+    * holders are gone, and the last of them frees it */
    if (!ref->path)
    {
+      if (retro_atomic_fetch_sub_int(&ref->refs, 1) != 1)
+         return;
       font_file_data_free(ref->mapped, ref->data);
       free(ref);
       return;
@@ -287,6 +279,81 @@ static void font_file_ref_release(font_file_ref_t *ref)
          return;
       }
    }
+}
+
+/* Another reference on @owner, for a rasterizer that hands the bytes
+ * to an API which lets go of them on a schedule of its own rather than
+ * at the font's free(). The caller's font holds @owner while init()
+ * runs, so its count is positive and this cannot race the bytes
+ * going. */
+void *font_driver_data_hold(void *owner)
+{
+   font_file_ref_t *ref = (font_file_ref_t*)owner;
+   if (!ref)
+      return NULL;
+   retro_atomic_fetch_add_int(&ref->refs, 1);
+   return ref;
+}
+
+/* Ends a hold from font_driver_data_hold(); from any thread */
+void font_driver_data_drop(void *hold)
+{
+   font_file_ref_release((font_file_ref_t*)hold);
+}
+
+#if defined(HAVE_THREADS) && defined(RETRO_ATOMIC_LOCK_FREE) && defined(RETRO_ATOMIC_HAS_PTR) && defined(HAVE_MENU)
+#define FONT_PRELOAD_THREADED
+struct font_preload
+{
+   sthread_t *thread;
+   char paths[2][PATH_MAX_LENGTH];
+   font_file_ref_t *refs[2];
+};
+
+static void font_preload_worker(void *arg)
+{
+   font_preload_t *job = (font_preload_t*)arg;
+   job->refs[0] = font_file_ref_acquire(job->paths[0]);
+   if (*job->paths[1])
+      job->refs[1] = font_file_ref_acquire(job->paths[1]);
+}
+#endif
+
+font_preload_t *font_driver_preload_begin(const char *first, const char *second)
+{
+#ifdef FONT_PRELOAD_THREADED
+   font_preload_t *job;
+   if (!first || !*first || strstr(first, "://")
+         || !(job = (font_preload_t*)calloc(1, sizeof(*job))))
+      return NULL;
+   if (strlcpy(job->paths[0], first, PATH_MAX_LENGTH) >= PATH_MAX_LENGTH
+         || (second && strlcpy(job->paths[1], second, PATH_MAX_LENGTH) >= PATH_MAX_LENGTH)
+         || !(job->thread = sthread_create(font_preload_worker, job)))
+   {
+      free(job);
+      return NULL;
+   }
+   return job;
+#else
+   (void)first;
+   (void)second;
+   return NULL;
+#endif
+}
+
+void font_driver_preload_end(font_preload_t *job)
+{
+#ifdef FONT_PRELOAD_THREADED
+   if (job)
+   {
+      sthread_join(job->thread);
+      font_file_ref_release(job->refs[0]);
+      font_file_ref_release(job->refs[1]);
+      free(job);
+   }
+#else
+   (void)job;
+#endif
 }
 
 /* ------------------------------------------------------------------
@@ -413,6 +480,18 @@ static retro_atomic_int_t font_fallback_state[FONT_FALLBACK_COUNT];
 static font_file_ref_t   *font_fallback_ref[FONT_FALLBACK_COUNT];
 #endif
 
+enum
+{
+   FONT_OWNER_MAIN = 0,
+   FONT_OWNER_VIDEO,
+   FONT_OWNER_COUNT
+};
+
+static unsigned font_driver_owner_here(void);
+/* Scoped to font creation on each context-owning thread. */
+static bool font_create_bloom[FONT_OWNER_COUNT];
+static bool font_create_bloom_ready[FONT_OWNER_COUNT];
+
 typedef struct font_cache_slot
 {
    struct font_cache_slot *next;
@@ -428,6 +507,7 @@ typedef struct font_cache
    /* The hash of the cells in use: map_small until a growth makes a
     * larger one */
    font_cache_slot_t **map;
+   uint32_t *blur_scratch;
    unsigned map_mask;
    font_cache_slot_t *map_small[FONT_CACHE_HASH_SIZE];
    font_cache_slot_t slots[FONT_CACHE_SLOTS];
@@ -446,6 +526,7 @@ typedef struct font_cache
    /* A frame wanted more cells than there were: grow when the next one
     * asks for the atlas */
    unsigned grow_frame;
+   unsigned next_unused;
    unsigned cand_count;
    unsigned cand_next;
    unsigned cand_frame;
@@ -466,6 +547,8 @@ typedef struct font_cache
    struct font_line_metrics metrics;
    float font_size;
    unsigned cell_dims;
+   unsigned raster_dims;
+   unsigned blur_radius;
    unsigned usage_counter;
    /* Per fallback: opened, or found to be of no use to this font */
    uint8_t fallback_done[FONT_FALLBACK_COUNT];
@@ -619,11 +702,9 @@ static void *font_cache_fallback_face(font_cache_t *c, int id,
    if (!ref || ref == c->ref)
       return NULL;
 
-   /* A rasterizer that takes the bytes would need a private copy of a
-    * file of megabytes for every font; stb reads them in place. */
-   *rast = c->rast->borrows_font_data ? c->rast : &stb_font_rasterizer;
+   *rast = c->rast;
    data  = ref->data;
-   if (!(c->fallback_face[id] = (*rast)->init(data, ref->len, 0,
+   if (!(c->fallback_face[id] = (*rast)->init(data, ref->len, ref, 0,
                c->font_size)))
       return NULL;
    c->fallback_rast[id] = *rast;
@@ -705,6 +786,15 @@ static font_cache_slot_t *font_cache_take_slot(font_cache_t *c)
          &font_frame_epoch);
    font_cache_slot_t *victim = NULL;
    font_cache_slot_t **link;
+
+   /* The initial cells start empty, in atlas order. None can be
+    * busy or hashed before it has been handed out once. */
+   if (c->next_unused < FONT_CACHE_SLOTS)
+   {
+      victim             = &c->slots[c->next_unused++];
+      victim->last_frame = frame;
+      return victim;
+   }
 
    if (c->full_set && c->full_frame == frame)
       return NULL;
@@ -865,6 +955,55 @@ static void font_cache_dirty_cell(struct font_atlas *atlas,
       font_dirty_rects_add(atlas->dirty_rect, &atlas->dirty_rects, pos, end);
 }
 
+/* Three box filters approximate a Gaussian without per-frame text copies. */
+static void font_cache_blur(font_cache_t *c, uint8_t *dst)
+{
+   unsigned w = VIDEO_SCALE_W(c->cell_dims), h = VIDEO_SCALE_H(c->cell_dims);
+   unsigned radius = c->blur_radius, pass, x, y, k;
+   unsigned diameter = 2 * radius + 1, area = diameter * diameter;
+   bool wide = c->atlas.format == FONT_ATLAS_FORMAT_A16;
+   unsigned pitch = c->atlas.width;
+   uint32_t *tmp = c->blur_scratch;
+   uint16_t *dst16 = wide ? (uint16_t*)(void*)dst : NULL;
+   for (pass = 0; pass < 3; pass++)
+   {
+      for (y = 0; y < h; y++)
+      {
+         unsigned sum = 0;
+         for (k = 0; k <= radius && k < w; k++)
+            sum += wide ? dst16[y * pitch + k] : dst[y * pitch + k];
+         for (x = 0; x < w; x++)
+         {
+            tmp[y * w + x] = sum;
+            if (x >= radius)
+               sum -= wide ? dst16[y * pitch + x - radius] : dst[y * pitch + x - radius];
+            if (x + radius + 1 < w)
+               sum += wide ? dst16[y * pitch + x + radius + 1] : dst[y * pitch + x + radius + 1];
+         }
+      }
+      for (x = 0; x < w; x++)
+      {
+         unsigned sum = 0;
+         for (k = 0; k <= radius && k < h; k++)
+            sum += tmp[k * w + x];
+         for (y = 0; y < h; y++)
+         {
+            unsigned value = (sum + area / 2) / area;
+            if (pass == 2)
+               value = MIN(value * 2, wide ? 65535u : 255u);
+            if (wide)
+               dst16[y * pitch + x] = (uint16_t)value;
+            else
+               dst[y * pitch + x] = (uint8_t)value;
+            if (y >= radius)
+               sum -= tmp[(y - radius) * w + x];
+            if (y + radius + 1 < h)
+               sum += tmp[(y + radius + 1) * w + x];
+         }
+      }
+   }
+}
+
 /* Out of line, so a hit needs none of the registers a miss saves */
 VIDEO_NOINLINE static const struct font_glyph *font_cache_miss(
       font_cache_t *c, uint32_t code)
@@ -914,16 +1053,40 @@ VIDEO_NOINLINE static const struct font_glyph *font_cache_miss(
       +  (size_t)VIDEO_SCALE_H(slot->glyph.atlas_pos) * c->atlas.width)
       * esz;
 
-   if (!rast->render_glyph(face, code, gi, dst, c->atlas.width,
-            c->cell_dims, c->atlas.format, &slot->glyph))
+   if (rast->atlas_bind)
+      rast->atlas_bind(face, c->atlas.buffer,
+            VIDEO_SCALE_PACK(c->atlas.width, c->atlas.height),
+            c->atlas.format);
+   if (c->blur_radius)
    {
-      /* Nothing to draw: the cell goes back as the oldest there is,
-       * free again at once - no frame has drawn from it since it was
-       * taken */
+      unsigned y;
+      for (y = 0; y < VIDEO_SCALE_H(c->cell_dims); y++)
+         memset(dst + (size_t)y * c->atlas.width * esz, 0,
+               (size_t)VIDEO_SCALE_W(c->cell_dims) * esz);
+      slot->glyph.dims = 0;
+      dst += (3 * c->blur_radius + 1) * (c->atlas.width + 1) * esz;
+   }
+   if (!rast->render_glyph(face, code, gi, dst, c->atlas.width,
+            c->raster_dims, c->atlas.format, &slot->glyph))
+   {
+      /* No frame drew from this cell, so it can be reused at once.
+       * Mark it nonempty in case the rasterizer wrote a partial glyph. */
+      slot->glyph.dims = c->cell_dims;
       slot->last_used  = c->usage_counter - 0x80000000u;
       slot->last_frame = 0;
       c->cand_count    = 0;
       return NULL;
+   }
+
+   if (c->blur_radius)
+   {
+      unsigned pad = 3 * c->blur_radius + 1;
+      dst -= pad * (c->atlas.width + 1) * esz;
+      font_cache_blur(c, dst);
+      slot->glyph.dims = VIDEO_SCALE_PACK(VIDEO_SCALE_W(slot->glyph.dims) + 2 * pad,
+            VIDEO_SCALE_H(slot->glyph.dims) + 2 * pad);
+      slot->glyph.draw_offset_x -= pad;
+      slot->glyph.draw_offset_y -= pad;
    }
 
    slot->charcode               = code;
@@ -1106,6 +1269,7 @@ static void font_cache_free(void *data)
    if (c->map != c->map_small)
       free(c->map);
    font_atlas_release(&c->atlas, c->atlas.buffer);
+   free(c->blur_scratch);
    free(c);
 }
 
@@ -1117,14 +1281,13 @@ static const font_renderer_driver_t font_cache_driver = {
    font_cache_free,
    NULL,
    "font_cache",
-   font_cache_get_line_metrics,
-   true
+   font_cache_get_line_metrics
 };
 
 /* Builds the cache around an opened face; takes @face and @ref */
 static font_cache_t *font_cache_new(const font_rasterizer_t *rast,
       void *face, font_file_ref_t *ref, float font_size,
-      enum font_atlas_format fmt)
+      enum font_atlas_format fmt, bool preload_ascii, bool bloom)
 {
    unsigned x, y, i;
    unsigned cell_w, cell_h;
@@ -1147,6 +1310,23 @@ static font_cache_t *font_cache_new(const font_rasterizer_t *rast,
     * texture limits and its size cannot overflow */
    if (!cell_w || !cell_h || cell_w > 255 || cell_h > 255)
       goto error;
+
+   c->raster_dims = c->cell_dims;
+   if (bloom)
+   {
+      if (MAX(cell_w, cell_h) >= 253)
+         goto error;
+      c->blur_radius = MIN(MAX(1, (unsigned)(font_size / 8.5f)),
+            (253 - MAX(cell_w, cell_h)) / 6);
+      if (!c->blur_radius)
+         goto error;
+      cell_w += 6 * c->blur_radius + 2;
+      cell_h += 6 * c->blur_radius + 2;
+      c->cell_dims = VIDEO_SCALE_PACK(cell_w, cell_h);
+      c->blur_scratch = (uint32_t*)malloc((size_t)cell_w * cell_h * sizeof(uint32_t));
+      if (!c->blur_scratch)
+         goto error;
+   }
 
    c->cols         = FONT_CACHE_COLS;
    c->rows         = FONT_CACHE_ROWS;
@@ -1172,11 +1352,15 @@ static font_cache_t *font_cache_new(const font_rasterizer_t *rast,
    }
 
    rast->get_line_metrics(face, &c->metrics);
-   c->pending_glyph.advance_x = (int)cell_w;
+   /* What the fallback faces mostly draw (CJK, Hangul) is a full
+    * width: one em. The cell is wider by the rasterizer's margins, and
+    * a line laid out on it moved once the real glyph arrived. */
+   c->pending_glyph.advance_x = (int)(font_size + 0.5f);
 
    /* Printable ASCII up front; control characters are never drawn */
-   for (i = 32; i < 127; i++)
-      font_cache_get_glyph(c, i);
+   if (preload_ascii)
+      for (i = 32; i < 127; i++)
+         font_cache_get_glyph(c, i);
 
    return c;
 
@@ -1184,6 +1368,7 @@ error:
    if (c)
    {
       free(c->atlas.buffer);
+      free(c->blur_scratch);
       free(c);
    }
    rast->free(face);
@@ -1212,12 +1397,6 @@ static retro_atomic_int_t font_driver_generation
  * they were last made for - so no list is shared and none is locked.
  * A font is freed on its own thread: one retired elsewhere is handed
  * to it (font_driver_free_deferred()). */
-enum
-{
-   FONT_OWNER_MAIN = 0,
-   FONT_OWNER_VIDEO,
-   FONT_OWNER_COUNT
-};
 
 static unsigned font_driver_owner_here(void)
 {
@@ -1278,6 +1457,11 @@ static void font_driver_release_renderer_state(
       bool is_threaded);
 
 static bool font_init_first(
+      const void **font_driver, void **font_handle,
+      void *video_data, const char *font_path, float font_size,
+      const font_renderer_t *backend, bool is_threaded);
+
+static bool font_init_first_bloom(
       const void **font_driver, void **font_handle,
       void *video_data, const char *font_path, float font_size,
       const font_renderer_t *backend, bool is_threaded);
@@ -1398,11 +1582,11 @@ static bool font_driver_rebuild(font_data_t *font,
 #ifdef HAVE_THREADS
    if (video_driver_thread_wrapper_active())
       ok = video_thread_font_init(&drv, &handle, font->video_data,
-            path, size, font->renderer, font_init_first,
+            path, size, font->renderer, font->bloom ? font_init_first_bloom : font_init_first,
             font->is_threaded);
    else
 #endif
-   ok = font_init_first(&drv, &handle, font->video_data, path, size,
+   ok = (font->bloom ? font_init_first_bloom : font_init_first)(&drv, &handle, font->video_data, path, size,
          font->renderer, font->is_threaded);
 
    if (!ok)
@@ -1503,6 +1687,15 @@ int font_renderer_create_default(
       void **handle, const char *font_path, unsigned font_size,
       enum font_atlas_format fmt)
 {
+   return font_renderer_create_with_preload(drv, handle, font_path,
+         font_size, fmt, true);
+}
+
+int font_renderer_create_with_preload(
+      const font_renderer_driver_t **drv,
+      void **handle, const char *font_path, unsigned font_size,
+      enum font_atlas_format fmt, bool preload_ascii)
+{
    static const font_rasterizer_t *font_backends[] = {
 #ifdef HAVE_FREETYPE
       &freetype_font_rasterizer,
@@ -1524,13 +1717,38 @@ int font_renderer_create_default(
       font_file_ref_t *entry = NULL;
       void            *f;
 
-      /* Ask the rasterizer where to look. It gets the requested path so
-       * it can resolve against it - freetype hands it to fontconfig,
-       * which answers with a system font when a fallback was asked
-       * for - and returns NULL to accept the request as it stands.
-       * Doing the lookup and the read here is what keeps file I/O out
-       * of the rasterizers entirely. */
+#ifdef HAVE_MENU
+      /* Skip system font discovery and ASCII preload for particles. */
+      if (font_path && !strcmp(font_path, FONT_DRIVER_PARTICLES))
       {
+         if (font_backends[i] != &stb_font_rasterizer)
+            continue;
+         preload_ascii = false;
+         face = FONT_DRIVER_PARTICLE_FACE;
+      }
+      else
+#endif
+#if defined(HAVE_FREETYPE) && defined(HAVE_STROKE_FALLBACK) && !defined(WIIU)
+      /* Give a requested file priority over the emergency stroke face. */
+      /* NULL requests the platform default (including the OSD).
+       * An explicit empty string selects the file-free face. */
+      if (font_backends[i] == &freetype_font_rasterizer && path)
+      {
+         if (!*path)
+            continue;
+         if (!(entry = font_file_ref_acquire(path)))
+         {
+            /* The next backend can draw without a file. Avoid opening
+             * the same missing asset again or initialising FreeType. */
+            font_path = "";
+            continue;
+         }
+      }
+      else
+#endif
+      {
+         /* A renderer can resolve the request to a system font or
+          * return NULL to accept it as it stands. */
          const char * const *cand = font_backends[i]->get_default_fonts
             ? font_backends[i]->get_default_fonts(font_path, &face)
             : NULL;
@@ -1546,50 +1764,29 @@ int font_renderer_create_default(
             }
          }
 
-         /* Nothing asked for and nothing offered: this backend has
-          * nothing to work with. */
          if (!path)
             continue;
+         if (*path)
+            entry = font_file_ref_acquire(path);
       }
 
-      /* One read per path, however many fonts are built from it.  A
-       * rasterizer that borrows gets the shared buffer and the cache
-       * holds the reference for as long as the font lives; one that
-       * takes ownership gets a copy and the reference is dropped
-       * here. */
-      if (path && *path)
+      /* The rasterizer borrows the bytes for the cache's lifetime. */
+      if (entry)
       {
-         if ((entry = font_file_ref_acquire(path)))
-         {
-            if (font_backends[i]->borrows_font_data)
-            {
-               data = entry->data;
-               len  = (int64_t)entry->len;
-            }
-            else
-            {
-               if ((data = (uint8_t*)malloc(entry->len)))
-               {
-                  memcpy(data, entry->data, entry->len);
-                  len = (int64_t)entry->len;
-               }
-               font_file_ref_release(entry);
-               entry = NULL;
-            }
-         }
+         data = entry->data;
+         len  = (int64_t)entry->len;
       }
 
-      /* A rasterizer that takes ownership does so the moment init() is
-       * called, not when it succeeds, so nothing is freed here on its
-       * behalf. A borrowing one frees nothing, so the reference is
-       * dropped below when it fails. */
-      if ((f = font_backends[i]->init(data, (size_t)len, face,
+      if ((f = font_backends[i]->init(data, (size_t)len, entry, face,
                   (float)font_size)))
       {
          font_cache_t *c = font_cache_new(font_backends[i], f, entry,
-               (float)font_size, fmt);
+               (float)font_size, fmt, preload_ascii,
+               font_create_bloom[font_driver_owner_here()]);
          if (!c)
             break;
+         if (font_create_bloom[font_driver_owner_here()])
+            font_create_bloom_ready[font_driver_owner_here()] = true;
          *handle = c;
          *drv    = &font_cache_driver;
          return 1;
@@ -1629,12 +1826,36 @@ static bool font_init_first(
    return true;
 }
 
+static bool font_init_first_bloom(
+      const void **font_driver, void **font_handle,
+      void *video_data, const char *font_path, float font_size,
+      const font_renderer_t *backend, bool is_threaded)
+{
+   unsigned owner = font_driver_owner_here();
+   bool saved = font_create_bloom[owner];
+   bool saved_ready = font_create_bloom_ready[owner];
+   bool ok, ready;
+   font_create_bloom[owner] = true;
+   font_create_bloom_ready[owner] = false;
+   ok = font_init_first(font_driver, font_handle, video_data,
+         font_path, font_size, backend, is_threaded);
+   ready = font_create_bloom_ready[owner];
+   font_create_bloom[owner] = saved;
+   font_create_bloom_ready[owner] = saved_ready;
+   if (ok && !ready)
+   {
+      if (backend->free)
+         backend->free(*font_handle, is_threaded);
+      *font_handle = NULL;
+      ok = false;
+   }
+   return ok;
+}
+
 #ifdef HAVE_LANGEXTRA
 /* ASCII:       0xxxxxxx  (c & 0x80) == 0x00
  * other start: 11xxxxxx  (c & 0xC0) == 0xC0
  * other cont:  10xxxxxx  (c & 0xC0) == 0x80
- * Neutral:
- * 0020 - 002F: 001xxxxx (c & 0xE0) == 0x20
  * misc. white space:
  * 2000 - 200D: 11100010 10000000 1000xxxx (c[2] < 0x8E) (3 bytes)
  * Hebrew:
@@ -1647,167 +1868,151 @@ static bool font_init_first(
 #define IS_ASCII(p)        ((*(p)&0x80) == 0x00)
 #define IS_MBSTART(p)      ((*(p)&0xC0) == 0xC0)
 #define IS_MBCONT(p)       ((*(p)&0xC0) == 0x80)
-#define IS_DIR_NEUTRAL(p)  ((*(p)&0xE0) == 0x20)
 #define IS_HEBREW(p)       ((*(p)&0xFE) == 0xD6)
 #define IS_ARABIC(p)       ((*(p)&0xFC) == 0xD8)
 #define IS_RTL(p)          (IS_HEBREW(p) || IS_ARABIC(p))
 #define GET_ID_ARABIC(p)   (((unsigned char)(p)[0] << 6) | ((unsigned char)(p)[1] & 0x3F))
 
+/* Presentation forms of the Arabic block by low byte: isolated, final,
+ * initial, medial; 0 where a letter has none */
+const uint16_t font_driver_arabic_shapes[0x100][0x4] = {
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0600 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
 
-/* Checks for miscellaneous whitespace characters in the range U+2000 to U+200D */
-static INLINE unsigned is_misc_ws(const unsigned char* src)
-{
-   unsigned res = 0;
-   if (*(src) == 0xE2) /* first byte */
-   {
-      src++;
-      if (*(src) == 0x80) /* second byte */
-      {
-         src++;
-         res = (*(src) < 0x8E); /* third byte */
-      }
-   }
-   return res;
-}
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0610 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+   { 0 },                               /* 0x0620 */
+   { 0xFE80 },
+   { 0xFE81, 0xFE82 },
+   { 0xFE83, 0xFE84 },
+   { 0xFE85, 0xFE86 },
+   { 0xFE87, 0xFE88 },
+   { 0xFE89, 0xFE8A, 0xFE8B, 0xFE8C },
+   { 0xFE8D, 0xFE8E },
+
+   { 0xFE8F, 0xFE90, 0xFE91, 0xFE92 },
+   { 0xFE93, 0xFE94 },
+   { 0xFE95, 0xFE96, 0xFE97, 0xFE98 },
+   { 0xFE99, 0xFE9A, 0xFE9B, 0xFE9C },
+   { 0xFE9D, 0xFE9E, 0xFE9F, 0xFEA0 },
+   { 0xFEA1, 0xFEA2, 0xFEA3, 0xFEA4 },
+   { 0xFEA5, 0xFEA6, 0xFEA7, 0xFEA8 },
+   { 0xFEA9, 0xFEAA },
+
+   { 0xFEAB, 0xFEAC },                  /* 0x0630 */
+   { 0xFEAD, 0xFEAE },
+   { 0xFEAF, 0xFEB0 },
+   { 0xFEB1, 0xFEB2, 0xFEB3, 0xFEB4 },
+   { 0xFEB5, 0xFEB6, 0xFEB7, 0xFEB8 },
+   { 0xFEB9, 0xFEBA, 0xFEBB, 0xFEBC },
+   { 0xFEBD, 0xFEBE, 0xFEBF, 0xFEC0 },
+   { 0xFEC1, 0xFEC2, 0xFEC3, 0xFEC4 },
+
+   { 0xFEC5, 0xFEC6, 0xFEC7, 0xFEC8 },
+   { 0xFEC9, 0xFECA, 0xFECB, 0xFECC },
+   { 0xFECD, 0xFECE, 0xFECF, 0xFED0 },
+   { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+   { 0 },                               /* 0x0640 */
+   { 0xFED1, 0xFED2, 0xFED3, 0xFED4 },
+   { 0xFED5, 0xFED6, 0xFED7, 0xFED8 },
+   { 0xFED9, 0xFEDA, 0xFEDB, 0xFEDC },
+   { 0xFEDD, 0xFEDE, 0xFEDF, 0xFEE0 },
+   { 0xFEE1, 0xFEE2, 0xFEE3, 0xFEE4 },
+   { 0xFEE5, 0xFEE6, 0xFEE7, 0xFEE8 },
+   { 0xFEE9, 0xFEEA, 0xFEEB, 0xFEEC },
+
+   { 0xFEED, 0xFEEE },
+   { 0xFEEF, 0xFEF0, 0xFBE8, 0xFBE9 },
+   { 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4 },
+   { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0650 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0660 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0670 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+   { 0 }, { 0 },
+   { 0xFB56, 0xFB57, 0xFB58, 0xFB59 },
+   { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0680 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0690 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06A0 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+   { 0 },
+   { 0xFB8E, 0xFB8F, 0xFB90, 0xFB91 },
+   { 0 }, { 0 },
+
+   { 0 }, { 0 }, { 0 },
+   { 0xFB92, 0xFB93, 0xFB94, 0xFB95 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06B0 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06C0 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+   { 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF },
+   { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06D0 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06E0 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+
+
+   { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06F0 */
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+   { 0 }, { 0 }, { 0 }, { 0 },
+};
 
 static INLINE unsigned font_get_arabic_replacement(
       const char* src, const char* start, const char* end)
 {
-   /* 0x0620 to 0x064F */
-   static const unsigned arabic_shape_map[0x100][0x4] = {
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0600 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0610 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0 },                               /* 0x0620 */
-      { 0xFE80 },
-      { 0xFE81, 0xFE82 },
-      { 0xFE83, 0xFE84 },
-      { 0xFE85, 0xFE86 },
-      { 0xFE87, 0xFE88 },
-      { 0xFE89, 0xFE8A, 0xFE8B, 0xFE8C },
-      { 0xFE8D, 0xFE8E },
-
-      { 0xFE8F, 0xFE90, 0xFE91, 0xFE92 },
-      { 0xFE93, 0xFE94 },
-      { 0xFE95, 0xFE96, 0xFE97, 0xFE98 },
-      { 0xFE99, 0xFE9A, 0xFE9B, 0xFE9C },
-      { 0xFE9D, 0xFE9E, 0xFE9F, 0xFEA0 },
-      { 0xFEA1, 0xFEA2, 0xFEA3, 0xFEA4 },
-      { 0xFEA5, 0xFEA6, 0xFEA7, 0xFEA8 },
-      { 0xFEA9, 0xFEAA },
-
-      { 0xFEAB, 0xFEAC },                  /* 0x0630 */
-      { 0xFEAD, 0xFEAE },
-      { 0xFEAF, 0xFEB0 },
-      { 0xFEB1, 0xFEB2, 0xFEB3, 0xFEB4 },
-      { 0xFEB5, 0xFEB6, 0xFEB7, 0xFEB8 },
-      { 0xFEB9, 0xFEBA, 0xFEBB, 0xFEBC },
-      { 0xFEBD, 0xFEBE, 0xFEBF, 0xFEC0 },
-      { 0xFEC1, 0xFEC2, 0xFEC3, 0xFEC4 },
-
-      { 0xFEC5, 0xFEC6, 0xFEC7, 0xFEC8 },
-      { 0xFEC9, 0xFECA, 0xFECB, 0xFECC },
-      { 0xFECD, 0xFECE, 0xFECF, 0xFED0 },
-      { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0 },                               /* 0x0640 */
-      { 0xFED1, 0xFED2, 0xFED3, 0xFED4 },
-      { 0xFED5, 0xFED6, 0xFED7, 0xFED8 },
-      { 0xFED9, 0xFEDA, 0xFEDB, 0xFEDC },
-      { 0xFEDD, 0xFEDE, 0xFEDF, 0xFEE0 },
-      { 0xFEE1, 0xFEE2, 0xFEE3, 0xFEE4 },
-      { 0xFEE5, 0xFEE6, 0xFEE7, 0xFEE8 },
-      { 0xFEE9, 0xFEEA, 0xFEEB, 0xFEEC },
-
-      { 0xFEED, 0xFEEE },
-      { 0xFEEF, 0xFEF0, 0xFBE8, 0xFBE9 },
-      { 0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4 },
-      { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0650 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0660 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0670 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0 }, { 0 },
-      { 0xFB56, 0xFB57, 0xFB58, 0xFB59 },
-      { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0680 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x0690 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06A0 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0 },
-      { 0xFB8E, 0xFB8F, 0xFB90, 0xFB91 },
-      { 0 }, { 0 },
-
-      { 0 }, { 0 }, { 0 },
-      { 0xFB92, 0xFB93, 0xFB94, 0xFB95 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06B0 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06C0 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-      { 0xFBFC, 0xFBFD, 0xFBFE, 0xFBFF },
-      { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06D0 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06E0 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-
-
-      { 0 }, { 0 }, { 0 }, { 0 },          /* 0x06F0 */
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-      { 0 }, { 0 }, { 0 }, { 0 },
-   };
    unsigned ret = 0;
    bool          prev_connected = false;
    bool          next_connected = false;
@@ -1838,7 +2043,7 @@ static INLINE unsigned font_get_arabic_replacement(
          unsigned char prev2_id = 0;
          const char*   prev2    = prev - 2;
 
-         if (prev2 >= start)
+         if ((prev2 >= start) && IS_ARABIC(prev2))
             prev2_id            = GET_ID_ARABIC(prev2);
 
          /* nonspacing diacritics 0x4b -- 0x5f */
@@ -1851,7 +2056,7 @@ static INLINE unsigned font_get_arabic_replacement(
                break;
          }
 
-         prev_connected = !!arabic_shape_map[prev2_id][2];
+         prev_connected = !!font_driver_arabic_shapes[prev2_id][2];
 
          switch (id)
          {
@@ -1865,7 +2070,7 @@ static INLINE unsigned font_get_arabic_replacement(
                return 0xFEFB + prev_connected;
          }
       }
-      prev_connected = !!arabic_shape_map[prev_id][2];
+      prev_connected = !!font_driver_arabic_shapes[prev_id][2];
    }
 
    if ((next + 1 < end) && IS_ARABIC(next))
@@ -1881,186 +2086,898 @@ static INLINE unsigned font_get_arabic_replacement(
          next_id = GET_ID_ARABIC(next);
       }
 
-      next_connected = !!arabic_shape_map[next_id][1];
+      next_connected = !!font_driver_arabic_shapes[next_id][1];
    }
 
    if ((ret =
-            arabic_shape_map[id][prev_connected | (next_connected <<
+            font_driver_arabic_shapes[id][prev_connected | (next_connected <<
                1)]))
       return ret;
-   return arabic_shape_map[id][prev_connected];
+   return font_driver_arabic_shapes[id][prev_connected];
 }
 /* clang-format on */
 
-/* True if any byte has bit 7 set.
- *
- * Everything the reshaper reacts to needs one: IS_MBCONT is 0x80-0xBF,
- * IS_HEBREW 0xD6-0xD7, IS_ARABIC 0xD8-0xDB. IS_DIR_NEUTRAL does match
- * ASCII 0x20-0x3F, but it is only consulted after an IS_RTL hit has
- * set reverse or entered a skip loop, which plain ASCII cannot reach.
- * So a message with no high bytes leaves the reshaper byte-identical
- * to the way it went in. */
-static INLINE bool font_msg_has_high_byte(const char *msg, size_t msg_len)
+/* Start of the first right-to-left character in msg, or msg + msg_len.
+ * Words with no byte at or above 0x80 are skipped whole: every
+ * right-to-left character is written with such bytes. */
+static const unsigned char *font_msg_find_rtl(const char *msg,
+      size_t msg_len)
 {
    const unsigned char *p = (const unsigned char*)msg;
    const unsigned char *e = p + msg_len;
    const size_t      mask = (size_t)~(size_t)0 / 0xFF * 0x80;
 
    while (p < e && ((uintptr_t)p & (sizeof(size_t) - 1)))
-      if (*p++ & 0x80)
-         return true;
+   {
+      if (IS_RTL(p))
+         return p;
+      p++;
+   }
 
    while (p + sizeof(size_t) <= e)
    {
       size_t w;
       memcpy(&w, p, sizeof(w));
       if (w & mask)
-         return true;
-      p += sizeof(size_t);
+      {
+         const unsigned char *q = p + sizeof(size_t);
+         for (; p < q; p++)
+            if (IS_RTL(p))
+               return p;
+      }
+      else
+         p += sizeof(size_t);
    }
 
-   while (p < e)
-      if (*p++ & 0x80)
-         return true;
-   return false;
+   for (; p < e; p++)
+      if (IS_RTL(p))
+         return p;
+   return e;
+}
+
+/* Bidi classes, a subset of the Unicode ones: the strong classes, the
+ * numbers, the weak separators, then the neutrals */
+enum font_bidi_class
+{
+   FONT_BIDI_L = 0,
+   FONT_BIDI_R,
+   FONT_BIDI_AL,
+   FONT_BIDI_EN,
+   FONT_BIDI_AN,
+   FONT_BIDI_ES,
+   FONT_BIDI_CS,
+   FONT_BIDI_ET,
+   FONT_BIDI_NSM,
+   FONT_BIDI_WS,
+   FONT_BIDI_ON
+};
+
+/* Characters a line can hold and be laid out. font_driver_render_msg's
+ * buffer cuts its input to 1023 bytes, so every line it draws fits; a
+ * longer line is drawn as typed. */
+#define FONT_BIDI_MAX_CHARS 1024
+/* Open brackets a line can nest, as in the Unicode algorithm, and pairs
+ * it can hold; brackets past them are not paired */
+#define FONT_BIDI_MAX_PAIRS 63
+/* Set in a lam's level once the lam-alef glyph before it stands for it,
+ * and in a resolved bracket's class while pairing */
+#define FONT_BIDI_TAKEN     0x80
+/* A level or class without that flag */
+#define FONT_BIDI_LEVEL(v)  ((v) & 0x7Fu)
+
+/* Length of the character at p: its lead byte and every continuation
+ * byte after it, never reaching end. Stepping back over continuation
+ * bytes finds the same boundaries. */
+static unsigned font_bidi_char_len(const unsigned char *p,
+      const unsigned char *end)
+{
+   const unsigned char *q = p + 1;
+   while (q < end && IS_MBCONT(q))
+      q++;
+   return (unsigned)(q - p);
+}
+
+/* Start of the character before p, never before start */
+static const unsigned char *font_bidi_prev(const unsigned char *p,
+      const unsigned char *start)
+{
+   p--;
+   while (p > start && IS_MBCONT(p))
+      p--;
+   return p;
+}
+
+/* Class of the n-byte character at p, from the Unicode tables for
+ * ASCII, Latin-1, the Hebrew and Arabic blocks and general punctuation.
+ * Everything else is left-to-right. */
+static unsigned char font_bidi_class(const unsigned char *p, unsigned n)
+{
+   unsigned c = *p;
+   unsigned cp;
+
+   if (c < 0x80)
+   {
+      if (c >= '0' && c <= '9')
+         return FONT_BIDI_EN;
+      if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')
+         return FONT_BIDI_L;
+      switch (c)
+      {
+         case ' ':
+         case '\t':
+            return FONT_BIDI_WS;
+         case '+':
+         case '-':
+            return FONT_BIDI_ES;
+         case ',':
+         case '.':
+         case '/':
+         case ':':
+            return FONT_BIDI_CS;
+         case '#':
+         case '$':
+         case '%':
+            return FONT_BIDI_ET;
+      }
+      return FONT_BIDI_ON;
+   }
+
+   if (n == 2 && c < 0xE0)
+   {
+      cp = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+      if (cp < 0x100)
+      {
+         if (cp == 0xA0)
+            return FONT_BIDI_CS;
+         if ((cp >= 0xA2 && cp <= 0xA5) || cp == 0xB0 || cp == 0xB1)
+            return FONT_BIDI_ET;
+         if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9)
+            return FONT_BIDI_EN;
+         if (cp < 0xC0 && cp != 0xAA && cp != 0xB5 && cp != 0xBA)
+            return FONT_BIDI_ON;
+         if (cp == 0xD7 || cp == 0xF7)
+            return FONT_BIDI_ON;
+         return FONT_BIDI_L;
+      }
+      if (cp >= 0x300 && cp <= 0x36F)
+         return FONT_BIDI_NSM;
+      if (cp >= 0x590 && cp <= 0x5FF)
+      {
+         if (     (cp >= 0x591 && cp <= 0x5BD)
+               || cp == 0x5BF || cp == 0x5C1 || cp == 0x5C2
+               || cp == 0x5C4 || cp == 0x5C5 || cp == 0x5C7)
+            return FONT_BIDI_NSM;
+         return FONT_BIDI_R;
+      }
+      if (cp >= 0x600 && cp <= 0x6FF)
+      {
+         if (cp <= 0x605 || (cp >= 0x660 && cp <= 0x669)
+               || cp == 0x66B || cp == 0x66C || cp == 0x6DD)
+            return FONT_BIDI_AN;
+         if (cp >= 0x6F0 && cp <= 0x6F9)
+            return FONT_BIDI_EN;
+         if (cp == 0x609 || cp == 0x60A || cp == 0x66A)
+            return FONT_BIDI_ET;
+         if (cp == 0x60C)
+            return FONT_BIDI_CS;
+         if (     cp == 0x606 || cp == 0x607 || cp == 0x60E || cp == 0x60F
+               || cp == 0x6DE || cp == 0x6E9)
+            return FONT_BIDI_ON;
+         if (     (cp >= 0x610 && cp <= 0x61A)
+               || (cp >= 0x64B && cp <= 0x65F)
+               ||  cp == 0x670
+               || (cp >= 0x6D6 && cp <= 0x6DC)
+               || (cp >= 0x6DF && cp <= 0x6E4)
+               ||  cp == 0x6E7 || cp == 0x6E8
+               || (cp >= 0x6EA && cp <= 0x6ED))
+            return FONT_BIDI_NSM;
+         return FONT_BIDI_AL;
+      }
+   }
+   else if (n == 3 && c == 0xE2)
+   {
+      cp = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+      if (cp >= 0x2000 && cp <= 0x200D)
+         return FONT_BIDI_WS;
+      if (cp == 0x200E)
+         return FONT_BIDI_L;
+      if (cp == 0x200F)
+         return FONT_BIDI_R;
+      if (cp == 0x202F || cp == 0x2044)
+         return FONT_BIDI_CS;
+      if (cp >= 0x2030 && cp <= 0x2034)
+         return FONT_BIDI_ET;
+      if (cp == 0x2028 || cp == 0x205F)
+         return FONT_BIDI_WS;
+      if (     (cp >= 0x2010 && cp <= 0x2027)
+            || (cp >= 0x2035 && cp <= 0x205E))
+         return FONT_BIDI_ON;
+      if (cp >= 0x20A0 && cp <= 0x20CF)
+         return FONT_BIDI_ET;
+   }
+   return FONT_BIDI_L;
+}
+
+/* Gives paired brackets a direction from what they hold and what comes
+ * before them. lv[] holds the classes of the n characters of the line
+ * from line to eol, of direction dir. */
+static void font_bidi_pair_brackets(const unsigned char *line,
+      const unsigned char *eol, unsigned char *lv, size_t n,
+      unsigned char dir)
+{
+   static const char    brackets[] = "()[]{}";
+   uint16_t             opened[FONT_BIDI_MAX_PAIRS];
+   uint16_t             pair[FONT_BIDI_MAX_PAIRS][2];
+   unsigned char        opened_ch[FONT_BIDI_MAX_PAIRS];
+   const unsigned char *p     = line;
+   size_t               i, j;
+   size_t               depth = 0;
+   size_t               pairs = 0;
+
+   /* A closing bracket pairs with the nearest open one of its kind and
+    * drops any opened after it */
+   for (i = 0; i < n; i++, p += font_bidi_char_len(p, eol))
+   {
+      const char *m;
+      size_t      k;
+      if (     lv[i] != FONT_BIDI_ON
+            || !(m = (const char*)memchr(brackets, *p,
+                  sizeof(brackets) - 1)))
+         continue;
+      if (!((m - brackets) & 1))
+      {
+         if (depth == FONT_BIDI_MAX_PAIRS)
+            break;
+         opened[depth]      = (uint16_t)i;
+         opened_ch[depth++] = *p;
+         continue;
+      }
+      for (j = depth; j > 0; j--)
+         if (opened_ch[j - 1] == (unsigned char)m[-1])
+            break;
+      if (!j)
+         continue;
+      if (pairs == FONT_BIDI_MAX_PAIRS)
+         break;
+      /* Kept in the order of their opening brackets */
+      for (k = pairs++; k > 0 && pair[k - 1][0] > opened[j - 1]; k--)
+      {
+         pair[k][0] = pair[k - 1][0];
+         pair[k][1] = pair[k - 1][1];
+      }
+      pair[k][0] = opened[j - 1];
+      pair[k][1] = (uint16_t)i;
+      depth      = j - 1;
+   }
+   if (!pairs)
+      return;
+
+   /* A pair takes the line's direction when it holds that direction,
+    * numbers counting as right-to-left. One that holds only the other
+    * direction takes the direction before it. Brackets given one are
+    * flagged for the marks after them. */
+   for (j = 0; j < pairs; j++)
+   {
+      unsigned char to = FONT_BIDI_ON;
+      for (i = pair[j][0] + 1; i < pair[j][1] && to != dir; i++)
+         if (FONT_BIDI_LEVEL(lv[i]) <= FONT_BIDI_AN)
+            to = (FONT_BIDI_LEVEL(lv[i]) == FONT_BIDI_L)
+               ? FONT_BIDI_L : FONT_BIDI_R;
+      if (to == FONT_BIDI_ON)
+         continue;
+      if (to != dir)
+      {
+         to = dir;
+         for (i = pair[j][0]; i > 0; i--)
+            if (FONT_BIDI_LEVEL(lv[i - 1]) <= FONT_BIDI_AN)
+            {
+               to = (FONT_BIDI_LEVEL(lv[i - 1]) == FONT_BIDI_L)
+                  ? FONT_BIDI_L : FONT_BIDI_R;
+               break;
+            }
+      }
+      lv[pair[j][0]] = to | FONT_BIDI_TAKEN;
+      lv[pair[j][1]] = to | FONT_BIDI_TAKEN;
+   }
+
+   /* Marks on a bracket take its direction */
+   for (i = pair[0][0], p = line; i > 0; i--)
+      p += font_bidi_char_len(p, eol);
+   for (i = pair[0][0]; i < n; i++)
+   {
+      unsigned k = font_bidi_char_len(p, eol);
+      if (lv[i] & FONT_BIDI_TAKEN)
+      {
+         unsigned char to = FONT_BIDI_LEVEL(lv[i]);
+         lv[i]            = to;
+         for (p += k; i + 1 < n; p += k)
+         {
+            k = font_bidi_char_len(p, eol);
+            if (font_bidi_class(p, k) != FONT_BIDI_NSM)
+               break;
+            lv[++i] = to;
+         }
+         continue;
+      }
+      p += k;
+   }
+}
+
+/* Resolves the levels of the line from line to eol with a single-line
+ * subset of the Unicode bidi algorithm: lv[] gets the level of each
+ * character in typed order and *base the line's. Returns the number of
+ * characters, 0 for a line with nothing right-to-left, or (size_t)-1
+ * for one over cap characters. */
+static size_t font_bidi_layout_line(const unsigned char *line,
+      const unsigned char *eol, unsigned char *lv, size_t cap,
+      unsigned char *base)
+{
+   const unsigned char *p;
+   size_t               i, j;
+   size_t               n       = 0;
+   unsigned char        dir     = FONT_BIDI_ON;
+   unsigned char        strong;
+   bool                 has_rtl = false;
+
+   /* The first strong character sets the line's direction */
+   for (p = line; p < eol; n++)
+   {
+      unsigned k;
+      if (n == cap)
+         return (size_t)-1;
+      k     = font_bidi_char_len(p, eol);
+      lv[n] = font_bidi_class(p, k);
+      if (     lv[n] == FONT_BIDI_R || lv[n] == FONT_BIDI_AL
+            || lv[n] == FONT_BIDI_AN)
+         has_rtl = true;
+      if (dir == FONT_BIDI_ON && lv[n] <= FONT_BIDI_AL)
+         dir = (lv[n] == FONT_BIDI_L) ? FONT_BIDI_L : FONT_BIDI_R;
+      p += k;
+   }
+   if (!has_rtl)
+      return 0;
+   if (dir == FONT_BIDI_ON)
+      dir = FONT_BIDI_L;
+
+   /* A mark takes the class of what it sits on. A European number after
+    * Arabic is an Arabic number, and Arabic is right-to-left. */
+   strong = dir;
+   for (i = 0; i < n; i++)
+   {
+      if (lv[i] == FONT_BIDI_NSM)
+         lv[i] = i ? lv[i - 1] : dir;
+      if (lv[i] <= FONT_BIDI_AL)
+         strong = lv[i];
+      if (lv[i] == FONT_BIDI_EN && strong == FONT_BIDI_AL)
+         lv[i] = FONT_BIDI_AN;
+   }
+   for (i = 0; i < n; i++)
+      if (lv[i] == FONT_BIDI_AL)
+         lv[i] = FONT_BIDI_R;
+
+   /* A separator between two numbers of a kind is part of them: either
+    * separator between European numbers, a common one between Arabic */
+   for (i = 1; i + 1 < n; i++)
+      if (     lv[i - 1] == lv[i + 1]
+            && (  (lv[i] == FONT_BIDI_ES && lv[i - 1] == FONT_BIDI_EN)
+               || (lv[i] == FONT_BIDI_CS && (lv[i - 1] == FONT_BIDI_EN
+                     || lv[i - 1] == FONT_BIDI_AN))))
+         lv[i] = lv[i - 1];
+
+   /* So are terminators next to a European number; other separators
+    * are neutral */
+   for (i = 0; i < n; i = j)
+   {
+      j = i + 1;
+      if (lv[i] == FONT_BIDI_ET)
+      {
+         unsigned char to = FONT_BIDI_ON;
+         while (j < n && lv[j] == FONT_BIDI_ET)
+            j++;
+         if (     (i > 0 && lv[i - 1] == FONT_BIDI_EN)
+               || (j < n && lv[j] == FONT_BIDI_EN))
+            to = FONT_BIDI_EN;
+         memset(lv + i, to, j - i);
+      }
+      else if (lv[i] == FONT_BIDI_ES || lv[i] == FONT_BIDI_CS)
+         lv[i] = FONT_BIDI_ON;
+   }
+
+   /* A European number after a left-to-right character is
+    * left-to-right */
+   strong = dir;
+   for (i = 0; i < n; i++)
+      if (lv[i] <= FONT_BIDI_R)
+         strong = lv[i];
+      else if (lv[i] == FONT_BIDI_EN && strong == FONT_BIDI_L)
+         lv[i] = FONT_BIDI_L;
+
+   font_bidi_pair_brackets(line, eol, lv, n, dir);
+
+   /* A neutral run takes the direction on both sides of it, numbers
+    * counting as right-to-left, or else the line's. Either end of the
+    * line counts as the line's direction, so trailing whitespace takes
+    * the line's level. */
+   for (i = 0; i < n; i = j)
+   {
+      unsigned char before = dir;
+      unsigned char after  = dir;
+      j = i + 1;
+      if (lv[i] < FONT_BIDI_WS)
+         continue;
+      while (j < n && lv[j] >= FONT_BIDI_WS)
+         j++;
+      if (i > 0)
+         before = (lv[i - 1] == FONT_BIDI_L) ? FONT_BIDI_L : FONT_BIDI_R;
+      if (j < n)
+         after  = (lv[j]     == FONT_BIDI_L) ? FONT_BIDI_L : FONT_BIDI_R;
+      memset(lv + i, (before == after) ? before : dir, j - i);
+   }
+
+   /* Right-to-left is level 1, a number 2, and left-to-right 0 in a
+    * left-to-right line or 2 in a right-to-left one */
+   for (i = 0; i < n; i++)
+   {
+      if (lv[i] == FONT_BIDI_R)
+         lv[i] = 1;
+      else if (lv[i] != FONT_BIDI_L || dir == FONT_BIDI_R)
+         lv[i] = 2;
+      else
+         lv[i] = 0;
+   }
+
+   *base = (dir == FONT_BIDI_R);
+   return n;
+}
+
+typedef struct
+{
+   const unsigned char *line;
+   const unsigned char *eol;
+   unsigned char       *lv;
+   unsigned char       *dst;
+   unsigned char       *dst_max;
+   bool                 full;
+} font_bidi_emit_t;
+
+/* Copies p to q to the output, cut at a character boundary when it
+ * does not fit */
+static void font_bidi_copy(font_bidi_emit_t *e, const unsigned char *p,
+      const unsigned char *q)
+{
+   size_t k = (size_t)(q - p);
+   if (k > (size_t)(e->dst_max - e->dst))
+   {
+      k       = (size_t)(e->dst_max - e->dst);
+      e->full = true;
+      while (k > 0 && IS_MBCONT(p + k))
+         k--;
+   }
+   memcpy(e->dst, p, k);
+   e->dst += k;
+}
+
+/* Writes character i, from p to q, of a right-to-left run whose first
+ * character is i0 at start: Arabic shaped from its neighbours in typed
+ * order, brackets mirrored */
+static void font_bidi_put_rtl(font_bidi_emit_t *e, size_t i,
+      const unsigned char *p, const unsigned char *q,
+      size_t i0, const unsigned char *start)
+{
+   static const char pairs[] = "()[]{}<>";
+   size_t            k       = (size_t)(q - p);
+   unsigned          r       = 0;
+
+   if (k == 2 && IS_ARABIC(p))
+      r = font_get_arabic_replacement((const char*)p,
+            (const char*)e->line, (const char*)e->eol);
+
+   if ((size_t)(e->dst_max - e->dst) < (r ? 3 : k))
+   {
+      e->full = true;
+      return;
+   }
+
+   if (r)
+   {
+      /* A lam-alef glyph stands for the lam too: the lam before the
+       * alef, behind any diacritics, is not drawn again */
+      if (r >= 0xFEF5 && r <= 0xFEFC)
+      {
+         const unsigned char *y = p;
+         while (i > i0)
+         {
+            const unsigned char *x = font_bidi_prev(y, start);
+            unsigned char        id;
+            i--;
+            if (y - x != 2 || !IS_ARABIC(x))
+               break;
+            if ((id = (unsigned char)GET_ID_ARABIC(x)) == 0x44)
+            {
+               e->lv[i] |= FONT_BIDI_TAKEN;
+               break;
+            }
+            /* nonspacing diacritics 0x4b -- 0x5f */
+            if (id < 0x4B || id > 0x5F)
+               break;
+            y = x;
+         }
+      }
+      /* Every replacement is a presentation form: three bytes */
+      *e->dst++ = 0xE0 | ( r >> 12);
+      *e->dst++ = 0x80 | ((r >>  6) & 0x3F);
+      *e->dst++ = 0x80 | ( r        & 0x3F);
+   }
+   else
+   {
+      const char *m;
+      memcpy(e->dst, p, k);
+      if (k == 1 && (m = (const char*)memchr(pairs, *p, sizeof(pairs) - 1)))
+         *e->dst = (unsigned char)pairs[(m - pairs) ^ 1];
+      e->dst += k;
+   }
+}
+
+/* Writes characters i0 to i1, from b0 to b1, all at level or above, in
+ * visual order. At an even level its own characters keep their order
+ * and go out in one copy per run; at an odd level they go out last to
+ * first. Runs above the level are laid out inside, in their place. */
+static void font_bidi_emit(font_bidi_emit_t *e, size_t i0, size_t i1,
+      const unsigned char *b0, const unsigned char *b1, unsigned level)
+{
+   const unsigned char *p;
+   const unsigned char *q;
+   size_t               i, j;
+
+   if (!(level & 1))
+   {
+      for (i = i0, p = b0; i < i1 && !e->full; i = j, p = q)
+      {
+         bool up = FONT_BIDI_LEVEL(e->lv[i]) > level;
+         for (j = i, q = p; j < i1
+               && (FONT_BIDI_LEVEL(e->lv[j]) > level) == up; j++)
+            q += font_bidi_char_len(q, b1);
+         if (up)
+            font_bidi_emit(e, i, j, p, q, level + 1);
+         else
+            font_bidi_copy(e, p, q);
+      }
+      return;
+   }
+
+   for (i = i1, p = b1; i > i0 && !e->full; i = j, p = q)
+   {
+      bool up = FONT_BIDI_LEVEL(e->lv[i - 1]) > level;
+      for (j = i, q = p; j > i0
+            && (FONT_BIDI_LEVEL(e->lv[j - 1]) > level) == up; j--)
+         q = font_bidi_prev(q, b0);
+      if (up)
+         font_bidi_emit(e, j, i, q, p, level + 1);
+      else
+      {
+         /* Last to first, but a base goes out before the marks on it,
+          * so the renderer draws each mark over its own base */
+         const unsigned char *c = p;
+         size_t               k = i;
+         while (k > j && !e->full)
+         {
+            const unsigned char *x = font_bidi_prev(c, q);
+            const unsigned char *y;
+            size_t               m = k - 1;
+            size_t               t;
+            while (m > j && font_bidi_class(x, font_bidi_char_len(x, p))
+                  == FONT_BIDI_NSM)
+            {
+               x = font_bidi_prev(x, q);
+               m--;
+            }
+            for (t = m, y = x; t < k && !e->full; t++)
+            {
+               const unsigned char *z = y + font_bidi_char_len(y, p);
+               if (!(e->lv[t] & FONT_BIDI_TAKEN))
+                  font_bidi_put_rtl(e, t, y, z, j, q);
+               y = z;
+            }
+            k = m;
+            c = x;
+         }
+      }
+   }
+}
+
+/* font_driver_reshape_msg() for a msg whose first right-to-left
+ * character is at eol */
+static INLINE char* font_driver_reshape_rtl(const char* msg, size_t msg_len,
+      const unsigned char *eol, unsigned char *s, size_t len,
+      size_t *out_len)
+{
+   unsigned char        lv[FONT_BIDI_MAX_CHARS];
+   font_bidi_emit_t     e;
+   const unsigned char *line = (const unsigned char*)msg;
+   const unsigned char *end  = line + msg_len;
+
+   /* A message after U+202D LEFT-TO-RIGHT OVERRIDE is already in visual
+    * order: drawn as given, without the mark */
+   if (     msg_len >= 3 && line[0] == 0xE2 && line[1] == 0x80
+         && line[2] == 0xAD)
+   {
+      *out_len = msg_len - 3;
+      return (char*)msg + 3;
+   }
+
+   /* Output is at most 1.5 times its input, two bytes of Arabic making
+    * a three-byte presentation form, so input that could outgrow the
+    * buffer is cut to fit at a character boundary */
+   if (msg_len + msg_len / 2 > len - 1)
+   {
+      msg_len = (len - 1) / 3 * 2 + ((len - 1) % 3 != 0);
+      while (msg_len > 0 && IS_MBCONT(line + msg_len))
+         msg_len--;
+      end = line + msg_len;
+      if (eol > end)
+         eol = end;
+   }
+
+   e.lv      = lv;
+   e.dst     = s;
+   e.dst_max = s + len - 1;
+   e.full    = false;
+
+   /* The lines before the first right-to-left one go out as typed */
+   while (eol > line && eol[-1] != '\n')
+      eol--;
+   if (eol > line)
+      font_bidi_copy(&e, line, eol);
+   line = eol;
+
+   for (;;)
+   {
+      const unsigned char *p;
+      size_t               n    = 0;
+      unsigned char        base = 0;
+
+      if (!(eol = (const unsigned char*)memchr(line, '\n',
+                  (size_t)(end - line))))
+         eol = end;
+
+      for (p = line; p < eol && !IS_RTL(p); p++);
+      if (p < eol && (n = font_bidi_layout_line(line, eol, lv,
+                  FONT_BIDI_MAX_CHARS, &base)) == (size_t)-1)
+         n = 0;
+
+      if (!n)
+         font_bidi_copy(&e, line, eol);
+      else
+      {
+         e.line = line;
+         e.eol  = eol;
+         font_bidi_emit(&e, 0, n, line, eol, base);
+      }
+
+      if (e.full || eol == end || e.dst == e.dst_max)
+         break;
+      *e.dst++ = '\n';
+      line     = eol + 1;
+   }
+
+   *e.dst   = '\0';
+   *out_len = (size_t)(e.dst - s);
+   return (char*)s;
 }
 
 static char* font_driver_reshape_msg(const char* msg, size_t msg_len,
       unsigned char *s, size_t len, size_t *out_len)
 {
-   const unsigned char *src;
-   bool                 reverse    = false;
-   /* worst case transformations are 2 bytes to 4 bytes -- aliaspider */
-   size_t               _len       = (msg_len * 2) + 1;
-   unsigned char       *dst        = s;
-   /* Highest dst that can still take the longest sequence emitted
-    * below (4 bytes) plus the terminator. The 2x estimate above only
-    * holds while the walk moves forward; the reverse pass can step
-    * back over bytes it has already emitted, so output length is not
-    * actually bounded by the input length and the buffer has to be
-    * bounded directly. */
-   unsigned char       *dst_max    = s + len - 5;
+   const unsigned char *eol = font_msg_find_rtl(msg, msg_len);
 
-   /* Nothing to reshape: hand back the input and skip both the walk
+   /* Nothing right-to-left: hand back the input and skip both the walk
     * and the copy into s. This is every English HUD string, including
-    * the statistics block s is sized for. */
-   if (!font_msg_has_high_byte(msg, msg_len))
+    * the statistics overlay. */
+   if (eol == (const unsigned char*)msg + msg_len || !len)
    {
       *out_len = msg_len;
       return (char*)msg;
    }
+   return font_driver_reshape_rtl(msg, msg_len, eol, s, len, out_len);
+}
 
-   if (len < _len)
+size_t font_driver_layout_line(const char *msg, size_t msg_len,
+      char *s, size_t len, bool *rtl)
+{
+   const unsigned char *p   = (const unsigned char*)msg;
+   const unsigned char *end = p + msg_len;
+   const unsigned char *eol = p;
+   size_t               out_len;
+
+   /* Not font_msg_find_rtl(): this runs once per label, and a second
+    * caller would keep that scan from being inlined into the drawing
+    * path */
+   while (eol < end && !IS_RTL(eol))
+      eol++;
+   *rtl = false;
+   if (     eol == end
+         || len < FONT_LAYOUT_LINE_SIZE
+         || msg_len + msg_len / 2 + 1 > len
+         || memchr(msg, '\n', msg_len)
+         || (msg_len >= 3 && p[0] == 0xE2 && p[1] == 0x80 && p[2] == 0xAD))
+      return 0;
+
+   /* The first strong character sets the line's direction */
+   while (p < end)
    {
-      /* Input too long for the buffer: truncate to fit.
-       * With a 512-byte caller buffer the limit is 255 source bytes,
-       * which exceeds any realistic on-screen message.  This path
-       * is effectively dead code for normal HUD/OSD rendering.
-       *
-       * Place the truncated, null-terminated copy in the upper half
-       * of the buffer (offset len/2).  The output grows forward
-       * from s[0] at most 2x the source consumption rate, so
-       * dst can never overtake src: after consuming k source bytes,
-       * dst <= 2k while src = len/2 + k, and 2k < len/2 + k
-       * holds for all k < len/2, which is guaranteed since
-       * msg_len < len/2. */
-      unsigned char *copy_dst;
-      msg_len = (len / 2) - 1;
-      /* Back up to a UTF-8 character boundary */
-      while (msg_len > 0 && IS_MBCONT((const unsigned char*)&msg[msg_len]))
-         msg_len--;
-      copy_dst = s + (len / 2);
-      memcpy(copy_dst, msg, msg_len);
-      copy_dst[msg_len] = '\0';
-      msg = (const char*)copy_dst;
+      unsigned      k = font_bidi_char_len(p, end);
+      unsigned char c = font_bidi_class(p, k);
+      if (c <= FONT_BIDI_AL)
+      {
+         *rtl = (c != FONT_BIDI_L);
+         break;
+      }
+      p += k;
    }
 
-   src = (const unsigned char*)msg;
+   /* The buffer is big enough that nothing is cut */
+   font_driver_reshape_rtl(msg, msg_len, eol, (unsigned char*)s, len,
+         &out_len);
+   return out_len;
+}
 
-   while ((*src || reverse) && dst < dst_max)
+bool font_driver_is_mark(const char *s, size_t len)
+{
+   return font_bidi_class((const unsigned char*)s, (unsigned)len)
+      == FONT_BIDI_NSM;
+}
+
+/* Bytes the reshaper writes for the k-byte character at p of the line
+ * from line to eol: three for an Arabic letter it shapes, none for a lam
+ * the lam-alef glyph after it stands for, k for anything else */
+static size_t font_bidi_out_len(const unsigned char *p, unsigned k,
+      const unsigned char *line, const unsigned char *eol)
+{
+   if (k != 2 || !IS_ARABIC(p))
+      return k;
+   if ((unsigned char)GET_ID_ARABIC(p) == 0x44)
    {
-      if (reverse)
+      const unsigned char *q = p + 2;
+      while (     q + 1 < eol && IS_ARABIC(q)
+               && (unsigned char)GET_ID_ARABIC(q) > 0x4A
+               && (unsigned char)GET_ID_ARABIC(q) < 0x60)
+         q += 2;
+      if (q + 1 < eol && IS_ARABIC(q))
       {
-         src--;
-         while (src > (const unsigned char*)msg && IS_MBCONT(src))
-            src--;
-
-         if (src >= (const unsigned char*)msg && (IS_RTL(src) || IS_DIR_NEUTRAL(src) || is_misc_ws(src)))
-         {
-            if (IS_ARABIC(src))
-            {
-               unsigned replacement = font_get_arabic_replacement(
-                     (const char*)src, msg, (const char*)msg + msg_len);
-
-               if (replacement)
-               {
-                  if (replacement < 0x80)
-                     *dst++ = replacement;
-                  else if (replacement < 0x800)
-                  {
-                     *dst++ = 0xC0 | (replacement >> 6);
-                     *dst++ = 0x80 | (replacement       & 0x3F);
-                  }
-                  else if (replacement < 0x10000)
-                  {
-                     /* merged glyphs */
-                     if ((replacement >= 0xFEF5) && (replacement <= 0xFEFC))
-                        src -= 2;
-
-                     *dst++ = 0xE0 | ( replacement >> 12);
-                     *dst++ = 0x80 | ((replacement >>  6) & 0x3F);
-                     *dst++ = 0x80 | ( replacement        & 0x3F);
-                  }
-                  else
-                  {
-                     *dst++ = 0xF0 |  (replacement >> 18);
-                     *dst++ = 0x80 | ((replacement >> 12) & 0x3F);
-                     *dst++ = 0x80 | ((replacement >>  6) & 0x3F);
-                     *dst++ = 0x80 | ( replacement        & 0x3F);
-                  }
-
-                  continue;
-               }
-            }
-
-            *dst++ = *src++;
-            while (IS_MBCONT(src) && dst < dst_max)
-               *dst++ = *src++;
-            src--;
-
-            while (IS_MBCONT(src))
-               src--;
-         }
-         else
-         {
-            reverse = false;
-            src++;
-            while (  IS_MBCONT(src)
-                  || IS_RTL(src)
-                  || IS_DIR_NEUTRAL(src)
-                  || is_misc_ws(src))
-               src++;
-         }
-      }
-      else
-      {
-         if (IS_RTL(src))
-         {
-            reverse = true;
-            while (  IS_MBCONT(src)
-                  || IS_RTL(src)
-                  || IS_DIR_NEUTRAL(src)
-                  || is_misc_ws(src))
-               src++;
-         }
-         else
-            *dst++ = *src++;
+         unsigned r = font_get_arabic_replacement((const char*)q,
+               (const char*)line, (const char*)eol);
+         if (r >= 0xFEF5 && r <= 0xFEFC)
+            return 0;
       }
    }
+   return font_get_arabic_replacement((const char*)p, (const char*)line,
+         (const char*)eol) ? 3 : 2;
+}
 
-   *dst = '\0';
-   *out_len = (size_t)(dst - s);
-   return (char*)s;
+#define FONT_BIDI_IS_MARK(p, k) \
+   (font_bidi_class((p), (k)) == FONT_BIDI_NSM)
+
+/* font_driver_get_caret_x() for a line holding right-to-left text: the
+ * line as drawn measured up to the caret. Typed characters i < j are
+ * drawn j left of i exactly when the lowest level from i to j is odd,
+ * so the drawn bytes left of the caret are counted walking out from
+ * the character it goes against, either way; a mark goes with the
+ * character it sits on, after it in what is drawn. */
+VIDEO_NOINLINE static int font_driver_caret_rtl(void *font_data,
+      const unsigned char *line, size_t len, size_t at, float scale)
+{
+   unsigned char        vis[FONT_LAYOUT_LINE_SIZE];
+   unsigned char        lv[FONT_BIDI_MAX_CHARS];
+   const unsigned char *eol  = line + len;
+   const unsigned char *c    = line;
+   const unsigned char *p;
+   const char          *v;
+   unsigned char        base;
+   unsigned char        m;
+   size_t               n, t, j, vlen;
+   size_t               off  = 0;
+   size_t               pend = 0;
+   unsigned             k;
+   bool                 right;
+   bool                 left = false;
+
+   if (     !(n = font_bidi_layout_line(line, eol, lv,
+                  FONT_BIDI_MAX_CHARS, &base))
+         || n == (size_t)-1)
+      return font_driver_get_message_width(font_data, (const char*)line,
+            at, scale);
+   v = font_driver_reshape_msg((const char*)line, len, vis, sizeof(vis),
+         &vlen);
+
+   /* The character the caret goes before in reading order, past any
+    * marks; at the end, after the last */
+   for (t = 0; t < n && (size_t)(c - line) < at; t++)
+      c += font_bidi_char_len(c, eol);
+   while (t < n && FONT_BIDI_IS_MARK(c, k = font_bidi_char_len(c, eol)))
+   {
+      c += k;
+      t++;
+   }
+   if (t < n)
+      right = (lv[t] & 1);
+   else
+   {
+      c = font_bidi_prev(eol, line);
+      for (t = n - 1; t > 0
+            && FONT_BIDI_IS_MARK(c, font_bidi_char_len(c, eol)); t--)
+         c = font_bidi_prev(c, line);
+      right = !(lv[t] & 1);
+   }
+
+   /* Its own glyph and marks, when the caret goes at their right */
+   k = font_bidi_char_len(c, eol);
+   if (right)
+      off += font_bidi_out_len(c, k, line, eol);
+   for (j = t + 1, p = c + k; j < n
+         && FONT_BIDI_IS_MARK(p, k = font_bidi_char_len(p, eol)); j++)
+   {
+      if (right)
+         off += k;
+      p += k;
+   }
+
+   /* After it in typed order: left of it under an odd lowest level */
+   m = lv[t];
+   for (; j < n; j++)
+   {
+      k = font_bidi_char_len(p, eol);
+      if (lv[j] < m)
+         m = lv[j];
+      if (!FONT_BIDI_IS_MARK(p, k))
+         left = (m & 1);
+      if (left)
+         off += font_bidi_out_len(p, k, line, eol);
+      p += k;
+   }
+
+   /* Before it: left of it under an even one, a mark with the character
+    * before it */
+   m = lv[t];
+   for (j = t, p = c; j > 0; j--)
+   {
+      p = font_bidi_prev(p, line);
+      k = font_bidi_char_len(p, eol);
+      if (lv[j - 1] < m)
+         m = lv[j - 1];
+      if (j > 1 && FONT_BIDI_IS_MARK(p, k))
+      {
+         pend += k;
+         continue;
+      }
+      if (!(m & 1))
+         off += font_bidi_out_len(p, k, line, eol) + pend;
+      pend = 0;
+   }
+
+   if (off > vlen)
+      off = vlen;
+   return font_driver_get_message_width(font_data, v, off, scale);
+}
+
+int font_driver_get_caret_x(void *font_data, const char *line,
+      size_t len, size_t at, float scale)
+{
+   if (at > len)
+      at = len;
+   if (font_msg_find_rtl(line, len) != (const unsigned char*)line + len)
+      return font_driver_caret_rtl(font_data, (const unsigned char*)line,
+            len, at, scale);
+   return font_driver_get_message_width(font_data, line, at, scale);
+}
+
+#endif
+
+#ifndef HAVE_LANGEXTRA
+int font_driver_get_caret_x(void *font_data, const char *line,
+      size_t len, size_t at, float scale)
+{
+   return font_driver_get_message_width(font_data, line,
+         at > len ? len : at, scale);
 }
 #endif
 
@@ -2083,7 +3000,7 @@ void font_driver_render_msg(void *data, const char *msg, size_t msg_len,
 #ifdef HAVE_LANGEXTRA
       /* It needs to be this big because of the Statistics text
        * unfortunately */
-      unsigned char tmp_buffer[1536];
+      unsigned char tmp_buffer[FONT_LAYOUT_LINE_SIZE];
       size_t        new_msg_len     = 0;
       char         *new_msg         = font_driver_reshape_msg(msg, msg_len,
             tmp_buffer, sizeof(tmp_buffer), &new_msg_len);
@@ -2093,7 +3010,7 @@ void font_driver_render_msg(void *data, const char *msg, size_t msg_len,
 #endif
       /* Without a block the backend draws this string on its own;
        * with one, the draw is counted when the block is flushed */
-      if (p_disp && !(font->block_bound && renderer->bind_block))
+      if (p_disp && !(font->block_bound && renderer->flush))
          p_disp->stats.v[GFX_DISPLAY_STAT_FONT_DRAWS]++;
       renderer->render_msg(data,
             font->renderer_data, new_msg, new_msg_len, params);
@@ -2181,6 +3098,7 @@ void font_driver_resolve_params(const struct font_params *params,
       out->x           = params->x;
       out->y           = params->y;
       out->scale       = params->scale;
+      out->x_scale     = params->x_scale > 0.0f ? params->x_scale : 1.0f;
       out->drop_mod    = params->drop_mod;
       out->drop_alpha  = params->drop_alpha;
       out->drop_x      = params->drop_x;
@@ -2203,6 +3121,7 @@ void font_driver_resolve_params(const struct font_params *params,
       out->x           = settings->floats.video_msg_pos_x;
       out->y           = settings->floats.video_msg_pos_y;
       out->scale       = 1.0f;
+      out->x_scale     = 1.0f;
       out->drop_mod    = 0.3f;
       out->drop_alpha  = 1.0f;
       out->drop_x      = -2;
@@ -2225,7 +3144,6 @@ int font_renderer_get_message_width(
       const char *msg, size_t msg_len, float scale)
 {
    const struct font_glyph *(*get_glyph)(void*, uint32_t);
-   const struct font_glyph *glyph_q;
    void *font_data = renderer_data;
    int width       = 0;
 
@@ -2233,7 +3151,6 @@ int font_renderer_get_message_width(
       return 0;
 
    get_glyph = renderer->get_glyph;
-   glyph_q   = get_glyph(font_data, '?');
 #define FONT_MEASURE_SUM width
 #include "font_measure.h"
    return (int)(width * scale);
@@ -2490,10 +3407,10 @@ void font_driver_free_pending(bool flush)
    }
 }
 
-font_data_t *font_driver_init_first(
+static font_data_t *font_driver_init_effect(
       void *video_data, const char *font_path, float font_size,
       bool threading_hint, bool is_threaded,
-      const font_renderer_t *backend)
+      const font_renderer_t *backend, bool bloom)
 {
    const void *font_driver = NULL;
    void *font_handle       = NULL;
@@ -2510,11 +3427,11 @@ font_data_t *font_driver_init_first(
       /* Runs on the video thread, where the context is current;
        * is_threaded would make a GL renderer rebind it from there. */
       ok = video_thread_font_init(&font_driver, &font_handle,
-            video_data, font_path, font_size, backend, font_init_first,
+            video_data, font_path, font_size, backend, bloom ? font_init_first_bloom : font_init_first,
             false);
    else
 #endif
-   ok = font_init_first(&font_driver, &font_handle,
+   ok = (bloom ? font_init_first_bloom : font_init_first)(&font_driver, &font_handle,
          video_data, font_path, font_size, backend, is_threaded);
 
    if (ok)
@@ -2536,6 +3453,7 @@ font_data_t *font_driver_init_first(
          font->threading_hint= threading_hint;
          /* No block is bound until the first one is */
          font->block_bound   = false;
+         font->bloom         = bloom;
 
          font_driver_cache_metrics(font);
 
@@ -2561,6 +3479,22 @@ font_data_t *font_driver_init_first(
    }
 
    return NULL;
+}
+
+font_data_t *font_driver_init_first(
+      void *video_data, const char *font_path, float font_size,
+      bool threading_hint, bool is_threaded, const font_renderer_t *backend)
+{
+   return font_driver_init_effect(video_data, font_path, font_size,
+         threading_hint, is_threaded, backend, false);
+}
+
+font_data_t *font_driver_init_first_bloom(
+      void *video_data, const char *font_path, float font_size,
+      bool threading_hint, bool is_threaded, const font_renderer_t *backend)
+{
+   return font_driver_init_effect(video_data, font_path, font_size,
+         threading_hint, is_threaded, backend, true);
 }
 
 /* Unconditional release. Callers outside this file must go through

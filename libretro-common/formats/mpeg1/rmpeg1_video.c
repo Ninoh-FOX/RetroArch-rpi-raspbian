@@ -23,7 +23,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
-/* MPEG-1 video decoder, intra pictures.
+/* MPEG-1 and MPEG-2 (main profile, 4:2:0) video decoder.
  *
  * Bitstream hierarchy (11172-2 clause 2.4.2):
  *
@@ -38,6 +38,14 @@
  * parser resynchronises trivially; within a slice it is a pure bit stream.
  *
  * Style: C89, no declarations after statements, no // comments.
+ */
+
+/*
+ * What it implements: MPEG-1 and MPEG-2 8-bit 4:2:0 picture decoding,
+ * including MPEG-2 frame and field pictures.
+ *
+ * What it does not implement: scalable MPEG-2 extensions, other chroma
+ * formats or encoding; unsupported pictures are skipped.
  */
 
 #include <stdlib.h>
@@ -71,12 +79,13 @@ enum
    RM_VLC_MB_TYPE_B,
    RM_VLC_CBP,
    RM_VLC_MOTION,
+   RM_VLC_DCT_INTRA1,
    RM_VLC_COUNT
 };
 
 static const rmpeg1_vlc_t * const rmpeg1_vlc_tables[RM_VLC_COUNT] =
 {
-   rmpeg1_vlc_dct_first,
+   rmpeg1_vlc_dct_next, /* FIRST uses the same run/level entries */
    rmpeg1_vlc_dct_next,
    rmpeg1_vlc_mba,
    rmpeg1_vlc_dc_lum,
@@ -84,7 +93,8 @@ static const rmpeg1_vlc_t * const rmpeg1_vlc_tables[RM_VLC_COUNT] =
    rmpeg1_vlc_mb_type_p,
    rmpeg1_vlc_mb_type_b,
    rmpeg1_vlc_cbp,
-   rmpeg1_vlc_motion
+   rmpeg1_vlc_motion,
+   rmpeg2_vlc_dct_intra1
 };
 
 typedef struct
@@ -108,6 +118,22 @@ typedef struct
 #define RMPEG1_PIC_D           4
 
 #define RMPEG1_WINDOW          (1024 * 1024)
+#define RMPEG1_TAGS 32           /* tags pending at once */
+#define RMPEG1_SLOTS (3 + RMPEG1_VIDEO_MAX_HOLDS)
+
+/* Once a slice or a picture, out of the decode loop's body, which then
+ * keeps the macroblock decoders inlined */
+#if defined(__GNUC__) || defined(__clang__)
+#define RMPEG1_COLD static __attribute__((noinline))
+#elif defined(_MSC_VER) && _MSC_VER >= 1300
+#define RMPEG1_COLD static __declspec(noinline)
+#else
+#define RMPEG1_COLD static
+#endif
+/* picture_structure */
+#define RM2_STRUCT_TOP    1
+#define RM2_STRUCT_BOTTOM 2
+#define RM2_STRUCT_FRAME  3
 #define RMPEG1_MAX_W           4095
 #define RMPEG1_MAX_H           2800
 
@@ -187,10 +213,24 @@ struct rmpeg1_video
     * becomes bwd. That one-picture delay is the reordering B pictures
     * require -- they are transmitted after the reference they predict
     * forward from, and displayed before it. */
-   /* All nine planes are views into plane_arena, each starting on a
-    * 64-byte boundary. */
+   /* Every plane is a view into plane_arena, each starting on a 64-byte
+    * boundary: three slots, and one more for each hold asked for. A held
+    * slot is not decoded into; an arena replaced at a change of size
+    * while holds are in it is kept in retired until the last goes. */
    uint8_t  *plane_arena;
-   uint8_t  *plane[3][3];     /* [slot][Y, Cb, Cr] */
+   uint8_t  *plane[RMPEG1_SLOTS][3];     /* [slot][Y, Cb, Cr] */
+   uint8_t  *hold_arena[RMPEG1_VIDEO_MAX_HOLDS];   /* NULL: handle unused */
+   uint8_t  *retired[RMPEG1_VIDEO_MAX_HOLDS];
+   int       hold_slot[RMPEG1_VIDEO_MAX_HOLDS];
+   unsigned  slots, holds;
+   uint8_t   held[RMPEG1_SLOTS];  /* holds on each slot of plane_arena */
+   /* Per macroblock of the frame being decoded: bit 0 set once its top
+    * field's lines are decoded whole, bit 1 its bottom field's. Kept with
+    * holds only, whose slots do not decode into the slot a picture would
+    * otherwise have: what a corrupt slice leaves is filled the same for
+    * any slot, so holding a picture changes none. */
+   uint8_t  *cover;
+   unsigned  slice_first;   /* the slice's first macroblock, or -1 */
    int       slot_cur, slot_fwd, slot_bwd;
    bool      have_fwd, have_bwd;
    unsigned  bwd_tref;
@@ -217,8 +257,44 @@ struct rmpeg1_video
    unsigned  last_flags;
    int       last_mv[2][2];
 
+   /* MPEG-2: the sequence and picture coding extensions */
+   bool      m2_progressive_seq;
+   unsigned  m2_f_code[2][2];   /* [s][t] */
+   unsigned  m2_dc_prec;        /* intra_dc_precision, 0..3 */
+   unsigned  m2_structure;      /* picture_structure: 1 top, 2 bottom, 3 frame */
+   bool      m2_tff, m2_fpfd, m2_conceal, m2_qtype, m2_ivlc, m2_altscan;
+   unsigned  m2_mb_rows;        /* macroblock rows of the picture: a field's half */
+   int       pmv[2][2][2];      /* [r][s][t] */
+   /* A B picture's skipped macroblocks take the previous one's
+    * directions; there has to be one, not intra */
+   bool      m2_last_ok;
+   /* Field pictures: the first field of the frame in slot_cur is decoded
+    * and the second awaited; the frame's coding type and temporal
+    * reference are the first field's */
+   bool      m2_field_open;
+   bool      m2_second;
+   bool      m2_orphan;         /* a field came that is not the open one's pair */
+   unsigned  m2_first_structure;
+   unsigned  m2_frame_type, m2_frame_tref;
+   uint64_t  m2_frame_tag;
+
+   /* rmpeg1_video_set_tag: from stream position tag_pos[i] on, the
+    * bytes carry tag_val[i]; the oldest entry first, tag_n of them */
+   uint64_t  abs_base;           /* the stream position of buf[0] */
+   uint64_t  tag_pos[RMPEG1_TAGS], tag_val[RMPEG1_TAGS];
+   unsigned  tag_n;
+   uint64_t  pic_tag;            /* the picture being decoded's */
+   uint64_t  bwd_tag;            /* the held reference's */
+
    uint32_t  skipped;
    uint32_t  errors;
+   uint32_t  complete_i;
+   uint32_t  protected_i;
+   unsigned  protected_n;
+   uint64_t  protected_start[256], protected_end[256];
+   uint64_t  strict_i_protected;
+   unsigned  strict_i_next;
+   bool      strict_i_bad;
 };
 
 /* --------------------------------------------------------------------- */
@@ -306,9 +382,9 @@ static void byte_align(rmpeg1_video_t *v)
 
 static void build_luts(rmpeg1_video_t *v)
 {
-   int t;
+   int t, prefix;
 
-   for (t = 0; t < RM_VLC_COUNT; t++)
+   for (t = RM_VLC_DCT_NEXT; t < RM_VLC_COUNT; t++)
    {
       const rmpeg1_vlc_t *tab = rmpeg1_vlc_tables[t];
       const rmpeg1_vlc_t *e;
@@ -339,6 +415,17 @@ static void build_luts(rmpeg1_video_t *v)
             v->lut[t][base + k].len = e->len;
          }
       }
+   }
+
+   /* B.14 spells (run 0, level 1) as 1 instead of 11 for the first
+    * coefficient. All codes starting with 0, including long codes
+    * handled by the fallback scan, are identical. */
+   memmove(v->lut[RM_VLC_DCT_FIRST], v->lut[RM_VLC_DCT_NEXT],
+         sizeof(v->lut[RM_VLC_DCT_FIRST]) / 2);
+   for (prefix = RMPEG1_LUT_SIZE / 2; prefix < RMPEG1_LUT_SIZE; prefix++)
+   {
+      v->lut[RM_VLC_DCT_FIRST][prefix].idx = 0;
+      v->lut[RM_VLC_DCT_FIRST][prefix].len = 1;
    }
 }
 
@@ -434,23 +521,45 @@ static bool alloc_planes(rmpeg1_video_t *v)
    csz = (size_t)v->c_stride * (v->mb_h * 8);
 
    {
-      int k, j;
-      size_t yreg = (ysz + 63) & ~(size_t)63;
-      size_t creg = (csz + 63) & ~(size_t)63;
-      size_t cur  = 0;
+      unsigned k, j;
+      size_t yreg  = (ysz + 63) & ~(size_t)63;
+      size_t creg  = (csz + 63) & ~(size_t)63;
+      size_t cur   = 0;
+      bool   kept  = false;
 
-      free(v->plane_arena);
-      v->plane_arena = (uint8_t *)calloc(1, 3 * (yreg + 2 * creg));
-      if (!v->plane_arena)
+      for (k = 0; k < RMPEG1_VIDEO_MAX_HOLDS; k++)
+         if (v->plane_arena && v->hold_arena[k] == v->plane_arena)
+            kept = true;
+      /* There is room: every retired arena and this one have a hold */
+      if (kept)
       {
-         for (k = 0; k < 3; k++)
+         for (k = 0; k + 1 < RMPEG1_VIDEO_MAX_HOLDS && v->retired[k]; k++);
+         v->retired[k] = v->plane_arena;
+      }
+      else
+         free(v->plane_arena);
+
+      memset(v->held, 0, sizeof(v->held));
+      free(v->cover);
+      v->cover       = v->holds
+                     ? (uint8_t *)calloc(1, (size_t)v->mb_w * v->mb_h) : NULL;
+      v->slots       = 3 + v->holds;
+      v->plane_arena = (uint8_t *)calloc(1, v->slots * (yreg + 2 * creg));
+      if (!v->plane_arena || (v->holds && !v->cover))
+      {
+         free(v->plane_arena);
+         free(v->cover);
+         v->plane_arena = NULL;
+         v->cover       = NULL;
+         for (k = 0; k < RMPEG1_SLOTS; k++)
             for (j = 0; j < 3; j++)
                v->plane[k][j] = NULL;
+         v->slots       = 0;
          v->plane_bytes = 0;
          return false;
       }
 
-      for (k = 0; k < 3; k++)
+      for (k = 0; k < v->slots; k++)
       {
          v->plane[k][0] = v->plane_arena + cur; cur += yreg;
          v->plane[k][1] = v->plane_arena + cur; cur += creg;
@@ -1125,6 +1234,99 @@ static void mb_plane_ptrs(rmpeg1_video_t *v, unsigned addr,
 
 /* Predict a whole macroblock from the reference, then add whatever residual
  * blocks the coded block pattern says are present. */
+/* The macroblocks the slice just decoded whole are the picture's own:
+ * its first to its last, or to the one it stopped in, not that one. A
+ * field picture's macroblock is its field's lines of the two frame
+ * macroblocks it spans. */
+RMPEG1_COLD void cover_slice(rmpeg1_video_t *v, bool ok)
+{
+   unsigned a, end;
+   bool     frame = !v->mpeg2 || v->m2_structure == RM2_STRUCT_FRAME;
+   unsigned n     = v->mb_w * (frame ? v->mb_h : v->m2_mb_rows);
+
+   if (v->slice_first == (unsigned)-1)
+      return;
+   end = ok ? v->mb_addr + 1 : v->mb_addr;
+   if (end > n)
+      end = n;
+   if (end <= v->slice_first)
+      return;
+   if (frame)
+      memset(v->cover + v->slice_first, 3, end - v->slice_first);
+   else
+   {
+      uint8_t bit = (uint8_t)(1u << (v->m2_structure - 1));
+      for (a = v->slice_first; a < end; a++)
+      {
+         unsigned mx = a % v->mb_w, my = a / v->mb_w, r;
+         for (r = 2 * my; r <= 2 * my + 1 && r < v->mb_h; r++)
+            v->cover[(size_t)r * v->mb_w + mx] |= bit;
+      }
+   }
+}
+
+/* Whether every macroblock of the frame has both fields' lines: eight at
+ * a time, as almost every frame has */
+static bool frame_whole(const rmpeg1_video_t *v)
+{
+   const uint64_t all = ((uint64_t)0x03030303u << 32) | 0x03030303u;
+   const size_t   n   = (size_t)v->mb_w * v->mb_h;
+   size_t         i   = 0;
+
+   for (; i + 8 <= n; i += 8)
+   {
+      uint64_t w;
+      memcpy(&w, v->cover + i, 8);
+      if (w != all)
+         return false;
+   }
+   for (; i < n; i++)
+      if (v->cover[i] != 3)
+         return false;
+   return true;
+}
+
+/* Lines of the fields in @mask that the frame being decoded did not get,
+ * where a slice was corrupt or missing, are the newest reference's, or
+ * grey before there is one: what shows there does not hang on what the
+ * slot held before. */
+RMPEG1_COLD void conceal(rmpeg1_video_t *v, unsigned mask)
+{
+   const int ref = v->have_bwd ? v->slot_bwd : -1;
+   unsigned  mx, my, line, k;
+
+   if (mask == 3 && frame_whole(v))
+      return;
+   for (my = 0; my < v->mb_h; my++)
+      for (mx = 0; mx < v->mb_w; mx++)
+      {
+         uint8_t *cv   = &v->cover[(size_t)my * v->mb_w + mx];
+         unsigned miss = mask & ~(unsigned)*cv & 3u;
+         if (!miss)
+            continue;
+         for (line = 0; line < 16; line++)
+            if (miss & (1u << (line & 1)))
+            {
+               size_t o = ((size_t)my * 16 + line) * v->y_stride + (size_t)mx * 16;
+               if (ref >= 0)
+                  memmove(RM_Y(v, v->slot_cur) + o, RM_Y(v, ref) + o, 16);
+               else
+                  memset(RM_Y(v, v->slot_cur) + o, 128, 16);
+            }
+         for (line = 0; line < 8; line++)
+            if (miss & (1u << (line & 1)))
+               for (k = 1; k < 3; k++)
+               {
+                  size_t o = ((size_t)my * 8 + line) * v->c_stride + (size_t)mx * 8;
+                  if (ref >= 0)
+                     memmove(v->plane[v->slot_cur][k] + o, v->plane[ref][k] + o, 8);
+                  else
+                     memset(v->plane[v->slot_cur][k] + o, 128, 8);
+               }
+         *cv |= (uint8_t)miss;
+      }
+}
+
 static bool decode_inter_macroblock(rmpeg1_video_t *v, unsigned addr,
       unsigned flags, const int mv[2][2], unsigned cbp)
 {
@@ -1267,6 +1469,8 @@ static bool decode_inter_macroblock(rmpeg1_video_t *v, unsigned addr,
 
 static bool decode_intra_macroblock(rmpeg1_video_t *v, unsigned addr)
 {
+   uint64_t protected_from = v->abs_base + v->rd + (v->bit ? 1 : 0);
+   unsigned protected_j;
    int16_t  blk[64];
    uint8_t *py, *pcb, *pcr;
    int      i;
@@ -1293,6 +1497,22 @@ static bool decode_intra_macroblock(rmpeg1_video_t *v, unsigned addr)
       return false;
    idct_block(blk, pcr, v->c_stride);
 
+   if (v->coding_type == RMPEG1_PIC_I)
+      for (protected_j = 0; protected_j < v->protected_n; protected_j++)
+      {
+         uint64_t lo = protected_from;
+         uint64_t hi = v->abs_base + v->rd;
+         if (v->protected_start[protected_j] >= hi)
+            break;
+         if (v->protected_end[protected_j] <= lo)
+            continue;
+         if (lo < v->protected_start[protected_j])
+            lo = v->protected_start[protected_j];
+         if (hi > v->protected_end[protected_j])
+            hi = v->protected_end[protected_j];
+         if (hi > lo)
+            v->strict_i_protected += hi - lo;
+      }
    return true;
 }
 
@@ -1315,6 +1535,7 @@ static void reset_dc_predictors(rmpeg1_video_t *v)
 static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
 {
    unsigned mb_row;
+   bool     first;
 
    if (vertical_pos < 1 || vertical_pos > v->mb_h)
       return false;
@@ -1336,7 +1557,7 @@ static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
    v->last_flags    = 0;
    memset(v->last_mv, 0, sizeof(v->last_mv));
 
-   for (;;)
+   for (first = true;; first = false)
    {
       const rmpeg1_vlc_t *e;
       unsigned increment = 0;
@@ -1350,12 +1571,15 @@ static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
          break;
       if (bits_left(v) < 24)
       {
-         /* Fewer than a start code's worth of bits left inside the slice:
-          * the remainder is the byte-alignment padding that ends every
-          * slice, not a truncated macroblock. */
-         if (end >= v->wr)
+         /* Fewer than a start code's worth of bits left: inside the
+          * stream that is a broken slice; at its end, with no start code
+          * after it, either the padding that ends the slice (zero bits)
+          * or a last macroblock shorter than a start code, which used to
+          * be dropped */
+         if (end < v->wr)
+            return false;
+         if (peek_bits(v, (unsigned)bits_left(v)) == 0)
             break;
-         return false;
       }
       if (at_start_code(v))
          break;
@@ -1393,8 +1617,11 @@ static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
        * a B skip like a P skip produces a picture that looks almost right,
        * which is the worst kind of wrong.
        *
-       * Either way the DC predictors reset. */
-      if (increment > 1)
+       * Either way the DC predictors reset.
+       *
+       * Not the slice's first increment, which says where in the row the
+       * slice starts (11172-2 2.4.3.6): nothing before it is skipped. */
+      if (increment > 1 && !first)
       {
          unsigned k;
 
@@ -1436,6 +1663,8 @@ static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
       }
 
       v->mb_addr += increment;
+      if (first)
+         v->slice_first = v->mb_addr;
 
       if (v->coding_type == RMPEG1_PIC_I)
       {
@@ -1497,6 +1726,12 @@ static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
       {
          if (!decode_intra_macroblock(v, v->mb_addr))
             return false;
+         if (v->coding_type == RMPEG1_PIC_I)
+         {
+            if (v->mb_addr != v->strict_i_next)
+               v->strict_i_bad = true;
+            v->strict_i_next = v->mb_addr + 1;
+         }
          /* An intra macroblock breaks both vector prediction chains. */
          v->mv_pred[0][0] = v->mv_pred[0][1] = 0;
          v->mv_pred[1][0] = v->mv_pred[1][1] = 0;
@@ -1528,8 +1763,822 @@ static bool decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
 }
 
 /* --------------------------------------------------------------------- */
+/* MPEG-2 (H.262) macroblock layer                                       */
+/* --------------------------------------------------------------------- */
+
+/* Main profile, 4:2:0: frame and field pictures, frame/field/dual-prime
+ * prediction in frame pictures, field/16x8/dual-prime in field pictures,
+ * frame and field DCT, alternate scan, Table B.15, the non-linear
+ * quantiser, 8 to 11-bit intra DC, concealment motion vectors. What it
+ * does not take - 4:2:2 and 4:4:4, the scalable extensions - is refused
+ * at the extension that announces it (parse_mpeg2_extension).
+ *
+ * The two fields of an interlaced frame are the even and odd lines of
+ * one plane, so a field is the frame's plane from line `parity` on at
+ * twice its stride: field pictures decode into, and predict from, those
+ * views, and nothing is ever copied between field and frame form. */
+
+
+#define RM2_MT_FIELD      1   /* field (frame pictures) / field (field pictures) */
+#define RM2_MT_FRAME      2   /* frame (frame pictures) / 16x8 (field pictures)  */
+#define RM2_MT_DUAL       3
+
+/* Figure 7-3, alternate scan: scan position -> raster index. */
+static const uint8_t rmpeg2_alternate[64] =
+{
+    0,  8, 16, 24,  1,  9,  2, 10,
+   17, 25, 32, 40, 48, 56, 57, 49,
+   41, 33, 26, 18,  3, 11,  4, 12,
+   19, 27, 34, 42, 50, 58, 35, 43,
+   51, 59, 20, 28,  5, 13,  6, 14,
+   21, 29, 36, 44, 52, 60, 37, 45,
+   53, 61, 22, 30,  7, 15, 23, 31,
+   38, 46, 54, 62, 39, 47, 55, 63
+};
+
+/* Table 7-6, quantiser_scale for q_scale_type 1, by quantiser_scale_code. */
+static const uint8_t rmpeg2_nonlinear_q[32] =
+{
+    0,  1,  2,  3,  4,  5,  6,  7,  8, 10, 12, 14, 16, 18, 20, 22,
+   24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96,104,112
+};
+
+static int m2_quantiser_scale(const rmpeg1_video_t *v, unsigned code)
+{
+   return v->m2_qtype ? rmpeg2_nonlinear_q[code & 31] : (int)(code * 2);
+}
+
+static void m2_reset_dc(rmpeg1_video_t *v)
+{
+   /* 7.2.1: 2^(7 + intra_dc_precision), in units of the DC as coded */
+   v->dc_pred[0] = v->dc_pred[1] = v->dc_pred[2] = 128 << v->m2_dc_prec;
+}
+
+/* 7.4.4 mismatch control: the sum of the block's coefficients made odd
+ * by the last one's lowest bit. */
+static void m2_mismatch(int16_t *blk, int sum)
+{
+   if (!(sum & 1))
+      blk[63] ^= 1;
+}
+
+static int m2_saturate(int rec)
+{
+   if (rec >  2047) return  2047;
+   if (rec < -2048) return -2048;
+   return rec;
+}
+
+/* One intra block, 7.2.1 and 7.4: the DC by its own precision, the AC by
+ * Table B.14 or B.15, escapes with a 12-bit level, then
+ * F = (2 * QF * W * quantiser_scale) / 32. */
+static bool m2_intra_block(rmpeg1_video_t *v, int16_t *blk, int cc)
+{
+   const rmpeg1_vlc_t *e;
+   const uint8_t      *scan = v->m2_altscan ? rmpeg2_alternate : rmpeg1_zigzag;
+   unsigned            idx  = 0;
+   int                 sum, dc_size, diff = 0;
+
+   memset(blk, 0, sizeof(int16_t) * 64);
+
+   e = vlc_decode(v, cc == 0 ? RM_VLC_DC_LUM : RM_VLC_DC_CHR);
+   if (!e)
+      return false;
+   dc_size = e->a;
+   if (dc_size)
+   {
+      int val = (int)get_bits(v, (unsigned)dc_size);
+      if (val < (1 << (dc_size - 1)))
+         val -= (1 << dc_size) - 1;
+      diff = val;
+   }
+   v->dc_pred[cc] += diff;
+   blk[0] = (int16_t)m2_saturate(v->dc_pred[cc] * (8 >> v->m2_dc_prec));
+   sum    = blk[0];
+
+   for (;;)
+   {
+      int run, level, pos, rec;
+
+      if (v->m2_ivlc)
+      {
+         if (peek_bits(v, RMPEG2_DCT1_EOB_LEN) == RMPEG2_DCT1_EOB_CODE)
+         {
+            (void)get_bits(v, RMPEG2_DCT1_EOB_LEN);
+            break;
+         }
+      }
+      else if (peek_bits(v, RMPEG1_DCT_EOB_LEN) == RMPEG1_DCT_EOB_CODE)
+      {
+         (void)get_bits(v, RMPEG1_DCT_EOB_LEN);
+         break;
+      }
+
+      if (peek_bits(v, RMPEG1_DCT_ESCAPE_LEN) == RMPEG1_DCT_ESCAPE_CODE)
+      {
+         (void)get_bits(v, RMPEG1_DCT_ESCAPE_LEN);
+         run   = (int)get_bits(v, 6);
+         level = (int)get_bits(v, 12);
+         if (level & 2048)
+            level -= 4096;
+         if (!level || level == -2048)
+            return false;
+      }
+      else
+      {
+         e = vlc_decode(v, v->m2_ivlc ? RM_VLC_DCT_INTRA1 : RM_VLC_DCT_NEXT);
+         if (!e)
+            return false;
+         run   = e->a;
+         level = e->b;
+         if (get_bit(v))
+            level = -level;
+      }
+
+      idx += (unsigned)run + 1;
+      if (idx > 63)
+         return false;
+
+      pos      = scan[idx];
+      rec      = m2_saturate((2 * level * v->quant_scale * (int)v->intra_q[pos]) / 32);
+      blk[pos] = (int16_t)rec;
+      sum     += rec;
+   }
+
+   m2_mismatch(blk, sum);
+   return true;
+}
+
+/* One non-intra block: Table B.14 always, the first coefficient in its
+ * '1s' spelling, F = ((2 * QF + Sign(QF)) * W * quantiser_scale) / 32. */
+static bool m2_inter_block(rmpeg1_video_t *v, int16_t *blk)
+{
+   const rmpeg1_vlc_t *e;
+   const uint8_t      *scan  = v->m2_altscan ? rmpeg2_alternate : rmpeg1_zigzag;
+   int                 idx   = -1;
+   int                 first = 1;
+   int                 sum   = 0;
+
+   memset(blk, 0, sizeof(int16_t) * 64);
+
+   for (;;)
+   {
+      int run, level, pos, rec;
+
+      if (!first && peek_bits(v, RMPEG1_DCT_EOB_LEN) == RMPEG1_DCT_EOB_CODE)
+      {
+         (void)get_bits(v, RMPEG1_DCT_EOB_LEN);
+         break;
+      }
+
+      if (peek_bits(v, RMPEG1_DCT_ESCAPE_LEN) == RMPEG1_DCT_ESCAPE_CODE)
+      {
+         (void)get_bits(v, RMPEG1_DCT_ESCAPE_LEN);
+         run   = (int)get_bits(v, 6);
+         level = (int)get_bits(v, 12);
+         if (level & 2048)
+            level -= 4096;
+         if (!level || level == -2048)
+            return false;
+      }
+      else
+      {
+         e = vlc_decode(v, first ? RM_VLC_DCT_FIRST : RM_VLC_DCT_NEXT);
+         if (!e)
+            return false;
+         run   = e->a;
+         level = e->b;
+         if (get_bit(v))
+            level = -level;
+      }
+
+      first = 0;
+      idx  += run + 1;
+      if (idx > 63)
+         return false;
+
+      pos = scan[idx];
+      rec = ((2 * level + (level > 0 ? 1 : -1))
+            * v->quant_scale * (int)v->non_intra_q[pos]) / 32;
+      rec = m2_saturate(rec);
+      blk[pos] = (int16_t)rec;
+      sum     += rec;
+   }
+
+   m2_mismatch(blk, sum);
+   return true;
+}
+
+/* One motion vector component, 7.6.3.1. @pmv is the predictor in the
+ * units it is kept in; @field_in_frame halves it for a field vector of a
+ * frame picture and doubles the result back. Returns the vector. */
+static bool m2_mv_component(rmpeg1_video_t *v, int f_code, int *pmv,
+      bool field_in_frame, int *out)
+{
+   const rmpeg1_vlc_t *e = vlc_decode(v, RM_VLC_MOTION);
+   int r_size, f, code, r = 0, delta, pred, vec;
+
+   if (!e || f_code < 1 || f_code > 9)
+      return false;
+
+   r_size = f_code - 1;
+   f      = 1 << r_size;
+   code   = e->a;
+   if (f != 1 && code != 0)
+      r = (int)get_bits(v, (unsigned)r_size);
+
+   if (code == 0)
+      delta = 0;
+   else
+   {
+      delta = ((code < 0 ? -code : code) - 1) * f + r + 1;
+      if (code < 0)
+         delta = -delta;
+   }
+
+   pred = field_in_frame ? (*pmv >> 1) : *pmv;
+   vec  = pred + delta;
+   if (vec < -16 * f)
+      vec += 32 * f;
+   else if (vec > 16 * f - 1)
+      vec -= 32 * f;
+
+   *pmv = field_in_frame ? vec * 2 : vec;
+   *out = vec;
+   return true;
+}
+
+/* Table B.11 */
+static int m2_dmvector(rmpeg1_video_t *v)
+{
+   if (!get_bit(v))
+      return 0;
+   return get_bit(v) ? -1 : 1;
+}
+
+/* motion_vector(r, s) */
+static bool m2_motion_vector(rmpeg1_video_t *v, int r, int s, bool field_in_frame,
+      bool dual, int mv[2][2][2], int dmv[2])
+{
+   if (!m2_mv_component(v, v->m2_f_code[s][0], &v->pmv[r][s][0], false, &mv[r][s][0]))
+      return false;
+   if (dual)
+      dmv[0] = m2_dmvector(v);
+   if (!m2_mv_component(v, v->m2_f_code[s][1], &v->pmv[r][s][1], field_in_frame, &mv[r][s][1]))
+      return false;
+   if (dual)
+      dmv[1] = m2_dmvector(v);
+   return true;
+}
+
+/* motion_vectors(s), 6.2.5.2, for a macroblock of motion type @mtype */
+static bool m2_motion_vectors(rmpeg1_video_t *v, int s, unsigned mtype,
+      int mv[2][2][2], int mvfs[2][2], int dmv[2])
+{
+   bool frame_pic = v->m2_structure == RM2_STRUCT_FRAME;
+   bool dual      = mtype == RM2_MT_DUAL;
+   bool two       = mtype == (frame_pic ? RM2_MT_FIELD : RM2_MT_FRAME);
+   bool field_fmt = !(frame_pic && mtype == RM2_MT_FRAME);
+   bool fif       = frame_pic && field_fmt;
+
+   if (!two)
+   {
+      if (field_fmt && !dual)
+         mvfs[0][s] = (int)get_bit(v);
+      if (!m2_motion_vector(v, 0, s, fif, dual, mv, dmv))
+         return false;
+      v->pmv[1][s][0] = v->pmv[0][s][0];
+      v->pmv[1][s][1] = v->pmv[0][s][1];
+   }
+   else
+   {
+      mvfs[0][s] = (int)get_bit(v);
+      if (!m2_motion_vector(v, 0, s, fif, false, mv, dmv))
+         return false;
+      mvfs[1][s] = (int)get_bit(v);
+      if (!m2_motion_vector(v, 1, s, fif, false, mv, dmv))
+         return false;
+   }
+   return true;
+}
+
+/* The reference frame slot a prediction of direction @s from the field
+ * of parity @parity reads (-1: a frame prediction). In the second field
+ * of a P frame the field of the other parity is the first field of the
+ * frame being decoded. */
+static int m2_ref_slot(const rmpeg1_video_t *v, int s, int parity)
+{
+   if (s == 1)
+      return v->slot_bwd;
+   if (v->coding_type == RMPEG1_PIC_B)
+      return v->slot_fwd;
+   if (parity >= 0 && v->m2_structure != RM2_STRUCT_FRAME && v->m2_second
+         && parity != (int)(v->m2_structure - 1))
+      return v->slot_cur;
+   return v->have_bwd ? v->slot_bwd : v->slot_cur;
+}
+
+/* Predict a bw x bh luma block and its chroma from reference @slot (its
+ * field @parity, or the frame for -1) into @dy/@dcb/@dcr, averaging into
+ * what is there when @add. @lx/@ly is the block's place in the reference
+ * plane's own coordinates (field lines for a field). */
+static void m2_predict(rmpeg1_video_t *v, int slot, int parity,
+      uint8_t *dy, uint8_t *dcb, uint8_t *dcr, unsigned ys, unsigned cs,
+      int lx, int ly, int mvx, int mvy, unsigned bw, unsigned bh, bool add)
+{
+   unsigned       fld = parity >= 0 ? 1u : 0u;
+   unsigned       rys = v->y_stride << fld;
+   unsigned       rcs = v->c_stride << fld;
+   unsigned       rph = (v->mb_h * 16) >> fld;
+   unsigned       rch = (v->mb_h * 8) >> fld;
+   const uint8_t *ry  = RM_Y(v, slot)  + (fld ? (size_t)parity * v->y_stride : 0);
+   const uint8_t *rcb = RM_CB(v, slot) + (fld ? (size_t)parity * v->c_stride : 0);
+   const uint8_t *rcr = RM_CR(v, slot) + (fld ? (size_t)parity * v->c_stride : 0);
+   int            cmx = mvx / 2;
+   int            cmy = mvy / 2;
+   uint8_t        ty[16 * 16], tcb[8 * 8], tcr[8 * 8];
+   unsigned       r, c;
+
+   if (!add)
+   {
+      mc_predict(ry, rys, v->y_stride, rph, dy, ys, lx, ly, mvx, mvy, bw, bh);
+      mc_predict(rcb, rcs, v->c_stride, rch, dcb, cs, lx / 2, ly / 2, cmx, cmy, bw / 2, bh / 2);
+      mc_predict(rcr, rcs, v->c_stride, rch, dcr, cs, lx / 2, ly / 2, cmx, cmy, bw / 2, bh / 2);
+      return;
+   }
+
+   mc_predict(ry, rys, v->y_stride, rph, ty, 16, lx, ly, mvx, mvy, bw, bh);
+   mc_predict(rcb, rcs, v->c_stride, rch, tcb, 8, lx / 2, ly / 2, cmx, cmy, bw / 2, bh / 2);
+   mc_predict(rcr, rcs, v->c_stride, rch, tcr, 8, lx / 2, ly / 2, cmx, cmy, bw / 2, bh / 2);
+   for (r = 0; r < bh; r++)
+      for (c = 0; c < bw; c++)
+      {
+         uint8_t *p = dy + (size_t)r * ys + c;
+         *p = (uint8_t)((*p + ty[r * 16 + c] + 1) >> 1);
+      }
+   for (r = 0; r < bh / 2; r++)
+      for (c = 0; c < bw / 2; c++)
+      {
+         uint8_t *p = dcb + (size_t)r * cs + c;
+         uint8_t *q = dcr + (size_t)r * cs + c;
+         *p = (uint8_t)((*p + tcb[r * 8 + c] + 1) >> 1);
+         *q = (uint8_t)((*q + tcr[r * 8 + c] + 1) >> 1);
+      }
+}
+
+/* The macroblock's place: its luma and chroma origin in the picture being
+ * decoded, and their strides (a field's, in a field picture) */
+typedef struct
+{
+   uint8_t *y, *cb, *cr;
+   unsigned ys, cs;
+   int      mx, my;   /* in macroblocks, my in the picture's own rows */
+} rm2_mb_t;
+
+static void m2_mb_place(rmpeg1_video_t *v, unsigned addr, rm2_mb_t *m)
+{
+   unsigned fld    = v->m2_structure != RM2_STRUCT_FRAME ? 1u : 0u;
+   unsigned parity = fld ? v->m2_structure - 1 : 0;
+
+   m->mx = (int)(addr % v->mb_w);
+   m->my = (int)(addr / v->mb_w);
+   m->ys = v->y_stride << fld;
+   m->cs = v->c_stride << fld;
+   m->y  = RM_Y(v, v->slot_cur)  + (size_t)parity * v->y_stride
+         + (size_t)m->my * 16 * m->ys + (size_t)m->mx * 16;
+   m->cb = RM_CB(v, v->slot_cur) + (size_t)parity * v->c_stride
+         + (size_t)m->my * 8 * m->cs + (size_t)m->mx * 8;
+   m->cr = RM_CR(v, v->slot_cur) + (size_t)parity * v->c_stride
+         + (size_t)m->my * 8 * m->cs + (size_t)m->mx * 8;
+}
+
+/* Where luma block @i of the macroblock goes: frame DCT in 8x8 quarters,
+ * field DCT (frame pictures) as the top field's lines in blocks 0 and 1
+ * and the bottom field's in 2 and 3. */
+static uint8_t *m2_block_dst(const rm2_mb_t *m, int i, bool field_dct, unsigned *stride)
+{
+   if (field_dct)
+   {
+      *stride = m->ys * 2;
+      return m->y + (size_t)(i >> 1) * m->ys + (size_t)(i & 1) * 8;
+   }
+   *stride = m->ys;
+   return m->y + (size_t)(i >> 1) * 8 * m->ys + (size_t)(i & 1) * 8;
+}
+
+/* The prediction of one direction @s of a non-intra macroblock */
+static void m2_predict_dir(rmpeg1_video_t *v, const rm2_mb_t *m, int s,
+      unsigned mtype, int mv[2][2][2], int mvfs[2][2], const int dmv[2], bool add)
+{
+   int lx = m->mx * 16;
+
+   if (v->m2_structure == RM2_STRUCT_FRAME)
+   {
+      int p;
+
+      if (mtype == RM2_MT_FRAME)
+      {
+         m2_predict(v, m2_ref_slot(v, s, -1), -1, m->y, m->cb, m->cr, m->ys, m->cs,
+               lx, m->my * 16, mv[0][s][0], mv[0][s][1], 16, 16, add);
+         return;
+      }
+
+      for (p = 0; p < 2; p++)
+      {
+         uint8_t *dy  = m->y  + (size_t)p * m->ys;
+         uint8_t *dcb = m->cb + (size_t)p * m->cs;
+         uint8_t *dcr = m->cr + (size_t)p * m->cs;
+
+         if (mtype == RM2_MT_FIELD)
+            m2_predict(v, m2_ref_slot(v, s, mvfs[p][s]), mvfs[p][s], dy, dcb, dcr,
+                  m->ys * 2, m->cs * 2, lx, m->my * 8, mv[p][s][0], mv[p][s][1], 16, 8, add);
+         else
+         {
+            /* Dual prime: the field of the same parity with the vector,
+             * averaged with the other field by the derived one */
+            int mx = mv[0][s][0], my = mv[0][s][1];
+            int k  = v->m2_tff ? (p ? 3 : 1) : (p ? 1 : 3);
+            int dx = ((mx * k + (mx > 0)) >> 1) + dmv[0];
+            int dy2 = ((my * k + (my > 0)) >> 1) + dmv[1] + (p ? 1 : -1);
+            int slot = m2_ref_slot(v, 0, p);
+
+            m2_predict(v, slot, p, dy, dcb, dcr, m->ys * 2, m->cs * 2,
+                  lx, m->my * 8, mx, my, 16, 8, false);
+            m2_predict(v, m2_ref_slot(v, 0, p ^ 1), p ^ 1, dy, dcb, dcr, m->ys * 2, m->cs * 2,
+                  lx, m->my * 8, dx, dy2, 16, 8, true);
+         }
+      }
+      return;
+   }
+
+   {
+      int cur = (int)v->m2_structure - 1;
+
+      if (mtype == RM2_MT_FIELD)
+         m2_predict(v, m2_ref_slot(v, s, mvfs[0][s]), mvfs[0][s], m->y, m->cb, m->cr,
+               m->ys, m->cs, lx, m->my * 16, mv[0][s][0], mv[0][s][1], 16, 16, add);
+      else if (mtype == RM2_MT_FRAME)
+      {
+         /* 16x8: the upper and lower halves each by their own vector */
+         int h;
+         for (h = 0; h < 2; h++)
+            m2_predict(v, m2_ref_slot(v, s, mvfs[h][s]), mvfs[h][s],
+                  m->y + (size_t)h * 8 * m->ys, m->cb + (size_t)h * 4 * m->cs,
+                  m->cr + (size_t)h * 4 * m->cs, m->ys, m->cs,
+                  lx, m->my * 16 + h * 8, mv[h][s][0], mv[h][s][1], 16, 8, add);
+      }
+      else
+      {
+         int mx = mv[0][s][0], my = mv[0][s][1];
+         int dx = ((mx + (mx > 0)) >> 1) + dmv[0];
+         int dy = ((my + (my > 0)) >> 1) + dmv[1] + (cur == 0 ? -1 : 1);
+
+         m2_predict(v, m2_ref_slot(v, 0, cur), cur, m->y, m->cb, m->cr, m->ys, m->cs,
+               lx, m->my * 16, mx, my, 16, 16, false);
+         m2_predict(v, m2_ref_slot(v, 0, cur ^ 1), cur ^ 1, m->y, m->cb, m->cr, m->ys, m->cs,
+               lx, m->my * 16, dx, dy, 16, 16, true);
+      }
+   }
+}
+
+/* A non-intra macroblock: the prediction, then the coded blocks */
+static bool m2_inter_macroblock(rmpeg1_video_t *v, unsigned addr, unsigned flags,
+      unsigned mtype, int mv[2][2][2], int mvfs[2][2], const int dmv[2],
+      unsigned cbp, bool field_dct)
+{
+   int16_t  blk[64];
+   rm2_mb_t m;
+   int      i;
+   bool     fwd = (flags & RMPEG1_MB_FORWARD)  != 0;
+   bool     bwd = (flags & RMPEG1_MB_BACKWARD) != 0;
+
+   if (addr >= v->mb_w * v->m2_mb_rows)
+      return false;
+   m2_mb_place(v, addr, &m);
+
+   if (fwd || !bwd)
+      m2_predict_dir(v, &m, 0, mtype, mv, mvfs, dmv, false);
+   if (bwd)
+      m2_predict_dir(v, &m, 1, mtype, mv, mvfs, dmv, fwd);
+
+   for (i = 0; i < 4; i++)
+      if (cbp & (1u << (5 - i)))
+      {
+         unsigned stride;
+         uint8_t *dst = m2_block_dst(&m, i, field_dct, &stride);
+         if (!m2_inter_block(v, blk))
+            return false;
+         idct_block_add(blk, dst, stride);
+      }
+   if (cbp & 0x02)
+   {
+      if (!m2_inter_block(v, blk))
+         return false;
+      idct_block_add(blk, m.cb, m.cs);
+   }
+   if (cbp & 0x01)
+   {
+      if (!m2_inter_block(v, blk))
+         return false;
+      idct_block_add(blk, m.cr, m.cs);
+   }
+   return true;
+}
+
+static bool m2_intra_macroblock(rmpeg1_video_t *v, unsigned addr, bool field_dct)
+{
+   uint64_t protected_from = v->abs_base + v->rd + (v->bit ? 1 : 0);
+   unsigned protected_j;
+   int16_t  blk[64];
+   rm2_mb_t m;
+   int      i;
+
+   if (addr >= v->mb_w * v->m2_mb_rows)
+      return false;
+   m2_mb_place(v, addr, &m);
+
+   for (i = 0; i < 4; i++)
+   {
+      unsigned stride;
+      uint8_t *dst = m2_block_dst(&m, i, field_dct, &stride);
+      if (!m2_intra_block(v, blk, 0))
+         return false;
+      idct_block(blk, dst, stride);
+   }
+   if (!m2_intra_block(v, blk, 1))
+      return false;
+   idct_block(blk, m.cb, m.cs);
+   if (!m2_intra_block(v, blk, 2))
+      return false;
+   idct_block(blk, m.cr, m.cs);
+   if (v->coding_type == RMPEG1_PIC_I)
+      for (protected_j = 0; protected_j < v->protected_n; protected_j++)
+      {
+         uint64_t lo = protected_from;
+         uint64_t hi = v->abs_base + v->rd;
+         if (v->protected_start[protected_j] >= hi)
+            break;
+         if (v->protected_end[protected_j] <= lo)
+            continue;
+         if (lo < v->protected_start[protected_j])
+            lo = v->protected_start[protected_j];
+         if (hi > v->protected_end[protected_j])
+            hi = v->protected_end[protected_j];
+         if (hi > lo)
+            v->strict_i_protected += hi - lo;
+      }
+   return true;
+}
+
+static void m2_reset_pmv(rmpeg1_video_t *v)
+{
+   memset(v->pmv, 0, sizeof(v->pmv));
+}
+
+/* One slice of an MPEG-2 picture, 6.2.4 and 6.2.5 */
+static bool m2_decode_slice(rmpeg1_video_t *v, unsigned vertical_pos, size_t end)
+{
+   unsigned code;
+   bool     first;
+
+   if (vertical_pos < 1 || vertical_pos > v->m2_mb_rows)
+      return false;
+
+   code = get_bits(v, 5);
+   if (code == 0)
+      return false;
+   v->quant_scale = m2_quantiser_scale(v, code);
+
+   /* intra_slice_flag, then intra_slice and reserved bits; then
+    * extra_bit_slice and its bytes, ending with a clear bit */
+   if (get_bit(v))
+   {
+      (void)get_bits(v, 8);
+      while (get_bit(v))
+         (void)get_bits(v, 8);
+   }
+
+   m2_reset_dc(v);
+   m2_reset_pmv(v);
+   v->mb_addr   = (vertical_pos - 1) * v->mb_w - 1;
+   v->m2_last_ok = false;
+
+   for (first = true;; first = false)
+   {
+      const rmpeg1_vlc_t *e;
+      unsigned increment = 0;
+      unsigned flags, mtype = 0, cbp = 0;
+      bool     field_dct = false;
+      int      mv[2][2][2], mvfs[2][2], dmv[2];
+      int      s;
+
+      memset(mv, 0, sizeof(mv));
+      memset(mvfs, 0, sizeof(mvfs));
+      dmv[0] = dmv[1] = 0;
+
+      if (v->rd >= end)
+         break;
+      if (bits_left(v) < 24)
+      {
+         /* At the end of the stream, with no start code after it, the
+          * last macroblock can take fewer bits than a start code: only
+          * zero bits are the padding that ends the slice */
+         if (end < v->wr)
+            return false;
+         if (peek_bits(v, (unsigned)bits_left(v)) == 0)
+            break;
+      }
+      if (at_start_code(v))
+         break;
+
+      while (peek_bits(v, RMPEG1_MBA_ESCAPE_LEN) == RMPEG1_MBA_ESCAPE_CODE)
+      {
+         (void)get_bits(v, RMPEG1_MBA_ESCAPE_LEN);
+         increment += 33;
+      }
+      e = vlc_decode(v, RM_VLC_MBA);
+      if (!e)
+         return false;
+      increment += (unsigned)e->a;
+
+      /* Skipped macroblocks, 7.6.6: frame prediction in a frame picture,
+       * prediction from the field of the same parity in a field picture;
+       * in a P picture by a zero vector, the vector predictors reset, in a
+       * B picture in the previous macroblock's directions by the vector
+       * predictors as they stand, which are kept */
+      /* The first increment of a slice is where in its row the slice
+       * starts: nothing before it is skipped */
+      if (increment > 1 && !first)
+      {
+         unsigned k;
+
+         if (v->coding_type == RMPEG1_PIC_I)
+            return false;
+         if (v->coding_type == RMPEG1_PIC_B && !v->m2_last_ok)
+            return false;
+
+         for (k = 1; k < increment; k++)
+         {
+            unsigned a2 = v->mb_addr + k;
+            int      smv[2][2][2], smvfs[2][2], sdmv[2] = { 0, 0 };
+            unsigned sflags, smtype;
+
+            memset(smv, 0, sizeof(smv));
+            memset(smvfs, 0, sizeof(smvfs));
+            sflags = RMPEG1_MB_FORWARD;
+            if (v->coding_type == RMPEG1_PIC_B)
+            {
+               int d;
+               sflags = v->last_flags & (RMPEG1_MB_FORWARD | RMPEG1_MB_BACKWARD);
+               for (d = 0; d < 2; d++)
+               {
+                  smv[0][d][0] = v->pmv[0][d][0];
+                  smv[0][d][1] = v->pmv[0][d][1];
+               }
+            }
+            if (v->m2_structure == RM2_STRUCT_FRAME)
+               smtype = RM2_MT_FRAME;
+            else
+            {
+               smtype = RM2_MT_FIELD;
+               smvfs[0][0] = smvfs[0][1] = (int)v->m2_structure - 1;
+            }
+            if (!m2_inter_macroblock(v, a2, sflags, smtype, smv, smvfs, sdmv, 0, false))
+               return false;
+         }
+         if (v->coding_type == RMPEG1_PIC_P)
+            m2_reset_pmv(v);
+         m2_reset_dc(v);
+      }
+      v->mb_addr += increment;
+      if (first)
+         v->slice_first = v->mb_addr;
+
+      /* macroblock_modes */
+      if (v->coding_type == RMPEG1_PIC_I)
+      {
+         if (get_bit(v))
+            flags = RMPEG1_MB_INTRA;
+         else
+         {
+            if (!get_bit(v))
+               return false;
+            flags = RMPEG1_MB_INTRA | RMPEG1_MB_QUANT;
+         }
+      }
+      else
+      {
+         e = vlc_decode(v, v->coding_type == RMPEG1_PIC_B
+               ? RM_VLC_MB_TYPE_B : RM_VLC_MB_TYPE_P);
+         if (!e)
+            return false;
+         flags = (unsigned)e->a;
+      }
+
+      if (flags & (RMPEG1_MB_FORWARD | RMPEG1_MB_BACKWARD))
+      {
+         if (v->m2_structure == RM2_STRUCT_FRAME && v->m2_fpfd)
+            mtype = RM2_MT_FRAME;
+         else
+            mtype = get_bits(v, 2);
+         if (mtype == 0 || (mtype == RM2_MT_DUAL && v->coding_type == RMPEG1_PIC_B))
+            return false;
+      }
+      else if ((flags & RMPEG1_MB_INTRA) && v->m2_conceal)
+         mtype = v->m2_structure == RM2_STRUCT_FRAME ? RM2_MT_FRAME : RM2_MT_FIELD;
+      else if (!(flags & RMPEG1_MB_INTRA))
+      {
+         /* P, no motion compensation: a zero vector, frame prediction or
+          * the field of the same parity */
+         if (v->m2_structure == RM2_STRUCT_FRAME)
+            mtype = RM2_MT_FRAME;
+         else
+         {
+            mtype = RM2_MT_FIELD;
+            mvfs[0][0] = (int)v->m2_structure - 1;
+         }
+      }
+
+      if (v->m2_structure == RM2_STRUCT_FRAME && !v->m2_fpfd
+            && (flags & (RMPEG1_MB_INTRA | RMPEG1_MB_PATTERN)))
+         field_dct = get_bit(v) != 0;
+
+      if (flags & RMPEG1_MB_QUANT)
+      {
+         code = get_bits(v, 5);
+         if (code == 0)
+            return false;
+         v->quant_scale = m2_quantiser_scale(v, code);
+      }
+
+      for (s = 0; s < 2; s++)
+      {
+         unsigned bit = s ? RMPEG1_MB_BACKWARD : RMPEG1_MB_FORWARD;
+         if ((flags & bit) || (s == 0 && (flags & RMPEG1_MB_INTRA) && v->m2_conceal))
+            if (!m2_motion_vectors(v, s, mtype, mv, mvfs, dmv))
+               return false;
+      }
+      if ((flags & RMPEG1_MB_INTRA) && v->m2_conceal)
+         (void)get_bit(v);    /* marker_bit */
+
+      if (flags & RMPEG1_MB_INTRA)
+      {
+         if (!m2_intra_macroblock(v, v->mb_addr, field_dct))
+            return false;
+         if (v->coding_type == RMPEG1_PIC_I)
+         {
+            if (v->mb_addr != v->strict_i_next)
+               v->strict_i_bad = true;
+            v->strict_i_next = v->mb_addr + 1;
+         }
+         if (!v->m2_conceal)
+            m2_reset_pmv(v);
+         v->m2_last_ok = false;
+      }
+      else
+      {
+         if (v->coding_type == RMPEG1_PIC_P && !(flags & RMPEG1_MB_FORWARD))
+            m2_reset_pmv(v);
+         if (flags & RMPEG1_MB_PATTERN)
+         {
+            e = vlc_decode(v, RM_VLC_CBP);
+            if (!e)
+               return false;
+            cbp = (unsigned)e->a;
+         }
+         if (!m2_inter_macroblock(v, v->mb_addr, flags, mtype, mv, mvfs, dmv, cbp, field_dct))
+            return false;
+         m2_reset_dc(v);
+
+         v->last_flags = flags;
+         v->m2_last_ok = true;
+      }
+   }
+
+   return true;
+}
+
+/* --------------------------------------------------------------------- */
 /* Headers                                                               */
 /* --------------------------------------------------------------------- */
+
+/* The frame's size in macroblocks: an MPEG-2 sequence that is not
+ * progressive has a whole number of field macroblock rows, so twice that
+ * many frame rows (6.3.3). The planes are made again only when that
+ * changes, not at every sequence header. */
+static bool set_geometry(rmpeg1_video_t *v, unsigned w, unsigned h, bool progressive)
+{
+   unsigned mb_w = (w + 15) / 16;
+   unsigned mb_h = progressive ? (h + 15) / 16 : 2 * ((h + 31) / 32);
+
+   v->width  = w;
+   v->height = h;
+   if (v->plane_arena && mb_w == v->mb_w && mb_h == v->mb_h)
+      return true;
+   v->mb_w = mb_w;
+   v->mb_h = mb_h;
+   return alloc_planes(v);
+}
 
 static bool parse_sequence_header(rmpeg1_video_t *v)
 {
@@ -1552,31 +2601,33 @@ static bool parse_sequence_header(rmpeg1_video_t *v)
    (void)get_bits(v, 10);        /* vbv_buffer_size     */
    (void)get_bit(v);             /* constrained_params  */
 
+   /* A matrix the header does not load is the default again (11172-2
+    * 2.4.3.2, H.262 6.3.3), not the one an earlier header loaded */
    if (get_bit(v))
    {
       if (bits_left(v) < 513) return false;
       for (i = 0; i < 64; i++)
          v->intra_q[rmpeg1_zigzag[i]] = (uint8_t)get_bits(v, 8);
    }
+   else
+      memcpy(v->intra_q, rmpeg1_default_intra, 64);
    if (get_bit(v))
    {
       if (bits_left(v) < 512) return false;
       for (i = 0; i < 64; i++)
          v->non_intra_q[rmpeg1_zigzag[i]] = (uint8_t)get_bits(v, 8);
    }
+   else
+      memset(v->non_intra_q, 16, 64);
 
-   if (!v->have_seq || w != v->width || h != v->height)
-   {
-      v->width  = w;
-      v->height = h;
-      v->mb_w   = (w + 15) / 16;
-      v->mb_h   = (h + 15) / 16;
-
-      if (!alloc_planes(v))
-         return false;
-   }
+   /* With the last sequence's progressiveness, so an interlaced stream
+    * keeps its planes; its sequence extension follows and settles it */
+   if (!set_geometry(v, w, h, v->mpeg2 ? v->m2_progressive_seq : true))
+      return false;
 
    v->mpeg2 = false;
+   v->m2_structure = RM2_STRUCT_FRAME;
+   v->m2_mb_rows = v->mb_h;
    v->sequence_supported = true;
    v->picture_supported = true;
    v->have_seq = true;
@@ -1631,6 +2682,9 @@ static bool parse_picture_header(rmpeg1_video_t *v)
 
    v->picture_supported = !v->mpeg2;
    v->picture_counted = false;
+   v->strict_i_next = 0;
+   v->strict_i_protected = 0;
+   v->strict_i_bad = false;
    v->temporal_ref = temporal_ref;
    v->coding_type  = coding_type;
    v->f_code[0]    = f_code[0];
@@ -1645,8 +2699,10 @@ static bool parse_picture_header(rmpeg1_video_t *v)
 /* Frame ordering                                                        */
 /* --------------------------------------------------------------------- */
 
-/* Initial H.262 subset: progressive 4:2:0 frame I pictures, Table B.14,
- * zigzag scan, linear quantisation and eight-bit intra DC precision. */
+/* The MPEG-2 extensions (6.2.2.3, 6.2.3.1). What this decoder does not
+ * take - a chroma format other than 4:2:0, the scalable extensions -
+ * leaves the sequence or picture unsupported, and its pictures are
+ * counted as skipped instead of decoded wrong. */
 static void parse_mpeg2_extension(rmpeg1_video_t *v)
 {
    unsigned id;
@@ -1654,37 +2710,82 @@ static void parse_mpeg2_extension(rmpeg1_video_t *v)
    id = get_bits(v, 4);
    if (id == 1)
    {
-      unsigned progressive, chroma, width_ext, height_ext, marker, rate_n, rate_d;
+      unsigned progressive, chroma, width_ext, height_ext, marker, w, h;
       v->mpeg2 = true;
       v->sequence_supported = false;
       if (bits_left(v) < 44) { v->errors++; return; }
-      (void)get_bits(v, 8);
+      (void)get_bits(v, 8);           /* profile_and_level_indication */
       progressive = get_bit(v); chroma = get_bits(v, 2);
       width_ext = get_bits(v, 2); height_ext = get_bits(v, 2);
       (void)get_bits(v, 12); marker = get_bit(v);
       (void)get_bits(v, 8); (void)get_bit(v);
-      rate_n = get_bits(v, 2); rate_d = get_bits(v, 5);
-      v->sequence_supported = progressive && chroma == 1 && !width_ext
-         && !height_ext && marker && !rate_n && !rate_d;
+      (void)get_bits(v, 2); (void)get_bits(v, 5); /* frame_rate_extension */
+      w = v->width  | (width_ext  << 12);
+      h = v->height | (height_ext << 12);
+      if (!marker || chroma != 1 || w > RMPEG1_MAX_W || h > RMPEG1_MAX_H)
+         return;
+      v->m2_progressive_seq = progressive != 0;
+      if (!set_geometry(v, w, h, v->m2_progressive_seq))
+      {
+         v->have_seq = false;
+         return;
+      }
+      v->m2_mb_rows = v->mb_h;
+      v->sequence_supported = true;
+   }
+   else if (id == 3)
+   {
+      /* quant_matrix_extension: the luma matrices; the chroma ones are
+       * for 4:2:2 and 4:4:4 only */
+      unsigned i;
+      if (get_bit(v))
+      {
+         if (bits_left(v) < 512) { v->errors++; return; }
+         for (i = 0; i < 64; i++)
+            v->intra_q[rmpeg1_zigzag[i]] = (uint8_t)get_bits(v, 8);
+      }
+      if (get_bit(v))
+      {
+         if (bits_left(v) < 512) { v->errors++; return; }
+         for (i = 0; i < 64; i++)
+            v->non_intra_q[rmpeg1_zigzag[i]] = (uint8_t)get_bits(v, 8);
+      }
    }
    else if (id == 8)
    {
-      unsigned precision, structure, frame_pred, conceal, qscale, vlc, scan, progressive;
-      unsigned repeat, chroma, composite;
+      unsigned s, t, structure;
       if (!v->mpeg2) { v->mpeg2 = true; v->sequence_supported = false; }
       v->picture_supported = false;
       if (bits_left(v) < 30) { v->errors++; return; }
-      (void)get_bits(v, 16);
-      precision = get_bits(v, 2); structure = get_bits(v, 2);
-      (void)get_bit(v); frame_pred = get_bit(v); conceal = get_bit(v);
-      qscale = get_bit(v); vlc = get_bit(v); scan = get_bit(v);
-      repeat = get_bit(v); chroma = get_bit(v); progressive = get_bit(v);
-      composite = get_bit(v);
-      v->picture_supported = v->sequence_supported && v->coding_type == RMPEG1_PIC_I
-         && !precision && structure == 3 && frame_pred && !conceal
-         && !qscale && !vlc && !scan && progressive && chroma && !repeat && !composite;
+      for (s = 0; s < 2; s++)
+         for (t = 0; t < 2; t++)
+            v->m2_f_code[s][t] = get_bits(v, 4);
+      v->m2_dc_prec  = get_bits(v, 2);
+      structure      = get_bits(v, 2);
+      v->m2_tff      = get_bit(v) != 0;
+      v->m2_fpfd     = get_bit(v) != 0;
+      v->m2_conceal  = get_bit(v) != 0;
+      v->m2_qtype    = get_bit(v) != 0;
+      v->m2_ivlc     = get_bit(v) != 0;
+      v->m2_altscan  = get_bit(v) != 0;
+      (void)get_bits(v, 4);  /* repeat_first_field, chroma_420_type,
+                                progressive_frame, composite_display_flag */
+      if (structure == 0)
+         return;
+      v->m2_structure = structure;
+      v->m2_mb_rows   = structure == RM2_STRUCT_FRAME ? v->mb_h : v->mb_h / 2;
+
+      /* The second field of a frame is decoded into the frame the first
+       * one started; a field without its pair ends that frame as it is */
+      v->m2_second = false;
+      if (structure != RM2_STRUCT_FRAME && v->m2_field_open
+            && structure != v->m2_first_structure)
+         v->m2_second = true;
+      else if (v->m2_field_open)
+         v->m2_orphan = true;
+      v->picture_supported = v->sequence_supported;
    }
-   else if (v->mpeg2 && (id == 3 || id == 5 || id == 9 || id == 10))
+   else if (v->mpeg2 && (id == 5 || id == 9 || id == 10))
       v->sequence_supported = v->picture_supported = false;
 }
 
@@ -1698,7 +2799,9 @@ static bool picture_decodable(const rmpeg1_video_t *v)
       case RMPEG1_PIC_I:
          return true;
       case RMPEG1_PIC_P:
-         return v->have_bwd;              /* predicts from the last ref */
+         /* predicts from the last ref; the second field of a frame can
+          * predict from the first */
+         return v->have_bwd || (v->mpeg2 && v->m2_second);
       case RMPEG1_PIC_B:
          return v->have_fwd && v->have_bwd;
       default:
@@ -1707,9 +2810,21 @@ static bool picture_decodable(const rmpeg1_video_t *v)
    return false;
 }
 
-static void fill_frame(rmpeg1_video_t *v, int slot,
-      rmpeg1_video_frame_t *out, unsigned tref, unsigned ctype)
+/* A slot to decode into: neither a reference nor held. There is always
+ * one, since there are as many slots more than three as holds. */
+static int free_slot(const rmpeg1_video_t *v)
 {
+   unsigned k;
+   for (k = 0; k < v->slots; k++)
+      if ((int)k != v->slot_fwd && (int)k != v->slot_bwd && !v->held[k])
+         return (int)k;
+   return v->slot_cur;
+}
+
+static void fill_frame(rmpeg1_video_t *v, int slot,
+      rmpeg1_video_frame_t *out, unsigned tref, unsigned ctype, uint64_t tag)
+{
+   out->tag          = tag;
    out->y            = RM_Y(v, slot);
    out->cb           = RM_CB(v, slot);
    out->cr           = RM_CR(v, slot);
@@ -1734,35 +2849,58 @@ static void fill_frame(rmpeg1_video_t *v, int slot,
  * the end.
  *
  * out->y is left NULL when there is nothing to display this call. */
-static void emit_picture(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
+static void emit_frame(rmpeg1_video_t *v, rmpeg1_video_frame_t *out,
+      unsigned type, unsigned tref, uint64_t tag)
 {
    memset(out, 0, sizeof(*out));
 
-   if (v->coding_type == RMPEG1_PIC_B)
+   /* The frame just decoded is whole before anything shows or predicts
+    * from it */
+   if (v->cover)
    {
-      fill_frame(v, v->slot_cur, out, v->temporal_ref, v->coding_type);
+      conceal(v, 3);
+      memset(v->cover, 0, (size_t)v->mb_w * v->mb_h);
+   }
+
+   if (type == RMPEG1_PIC_B)
+   {
+      fill_frame(v, v->slot_cur, out, tref, type, tag);
       return;
    }
 
    if (v->have_bwd)
-      fill_frame(v, v->slot_bwd, out, v->bwd_tref, v->bwd_type);
+      fill_frame(v, v->slot_bwd, out, v->bwd_tref, v->bwd_type, v->bwd_tag);
 
    {
       int freed = v->slot_fwd;
 
       v->slot_fwd = v->slot_bwd;
       v->slot_bwd = v->slot_cur;
-      v->slot_cur = freed;
+      v->slot_cur = v->held[freed] ? free_slot(v) : freed;
    }
 
    v->have_fwd  = v->have_bwd;
    v->have_bwd  = true;
-   v->bwd_tref  = v->temporal_ref;
-   v->bwd_type  = v->coding_type;
+   v->bwd_tref  = tref;
+   v->bwd_type  = type;
+   v->bwd_tag   = tag;
 
    /* The frame just handed out now lives in slot_fwd and is not written
     * again until two reference pictures later, so the caller's pointers stay
     * valid for the lifetime the header promises. */
+}
+
+static void emit_picture(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
+{
+   emit_frame(v, out, v->coding_type, v->temporal_ref, v->pic_tag);
+}
+
+/* A frame whose second field never came, finished as it is */
+static void emit_open_field(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
+{
+   v->m2_field_open = false;
+   v->m2_orphan     = false;
+   emit_frame(v, out, v->m2_frame_type, v->m2_frame_tref, v->m2_frame_tag);
 }
 
 /* --------------------------------------------------------------------- */
@@ -1788,17 +2926,74 @@ rmpeg1_video_t *rmpeg1_video_init(void)
 
    memcpy(v->intra_q, rmpeg1_default_intra, 64);
    memset(v->non_intra_q, 16, 64);
+   v->m2_progressive_seq = true;
+   v->m2_structure       = RM2_STRUCT_FRAME;
 
    return v;
 }
 
 void rmpeg1_video_free(rmpeg1_video_t *v)
 {
+   unsigned k;
    if (!v)
       return;
    free(v->buf);
    free(v->plane_arena);
+   free(v->cover);
+   for (k = 0; k < RMPEG1_VIDEO_MAX_HOLDS; k++)
+      free(v->retired[k]);
    free(v);
+}
+
+bool rmpeg1_video_set_holds(rmpeg1_video_t *v, unsigned n)
+{
+   if (!v || v->plane_arena || n > RMPEG1_VIDEO_MAX_HOLDS)
+      return false;
+   v->holds = n;
+   return true;
+}
+
+int rmpeg1_video_hold(rmpeg1_video_t *v, const rmpeg1_video_frame_t *f)
+{
+   unsigned h, k;
+   if (!v || !f || !f->y)
+      return -1;
+   for (h = 0; h < v->holds && v->hold_arena[h]; h++);
+   for (k = 0; k < v->slots && v->plane[k][0] != f->y; k++);
+   if (h == v->holds || k == v->slots)
+      return -1;
+   v->hold_arena[h] = v->plane_arena;
+   v->hold_slot[h]  = (int)k;
+   v->held[k]++;
+   /* A picture given out from the slot being decoded into moves the
+    * next one to another */
+   if ((int)k == v->slot_cur)
+      v->slot_cur = free_slot(v);
+   return (int)h;
+}
+
+void rmpeg1_video_release(rmpeg1_video_t *v, int handle)
+{
+   uint8_t *arena;
+   unsigned k;
+   if (!v || handle < 0 || handle >= RMPEG1_VIDEO_MAX_HOLDS
+         || !(arena = v->hold_arena[handle]))
+      return;
+   v->hold_arena[handle] = NULL;
+   if (arena == v->plane_arena)
+   {
+      v->held[v->hold_slot[handle]]--;
+      return;
+   }
+   for (k = 0; k < RMPEG1_VIDEO_MAX_HOLDS; k++)
+      if (v->hold_arena[k] == arena)
+         return;
+   for (k = 0; k < RMPEG1_VIDEO_MAX_HOLDS; k++)
+      if (v->retired[k] == arena)
+      {
+         free(arena);
+         v->retired[k] = NULL;
+      }
 }
 
 void rmpeg1_video_flush(rmpeg1_video_t *v)
@@ -1811,10 +3006,16 @@ void rmpeg1_video_flush(rmpeg1_video_t *v)
  * it once. */
 static int drain_held(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
 {
+   if (v->eof && v->m2_field_open)
+   {
+      emit_open_field(v, out);
+      if (out->y)
+         return 1;
+   }
    if (!v->eof || !v->have_bwd)
       return 0;
 
-   fill_frame(v, v->slot_bwd, out, v->bwd_tref, v->bwd_type);
+   fill_frame(v, v->slot_bwd, out, v->bwd_tref, v->bwd_type, v->bwd_tag);
    v->have_bwd = false;
    return 1;
 }
@@ -1826,10 +3027,21 @@ void rmpeg1_video_reset(rmpeg1_video_t *v)
    v->eof = false;
    v->rd = v->wr = 0;
    v->bit = 0;
+   v->abs_base = 0;
+   v->protected_n = 0;
+   v->tag_n = 0;
    v->have_fwd = false;
    v->have_bwd = false;
    v->picture_supported = false;
    v->picture_counted = false;
+   v->strict_i_next = 0;
+   v->strict_i_protected = 0;
+   v->strict_i_bad = false;
+   v->m2_field_open = false;
+   v->m2_second = false;
+   v->m2_orphan = false;
+   if (v->cover)
+      memset(v->cover, 0, (size_t)v->mb_w * v->mb_h);
 }
 
 static void compact(rmpeg1_video_t *v)
@@ -1838,8 +3050,80 @@ static void compact(rmpeg1_video_t *v)
       return;
    if (v->wr > v->rd)
       memmove(v->buf, v->buf + v->rd, v->wr - v->rd);
+   v->abs_base += v->rd;
    v->wr -= v->rd;
    v->rd  = 0;
+}
+
+/* The tag of the picture whose start code is at stream position @pos:
+ * the last one set at or before it. Entries before that one are done
+ * with, as pictures come in stream order. */
+static void take_tag(rmpeg1_video_t *v, uint64_t pos)
+{
+   unsigned i = 0, n;
+   while (i + 1 < v->tag_n && v->tag_pos[i + 1] <= pos)
+      i++;
+   if (v->tag_n && v->tag_pos[i] <= pos)
+      v->pic_tag = v->tag_val[i];
+   if (i)
+   {
+      for (n = 0; n + i < v->tag_n; n++)
+      {
+         v->tag_pos[n] = v->tag_pos[n + i];
+         v->tag_val[n] = v->tag_val[n + i];
+      }
+      v->tag_n -= i;
+   }
+}
+
+bool rmpeg1_video_try_set_tag(rmpeg1_video_t *v, uint64_t tag)
+{
+   uint64_t pos;
+   if (!v)
+      return false;
+   pos = v->abs_base + v->wr;
+   if (v->tag_n && v->tag_val[v->tag_n - 1] == tag)
+      return true;
+   if (v->tag_n && v->tag_pos[v->tag_n - 1] == pos)
+   {
+      v->tag_val[v->tag_n - 1] = tag;
+      return true;
+   }
+   if (v->tag_n == RMPEG1_TAGS)
+   {
+      unsigned old = 0, n;
+      uint64_t parsed = v->abs_base + v->rd;
+      while (old + 1 < v->tag_n && v->tag_pos[old + 1] <= parsed)
+         old++;
+      for (n = old; n < v->tag_n; n++)
+      {
+         v->tag_pos[n - old] = v->tag_pos[n];
+         v->tag_val[n - old] = v->tag_val[n];
+      }
+      v->tag_n -= old;
+   }
+   if (v->tag_n == RMPEG1_TAGS)
+      return false;
+   v->tag_pos[v->tag_n] = pos;
+   v->tag_val[v->tag_n] = tag;
+   v->tag_n++;
+   return true;
+}
+
+void rmpeg1_video_set_tag(rmpeg1_video_t *v, uint64_t tag)
+{
+   unsigned n;
+   if (rmpeg1_video_try_set_tag(v, tag) || !v)
+      return;
+   /* Retain the legacy setter's overflow policy. Lookahead consumers use
+    * the checked entry point so they can apply backpressure instead. */
+   for (n = 1; n < v->tag_n; n++)
+   {
+      v->tag_pos[n - 1] = v->tag_pos[n];
+      v->tag_val[n - 1] = v->tag_val[n];
+   }
+   v->tag_n--;
+   rmpeg1_video_try_set_tag(v, tag);
 }
 
 size_t rmpeg1_video_write(rmpeg1_video_t *v, const uint8_t *data, size_t len)
@@ -1920,11 +3204,17 @@ int rmpeg1_video_decode(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
             break;
 
          case RMPEG1_START_PICTURE:
+         {
+            /* just past its start code: within the bytes of the access
+             * unit it began, whatever came before it */
+            uint64_t pos = v->abs_base + v->rd;
             if (!parse_picture_header(v))
             {
                v->rd = save_rd;
                return 0;
             }
+            take_tag(v, pos);
+         }
             /* A predicted picture without its reference cannot be
              * reconstructed. This happens on entry mid-stream, before the
              * first I picture has been seen. */
@@ -1954,6 +3244,12 @@ int rmpeg1_video_decode(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
             parse_mpeg2_extension(v);
             v->wr = written;
             v->rd = end; v->bit = 0;
+            if (v->m2_orphan)
+            {
+               emit_open_field(v, out);
+               if (out->y)
+                  return 1;
+            }
             break;
          }
          case RMPEG1_START_USER_DATA:
@@ -2008,8 +3304,16 @@ int rmpeg1_video_decode(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
                   break;
                }
 
-               if (!decode_slice(v, (unsigned)code, end))
-                  v->errors++;
+               {
+                  bool ok;
+                  v->slice_first = (unsigned)-1;
+                  ok = v->mpeg2 ? m2_decode_slice(v, (unsigned)code, end)
+                                : decode_slice(v, (unsigned)code, end);
+                  if (!ok)
+                     v->errors++;
+                  if (v->cover)
+                     cover_slice(v, ok);
+               }
 
                /* Resynchronise on the slice boundary we already found rather
                 * than wherever the bit cursor stopped: a slice that ended
@@ -2028,7 +3332,40 @@ int rmpeg1_video_decode(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
                         && v->buf[p + 3] <= RMPEG1_START_SLICE_HI)
                      break;         /* same picture continues */
 
-                  emit_picture(v, out);
+                  /* A strict content verifier must distinguish a complete
+                   * coded frame from the decoder's useful partial-picture
+                   * output. Field pairs are conservatively not counted. */
+                  if (v->coding_type == RMPEG1_PIC_I
+                        && (!v->mpeg2 || v->m2_structure == RM2_STRUCT_FRAME)
+                        && !v->strict_i_bad
+                        && v->strict_i_next == v->mb_w * v->mb_h)
+                  {
+                     v->complete_i++;
+                     if (v->strict_i_protected >= 16)
+                        v->protected_i++;
+                  }
+
+                  if (v->mpeg2 && v->m2_structure != RM2_STRUCT_FRAME)
+                  {
+                     if (!v->m2_second)
+                     {
+                        /* The second field may predict from this one */
+                        if (v->cover)
+                           conceal(v, 1u << (v->m2_structure - 1));
+                        /* The first field: the frame waits for the second */
+                        v->m2_field_open      = true;
+                        v->m2_first_structure = v->m2_structure;
+                        v->m2_frame_type      = v->coding_type;
+                        v->m2_frame_tref      = v->temporal_ref;
+                        v->m2_frame_tag       = v->pic_tag;
+                        break;
+                     }
+                     v->m2_second     = false;
+                     v->m2_field_open = false;
+                     emit_frame(v, out, v->m2_frame_type, v->m2_frame_tref, v->m2_frame_tag);
+                  }
+                  else
+                     emit_picture(v, out);
                   if (out->y)
                      return 1;
                   break;
@@ -2037,6 +3374,98 @@ int rmpeg1_video_decode(rmpeg1_video_t *v, rmpeg1_video_frame_t *out)
             break;
       }
    }
+}
+
+/* The offset just past the first start code that lies whole in @data at
+ * or after @from, or @len when none does */
+static size_t past_start_code(const uint8_t *data, size_t from, size_t len)
+{
+   while (from + 4 <= len)
+   {
+      if (!data[from] && !data[from + 1] && data[from + 2] == 1)
+         return from + 4;
+      from++;
+   }
+   return len;
+}
+
+int rmpeg1_video_decode_lent(rmpeg1_video_t *v, const uint8_t *data,
+      size_t len, bool ends, size_t *used, rmpeg1_video_frame_t *out)
+{
+   size_t   taken = 0;
+   size_t   done;
+   uint8_t *own;
+   size_t   own_cap;
+   int      got;
+
+   if (used)
+      *used = 0;
+   if (!v || !out || !used)
+      return 0;
+   if (!data)
+      len = 0;
+
+   /* What was written comes first. A unit it ends part way into is
+    * completed from @data a start code at a time, until all that is left
+    * of it came from @data, which from there on is read where it lies. */
+   while (v->rd < v->wr)
+   {
+      size_t pending, took;
+
+      if ((got = rmpeg1_video_decode(v, out)))
+      {
+         *used = taken;
+         return got;
+      }
+      pending = v->wr - v->rd;
+      if (pending <= taken)
+      {
+         taken -= pending;
+         v->wr  = v->rd;
+         break;
+      }
+      if (taken == len)
+      {
+         *used = len;
+         return 0;
+      }
+      took = rmpeg1_video_write(v, data + taken,
+            past_start_code(data, taken, len) - taken);
+      if (!took)
+      {
+         *used = taken;
+         return 0;
+      }
+      taken += took;
+   }
+
+   v->abs_base += v->wr;
+   v->rd        = 0;
+   v->wr        = 0;
+
+   own          = v->buf;
+   own_cap      = v->cap;
+   if (taken < len)
+   {
+      v->buf    = (uint8_t *)data + taken;
+      v->wr     = len - taken;
+      v->cap    = v->wr;
+   }
+   got          = rmpeg1_video_decode(v, out);
+   done         = v->rd;
+   v->buf       = own;
+   v->cap       = own_cap;
+   v->abs_base += done;
+   v->rd        = 0;
+   v->wr        = 0;
+
+   /* Nothing follows @data in its buffer: what is left of it is kept,
+    * to be completed by what comes next */
+   if (!got && ends && taken + done < len)
+      done += rmpeg1_video_write(v, data + taken + done, len - taken - done);
+
+   *used = taken + done;
+   return got;
 }
 
 bool rmpeg1_video_has_sequence(const rmpeg1_video_t *v)
@@ -2078,4 +3507,24 @@ uint32_t rmpeg1_video_skipped(const rmpeg1_video_t *v)
 uint32_t rmpeg1_video_errors(const rmpeg1_video_t *v)
 {
    return v ? v->errors : 0;
+}
+
+uint32_t rmpeg1_video_complete_i(const rmpeg1_video_t *v)
+{
+   return v ? v->complete_i : 0;
+}
+
+bool rmpeg1_video_protect(rmpeg1_video_t *v, uint64_t first, uint64_t end)
+{
+   if (!v || first >= end || v->protected_n >= 256
+         || (v->protected_n && first < v->protected_end[v->protected_n - 1]))
+      return false;
+   v->protected_start[v->protected_n] = first;
+   v->protected_end[v->protected_n++] = end;
+   return true;
+}
+
+uint32_t rmpeg1_video_protected_i(const rmpeg1_video_t *v)
+{
+   return v ? v->protected_i : 0;
 }

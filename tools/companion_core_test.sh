@@ -25,24 +25,34 @@ LC=libretro-common
 INC="-I. -I$LC/include -Ideps -Igfx/include"
 # HAVE_GLSL: the fixture stubs menu_shader_get(); the core only compiles
 # its shader accessors when some shader stack is present.
-DEFS="-DRARCH_INTERNAL -DLIBRETRO_STRL_CHECK_OVERLAP -DHAVE_MENU -DHAVE_CONFIGFILE -DHAVE_THREADS -DHAVE_COMPANION_WIMP -DHAVE_RPNG -DHAVE_RTGA -DHAVE_GLSL -DCOMPANION_CORE_TESTING"
+DEFS="-DRARCH_INTERNAL -DLIBRETRO_STRL_CHECK_OVERLAP -DHAVE_MENU -DHAVE_CONFIGFILE -DHAVE_THREADS -DHAVE_COMPANION_WIMP -DHAVE_RPNG -DHAVE_RTGA -DHAVE_GLSL -DCOMPANION_CORE_TESTING -DHAVE_NETWORKING"
 SRCS="ui/companion/companion_core.c \
+      gfx/gfx_thumbnail_results.c \
+      gfx/gfx_thumbnail_match.c \
       ui/companion/companion_thumbs.c \
       ui/companion/companion_dock.c \
+      ui/companion/companion_controls.c \
       gfx/gfx_anim_preview.c \
+      $LC/net/net_http.c \
+      $LC/net/net_socket.c \
+      $LC/net/net_compat.c \
+      $LC/encodings/encoding_base64.c \
       $LC/memory/mem_stats.c \
       $LC/formats/tga/rtga.c \
       ui/companion/test/companion_core_stubs.c \
       ui/companion/test/companion_core_test.c \
       playlist.c \
       core_option_manager.c \
-      $LC/lists/nested_list.c \
       $LC/formats/json/rjson.c \
-      $LC/formats/image_texture.c \
+      $LC/formats/image_texture.c $LC/streams/image_texture_file.c \
+      $LC/formats/image_texture_scale.c $LC/formats/image/image_yuv_blit.c $LC/gfx/scaler/scaler.c \
+      $LC/gfx/scaler/scaler_filter.c $LC/gfx/scaler/scaler_int.c \
+      $LC/gfx/scaler/pixconv.c \
       $LC/formats/image_transfer.c \
       $LC/formats/video_player.c \
-      $LC/formats/data_transfer.c \
+      $LC/formats/data_transfer.c $LC/streams/data_transfer_file.c \
       $LC/formats/png/rpng.c \
+      $LC/formats/image/image_cms.c \
       $LC/formats/png/rpng_apng.c \
       $LC/formats/png/rpng_encode.c \
       $LC/file/rpng_file.c \
@@ -66,7 +76,7 @@ SRCS="ui/companion/companion_core.c \
       $LC/file/retro_dirent.c \
       $LC/lists/dir_list.c \
       $LC/lists/string_list.c \
-      $LC/lists/file_list.c \
+      menu/menu_rows.c \
       $LC/string/stdstring.c \
       $LC/string/rstrtod.c \
       $LC/compat/compat_strl.c \

@@ -56,10 +56,31 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Set up MSYS2
+        id: msys2
+        continue-on-error: true
         uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.sys }}
           update: true
+
+      # setup-msys2 has no retry of its own, and its system upgrade fails
+      # the job when mirror.msys2.org stalls ("Operation too slow") on the
+      # package databases. A failed attempt is run once more after a
+      # minute, into a folder of its own: setup-msys2 will not install
+      # over the msys64 the first attempt left behind, and that one's
+      # files can still be held by the processes it started.
+      - name: Wait before retrying MSYS2
+        if: steps.msys2.outcome == 'failure'
+        shell: bash
+        run: sleep 60
+
+      - name: Set up MSYS2 (retry)
+        if: steps.msys2.outcome == 'failure'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.sys }}
+          update: true
+          location: ${{ runner.temp }}/msys2-retry
 
       - name: Install packages
         shell: msys2 {0}
@@ -75,7 +96,7 @@ jobs:
           # its shell. These retries install dependencies only.
           p=$MINGW_PACKAGE_PREFIX
           pkgs="base-devel git $p-gettext $p-gobject-introspection
-            $p-graphite2 $p-p11-kit $p-qt6-base $p-x264 $p-cc"
+            $p-graphite2 $p-p11-kit $p-qt6-base $p-x264 $p-cc $p-pkgconf"
           for i in 1 2 3 4 5; do
             pacman -S --noconfirm --needed $pkgs && exit 0
             [ $i = 5 ] && break
@@ -100,7 +121,7 @@ jobs:
         run: |
           set -eu
           flags=''
-          if cc --version | grep -qi clang; then flags=-Wno-c99-extensions; fi
+          if cc --version | grep -qi clang; then flags="-Wno-c99-extensions -Wno-c11-extensions"; fi
           cc $flags -std=c89 -pedantic -Wall -Wextra -Werror -Wno-unused-function -Wframe-larger-than=4096 -Ilibretro-common/include samples/gfx/win32_window_proc/modal_frame_test.c -o modal_frame_test.exe -lgdi32 -luser32
           rc=0
           ./modal_frame_test.exe || rc=$?
@@ -110,6 +131,18 @@ jobs:
           else
             test "$rc" = 0
           fi
+
+      - name: Qt native event pump regression
+        shell: msys2 {0}
+        run: python3 samples/gfx/win32_window_proc/qt_modal_run.py
+
+      - name: Window opacity policy regression
+        shell: msys2 {0}
+        run: python3 samples/gfx/win32_window_proc/opacity_run.py
+
+      - name: Unicode command-line regression
+        shell: msys2 {0}
+        run: python3 samples/gfx/win32_window_proc/argv_run.py
 
       - name: Collect DLLs and binaries
         shell: msys2 {0}

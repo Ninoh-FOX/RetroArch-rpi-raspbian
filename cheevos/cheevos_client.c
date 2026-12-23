@@ -24,6 +24,7 @@
 #include <string/stdstring.h>
 
 #include <sys/stat.h>
+#include <assert.h>
 
 #include "../frontend/frontend_driver.h"
 #include "../tasks/tasks_internal.h"
@@ -106,11 +107,16 @@ void rcheevos_get_user_agent(rcheevos_locals_t *locals,
 
       if (frontend && frontend->get_os)
       {
-         char tmp[64];
-         int major, minor;
-         frontend->get_os(tmp, sizeof(tmp), &major, &minor);
-         snprintf(locals->user_agent_prefix, sizeof(locals->user_agent_prefix),
-            "RetroArch/%s (%s %d.%d)", PACKAGE_VERSION, tmp, major, minor);
+         int major    = 0;
+         int minor    = 0;
+         char *prefix = locals->user_agent_prefix;
+         size_t _len  = strlcpy_lit(prefix, "RetroArch/" PACKAGE_VERSION " (",
+               sizeof(locals->user_agent_prefix));
+         /* 64 leaves room for the version after the name */
+         frontend->get_os(prefix + _len, 64, &major, &minor);
+         _len        += strlen(prefix + _len);
+         snprintf(prefix + _len, sizeof(locals->user_agent_prefix) - _len,
+            " %d.%d)", major, minor);
       }
       else
          snprintf(locals->user_agent_prefix, sizeof(locals->user_agent_prefix),
@@ -248,12 +254,14 @@ typedef struct rc_client_http_task_data_t
    void* callback_data;
 } rc_client_http_task_data_t;
 
+/* libretro-common retires HTTP task callbacks on the client owner thread. */
 static void rcheevos_client_http_task_callback(retro_task_t* task,
    void* task_data, void* user_data, const char* error)
 {
    rc_client_http_task_data_t* callback_data = (rc_client_http_task_data_t*)user_data;
    http_transfer_data_t* http_data = (http_transfer_data_t*)task_data;
    rc_api_server_response_t server_response;
+   assert(task_is_on_main_thread());
    memset(&server_response, 0, sizeof(server_response));
 
    if (!http_data)
@@ -493,25 +501,6 @@ static bool rcheevos_client_build_local_badge_path(char badge_fullpath[], size_t
    char* badge_fullname;
    size_t badge_fullname_size;
 
-   /* make sure the directory exists: the badges folder, or the game's
-    * own folder inside it for an achievement badge. The "_lock"
-    * variant goes with its badge. */
-   {
-      char base[40];
-      const char *us = badge_name ? strchr(badge_name, '_') : NULL;
-      size_t n       = us ? (size_t)(us - badge_name) : (badge_name ? strlen(badge_name) : 0);
-      if (n >= sizeof(base))
-         n = sizeof(base) - 1;
-      if (badge_name)
-         memcpy(base, badge_name, n);
-      base[n] = '\0';
-      rcheevos_get_local_badge_dir(badge_fullpath, badge_fullpath_size, base, true);
-   }
-
-   fill_pathname_slash(badge_fullpath, badge_fullpath_size);
-   badge_fullname = badge_fullpath + strlen(badge_fullpath);
-   badge_fullname_size = badge_fullpath_size - (badge_fullname - badge_fullpath);
-
    /* badge_name is supplied by the achievement server (or, on a
     * compromised TLS path, an attacker-controlled MITM).
     * fill_pathname_slash ensures we are anchored under the
@@ -544,6 +533,13 @@ static bool rcheevos_client_build_local_badge_path(char badge_fullpath[], size_t
       }
    }
 
+   /* make sure the directory exists */
+   rcheevos_get_local_badge_dir(badge_fullpath, badge_fullpath_size,
+      badge_name, true);
+   fill_pathname_slash(badge_fullpath, badge_fullpath_size);
+   badge_fullname = badge_fullpath + strlen(badge_fullpath);
+   badge_fullname_size = badge_fullpath_size - (badge_fullname - badge_fullpath);
+
    snprintf(badge_fullname, badge_fullname_size, "%s" FILE_PATH_PNG_EXTENSION, badge_name);
    return true;
 }
@@ -553,19 +549,6 @@ bool rcheevos_client_download_badge(rc_client_download_queue_t* queue,
 {
    rc_client_download_task_data_t* taskdata;
    rcheevos_locals_t* rcheevos_locals = get_rcheevos_locals();
-   char badge_fullpath[512] = "";
-
-   if (!rcheevos_client_build_local_badge_path(badge_fullpath, sizeof(badge_fullpath), badge_name))
-      return false;
-
-   if (path_is_valid(badge_fullpath))
-      return false;
-
-#ifdef CHEEVOS_LOG_BADGES
-   CHEEVOS_LOG(RCHEEVOS_TAG "Downloading %s from %s\n", badge_name, url);
-#else
-   rcheevos_log_url(url);
-#endif
 
    taskdata = (rc_client_download_task_data_t*)malloc(sizeof(*taskdata));
    /* NULL-check: the field writes below NULL-deref on OOM, and
@@ -575,12 +558,26 @@ bool rcheevos_client_download_badge(rc_client_download_queue_t* queue,
     * callback_data->queue / badge_fullpath.  On OOM return
     * false - the caller treats this as a download failure and
     * the queue (if present) continues with the next badge when
-    * prompted, matching the path_is_valid() early-return at
-    * line 473 above. */
+    * prompted, matching the path_is_valid() early-return
+    * below. */
    if (!taskdata)
       return false;
+
+   if (     !rcheevos_client_build_local_badge_path(taskdata->badge_fullpath,
+               sizeof(taskdata->badge_fullpath), badge_name)
+         || path_is_valid(taskdata->badge_fullpath))
+   {
+      free(taskdata);
+      return false;
+   }
+
+#ifdef CHEEVOS_LOG_BADGES
+   CHEEVOS_LOG(RCHEEVOS_TAG "Downloading %s from %s\n", badge_name, url);
+#else
+   rcheevos_log_url(url);
+#endif
+
    taskdata->queue = queue;
-   strlcpy(taskdata->badge_fullpath, badge_fullpath, sizeof(taskdata->badge_fullpath));
    strlcpy(taskdata->badge_name, badge_name, sizeof(taskdata->badge_name));
    strlcpy(taskdata->url, url, sizeof(taskdata->url));
    taskdata->retry_count = 0;

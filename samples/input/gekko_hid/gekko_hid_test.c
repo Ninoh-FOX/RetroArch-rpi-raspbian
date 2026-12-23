@@ -225,6 +225,35 @@ int gk_usb_intr(uint32_t id, uint8_t ep, void *data, uint32_t len)
    return ret;
 }
 
+/* One pad. Its reader keeps the same report until it exits, even
+ * when the frontend lets go while a USB read is still pending. */
+struct gk_usb_hid_reader
+{
+   uint8_t report[GK_USB_HID_REPORT_MAX];
+};
+static struct gk_usb_hid_reader test_hid_reader;
+static retro_atomic_int_t hid_reader_loans, hid_reader_returns;
+
+struct gk_usb_hid_reader *gk_usb_hid_reader_get(void)
+{
+   retro_atomic_fetch_add_int(&hid_reader_loans, 1);
+   return &test_hid_reader;
+}
+
+void gk_usb_hid_reader_put(struct gk_usb_hid_reader *io)
+{
+   if (io != &test_hid_reader)
+      abort();
+   retro_atomic_fetch_add_int(&hid_reader_returns, 1);
+}
+
+int gk_usb_hid_read(struct gk_usb_hid_reader *io, uint32_t id,
+      uint8_t ep, uint32_t len, uint8_t **report)
+{
+   *report = io->report;
+   return gk_usb_intr(id, ep, io->report, len);
+}
+
 int gk_usb_cancel(uint32_t id, uint8_t ep)
 {
    (void)id; (void)ep;
@@ -278,7 +307,11 @@ void pad_connection_pad_deinit(joypad_connection_t *joyconn, uint32_t idx)
 void pad_connection_packet(joypad_connection_t *joyconn, uint32_t idx,
    uint8_t *data, uint32_t length)
 {
-   (void)joyconn; (void)idx; (void)data; (void)length;
+   (void)joyconn; (void)idx;
+   if (data != test_hid_reader.report || length != 8
+         || retro_atomic_load_acquire_int(&hid_reader_loans) !=
+            retro_atomic_load_acquire_int(&hid_reader_returns) + 1)
+      abort();
    retro_atomic_fetch_add_int(&packets, 1);
 }
 
@@ -289,18 +322,20 @@ const char *pad_connection_get_name(joypad_connection_t *joyconn,
    return "pad";
 }
 
+static input_bits_t fake_pad_buttons;
+static int16_t      fake_pad_axes[16];
 void pad_connection_get_buttons(joypad_connection_t *joyconn,
    unsigned idx, input_bits_t *state)
 {
    (void)joyconn; (void)idx;
-   BIT256_CLEAR_ALL_PTR(state);
+   *state = fake_pad_buttons;
 }
 
 int16_t pad_connection_get_axis(joypad_connection_t *joyconn,
    unsigned idx, unsigned i)
 {
-   (void)joyconn; (void)idx; (void)i;
-   return 0;
+   (void)joyconn; (void)idx;
+   return (i < 16) ? fake_pad_axes[i] : 0;
 }
 
 bool pad_connection_rumble(joypad_connection_t *s,
@@ -416,6 +451,49 @@ static gekko_hid_t *plug_in(void)
    return hid;
 }
 
+
+/* ---- what the snapshot bridge assumes of the driver ---- */
+#include "../joypad_bridge_checked/bridge_view.h"
+
+/* the handler's state the stand-ins above answer: buttons past the
+ * first 32 (a home button's menu toggle) and sixteen axes */
+
+static void *bridge_hid;
+static int32_t bridge_button(unsigned pad, uint16_t key)
+{ return gekko_hid.button(bridge_hid, pad, key); }
+static int16_t bridge_axis(unsigned pad, uint32_t axis)
+{ return gekko_hid.axis(bridge_hid, pad, axis); }
+static void bridge_get_buttons(unsigned pad, input_bits_t *state)
+{ gekko_hid.get_buttons(bridge_hid, pad, state); }
+static int16_t bridge_state(rarch_joypad_info_t *info,
+      const uint16_t *keys, const uint32_t *axes, unsigned port)
+{ return gekko_hid.state(bridge_hid, info, keys, axes, port); }
+
+/* the disagreements the bridge would find on pad 0 of @hid, over
+ * random handler states */
+static unsigned bridge_check(void *hid)
+{
+   unsigned n, i, bad = 0;
+   input_device_driver_t drv;
+   memset(&drv, 0, sizeof(drv));
+   drv.button      = bridge_button;
+   drv.axis        = bridge_axis;
+   drv.get_buttons = bridge_get_buttons;
+   drv.state       = bridge_state;
+   bridge_hid      = hid;
+   for (n = 0; n < 500; n++)
+   {
+      BIT256_CLEAR_ALL(fake_pad_buttons);
+      fake_pad_buttons.data[0] = bv_rand();
+      if (bv_rand() & 1)
+         BIT256_SET(fake_pad_buttons, RARCH_MENU_TOGGLE);
+      for (i = 0; i < 16; i++)
+         fake_pad_axes[i] = bv_rand_axis();
+      bad += bv_compare(&drv, 0);
+   }
+   return bad;
+}
+
 int main(void)
 {
    gekko_hid_t *hid;
@@ -482,7 +560,14 @@ int main(void)
    CHECK(retro_atomic_load_acquire_int(&destroyed) == 3);
    printf("freed with the reader waiting: it freed the driver itself\n");
 
+   CHECK(retro_atomic_load_acquire_int(&hid_reader_loans) == 3);
+   CHECK(retro_atomic_load_acquire_int(&hid_reader_returns) == 3);
    CHECK(!retro_atomic_load_acquire_int(&sleeps));
-   printf("PASS: gekko_hid pad removal\n");
+
+   /* the reads, a pad plugged: the handler's state as the stand-ins
+    * answer it, as the snapshot bridge would read it */
+   hid = plug_in();
+   CHECK(bridge_check(hid) == 0);
+   printf("PASS: gekko_hid pad removal, and its reads\n");
    return 0;
 }

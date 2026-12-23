@@ -66,13 +66,18 @@
 #include <string.h>
 #include <stdint.h>
 #include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
 #include <memmap.h>
 #ifdef DT_COUNT_IO
 #include <streams/file_stream.h>
-static unsigned io_seeks, io_reads;
+static unsigned io_seeks, io_reads, io_ats;
 static uint64_t io_bytes;
+static int64_t io_limit;
+static int io_force_seek, io_stop, io_pause_once;
 int64_t __real_filestream_seek(RFILE *stream, int64_t offset, int origin);
 int64_t __real_filestream_read(RFILE *stream, void *data, int64_t length);
+int64_t __real_filestream_read_at(RFILE *stream, void *data, int64_t length,
+      int64_t offset);
 int64_t __wrap_filestream_seek(RFILE *stream, int64_t offset, int origin)
 {
    io_seeks++;
@@ -80,9 +85,38 @@ int64_t __wrap_filestream_seek(RFILE *stream, int64_t offset, int origin)
 }
 int64_t __wrap_filestream_read(RFILE *stream, void *data, int64_t length)
 {
+   if (io_pause_once && io_reads)
+   {
+      io_pause_once = 0;
+      return 0;
+   }
+   if (io_stop && io_reads)
+      return 0;
+   if (io_limit && length > io_limit)
+      length = io_limit;
    io_reads++;
    if (length > 0) io_bytes += (uint64_t)length;
    return __real_filestream_read(stream, data, length);
+}
+/* A read at an offset is a read and no seek; a -1 is counted by the
+ * seek and read that follow it */
+int64_t __wrap_filestream_read_at(RFILE *stream, void *data, int64_t length,
+      int64_t offset)
+{
+   int64_t got;
+   if (io_force_seek)
+      return -1;
+   if (io_stop && io_reads)
+      return io_stop < 0 ? -1 : 0;
+   if (io_limit && length > io_limit)
+      length = io_limit;
+   got = __real_filestream_read_at(stream, data, length, offset);
+   if (got >= 0)
+   {
+      io_reads++; io_ats++;
+      if (length > 0) io_bytes += (uint64_t)length;
+   }
+   return got;
 }
 #endif
 #if defined(__linux__)
@@ -957,6 +991,361 @@ done:
    return rv;
 }
 
+typedef struct callback_source
+{
+   size_t length, calls, bytes_read;
+   int short_read, error, oversized;
+} callback_source;
+static int64_t callback_read_at(void *ud, uint64_t offset, uint8_t *dst, size_t bytes)
+{
+   callback_source *source = (callback_source*)ud;
+   size_t i;
+   source->calls++;
+   source->bytes_read += bytes;
+   if (offset > source->length || bytes > source->length - (size_t)offset)
+      return -1;
+   if (source->error) return -1;
+   if (source->oversized) return (int64_t)bytes + 1;
+   if (source->short_read && bytes) bytes--;
+   for (i = 0; i < bytes; i++) dst[i] = (uint8_t)((offset + i) * 17 + 3);
+   return (int64_t)bytes;
+}
+static int callback_window_check(void)
+{
+   callback_source source;
+   data_transfer_t *dt;
+   const uint8_t *base;
+   size_t length, offset, i, calls;
+   memset(&source,0,sizeof(source)); source.length = 8 * 1024 * 1024;
+   if (data_transfer_open_window_reader(0,KEEP,callback_read_at,&source) ||
+       data_transfer_open_window_reader(source.length,KEEP,NULL,&source))
+      fail("callback window rejects missing source/length");
+   dt = data_transfer_open_window_reader(source.length,KEEP,callback_read_at,&source);
+   if (!dt) { fail("callback window open"); return 1; }
+   base = data_transfer_ptr(dt,&length);
+   if (source.bytes_read != (data_transfer_window_is_reserved(dt) ? KEEP : source.length))
+      fail("opening a window reads the head only once");
+   if (!base || length != source.length) fail("callback window stable shape");
+   {
+      uint8_t bytes[4];
+      calls = source.calls;
+      if (!data_transfer_window_peek(dt, KEEP - 4, bytes, 4)
+            || memcmp(bytes, base + KEEP - 4, 4) || source.calls != calls)
+         fail("resident head peek avoids the reader");
+      if (data_transfer_window_is_reserved(dt))
+      {
+         size_t before = source.bytes_read;
+         if (!data_transfer_window_peek(dt, KEEP - 3, bytes, 4)
+               || memcmp(bytes, base + KEEP - 3, 3)
+               || bytes[3] != (uint8_t)(KEEP * 17 + 3)
+               || source.bytes_read - before != 1)
+            fail("peek reads only the suffix beyond the resident head");
+         before = source.bytes_read;
+         calls = source.calls;
+         if (!data_transfer_window_ensure(dt, 0, KEEP)
+               || source.calls != calls
+               || !data_transfer_window_ensure(dt, KEEP / 2, KEEP + 4)
+               || source.bytes_read - before != 4
+               || base[KEEP + 3] != (uint8_t)((KEEP + 3) * 17 + 3))
+            fail("ensure reads only beyond the resident head");
+         if (!data_transfer_window_extend(dt, 2 * KEEP))
+            fail("fill sequential window for overlapping ensure");
+         before = source.bytes_read;
+         if (!data_transfer_window_ensure(dt, KEEP + 1, 2 * KEEP)
+               || source.bytes_read != before
+               || !data_transfer_window_ensure(dt, KEEP + 1, 2 * KEEP + 4)
+               || source.bytes_read - before != 4
+               || base[2 * KEEP + 3] != (uint8_t)((2 * KEEP + 3) * 17 + 3))
+            fail("ensure reuses the filled sequential window");
+         before = source.bytes_read;
+         if (!data_transfer_window_peek(dt, KEEP - 2, bytes, 4)
+               || memcmp(bytes, base + KEEP - 2, 4)
+               || !data_transfer_window_peek(dt, KEEP + 1, bytes, 4)
+               || memcmp(bytes, base + KEEP + 1, 4)
+               || source.bytes_read != before
+               || !data_transfer_window_peek(dt, 2 * KEEP - 2, bytes, 4)
+               || memcmp(bytes, base + 2 * KEEP - 2, 4)
+               || source.bytes_read - before != 2)
+            fail("peek reuses intact sequential bytes");
+         data_transfer_window_punch(dt, KEEP, 2 * KEEP);
+         before = source.bytes_read;
+         if (!data_transfer_window_peek(dt, KEEP, bytes, 4)
+               || source.bytes_read - before != 4 || bytes[0] != 3)
+            fail("peek reads punched sequential bytes from the source");
+         before = source.bytes_read;
+         if (!data_transfer_window_ensure(dt, KEEP, KEEP + 4)
+               || source.bytes_read - before != 4 || base[KEEP] != 3)
+            fail("ensure restores punched sequential bytes");
+         data_transfer_window_skip(dt, 3 * KEEP);
+         if (!data_transfer_window_extend(dt, 4 * KEEP))
+            fail("fill window after gap for peek");
+         before = source.bytes_read;
+         if (!data_transfer_window_peek(dt, KEEP + 1, bytes, 4)
+               || bytes[0] != (uint8_t)((KEEP + 1) * 17 + 3)
+               || source.bytes_read - before != 4
+               || !data_transfer_window_peek(dt, 3 * KEEP + 1, bytes, 4)
+               || memcmp(bytes, base + 3 * KEEP + 1, 4)
+               || source.bytes_read - before != 4)
+            fail("peek distinguishes a skipped gap from the filled window");
+         data_transfer_window_rewind(dt);
+      }
+      data_transfer_window_punch(dt, 0, KEEP);
+      if (!data_transfer_window_peek(dt, 0, bytes, 4) || bytes[0] != 3)
+         fail("peek after punching the head");
+   }
+   for (offset = KEEP; offset < source.length; offset += LOOKAHD)
+   {
+      size_t end = offset + LOOKAHD;
+      if (end > source.length) end = source.length;
+      if (!data_transfer_window_feed(dt,offset,LOOKAHD,MARGIN) ||
+          data_transfer_ptr(dt,NULL) != base)
+      { fail("callback window fill/advance"); break; }
+      for (i = offset; i < end; i++)
+         if (base[i] != (uint8_t)(i * 17 + 3))
+         { fail("callback window direct destination bytes"); break; }
+   }
+   data_transfer_window_rewind(dt);
+   if (!data_transfer_window_extend(dt,KEEP + 4096) ||
+       base[KEEP + 123] != (uint8_t)((KEEP + 123) * 17 + 3))
+      fail("callback window rewind");
+   if (data_transfer_window_is_reserved(dt) &&
+       data_transfer_window_resident(dt) > KEEP + LOOKAHD + MARGIN + 65536)
+      fail("callback window bounded residency");
+   if (data_transfer_window_is_reserved(dt))
+   {
+      if (!data_transfer_window_extend(dt, 3 * KEEP))
+         fail("fill window before punching");
+      data_transfer_window_punch(dt, KEEP, 2 * KEEP);
+      if (!data_transfer_window_grow_keep(dt, 3 * KEEP)
+            || base[KEEP] != (uint8_t)(KEEP * 17 + 3))
+         fail("head growth restores the punched window");
+      if (!data_transfer_window_extend(dt, 4 * KEEP))
+         fail("refill after absorbing the window");
+      calls = source.calls;
+      if (!data_transfer_window_grow_keep(dt, 4 * KEEP)
+            || source.calls != calls)
+         fail("head growth reuses the refilled window");
+      if (!data_transfer_window_extend(dt, 6 * KEEP))
+         fail("fill window for short head-growth read");
+      data_transfer_window_punch(dt, 4 * KEEP, 5 * KEEP);
+      source.short_read = 1;
+      calls = source.calls;
+      if (data_transfer_window_grow_keep(dt, 6 * KEEP)
+            || !data_transfer_failed(dt) || source.calls != calls + 1)
+         fail("short read restoring punched pages settles head growth");
+      source.short_read = 0;
+      calls = source.calls;
+      if (data_transfer_window_grow_keep(dt, 6 * KEEP)
+            || data_transfer_window_extend(dt, 7 * KEEP)
+            || source.calls != calls)
+         fail("failed head growth stays terminal after the reader recovers");
+   }
+   calls = source.calls; data_transfer_free(dt);
+   if (source.calls != calls) fail("closing borrowed source performs no read");
+   source.short_read = 1;
+   if (data_transfer_open_window_reader(source.length,KEEP,callback_read_at,&source))
+      fail("callback short head is rejected");
+   source.short_read = 0;
+   dt = data_transfer_open_window_reader(source.length,KEEP,callback_read_at,&source);
+   if (!dt) { fail("callback error fixture"); return 1; }
+   if (data_transfer_window_is_reserved(dt))
+   {
+      source.error = 1;
+      if (data_transfer_window_extend(dt,KEEP+4096) || !data_transfer_failed(dt))
+         fail("callback I/O failure settles window");
+      calls = source.calls;
+      if (data_transfer_window_extend(dt,KEEP+8192) || source.calls != calls)
+         fail("settled callback window remains inert");
+   }
+   data_transfer_free(dt); source.error = 0; source.oversized = 1;
+   if (data_transfer_open_window_reader(source.length,KEEP,callback_read_at,&source))
+      fail("callback oversized count is rejected");
+   ok("borrowed callback window: direct reads, rewind, bounded residency and faults");
+   return 0;
+}
+
+/* A consumer far into a large file - one that starts there, moves on,
+ * then steps back, which the feed takes for a lap - is fed from margin
+ * bytes behind it: the gap it has passed is never read in, whatever the
+ * frontier was. */
+typedef struct far_source { size_t length; size_t bytes; } far_source;
+static int64_t far_read_at(void *ud, uint64_t offset, uint8_t *dst,
+      size_t bytes)
+{
+   far_source *src = (far_source*)ud;
+   size_t i;
+   if (offset > src->length || bytes > src->length - (size_t)offset)
+      return -1;
+   for (i = 0; i < bytes; i++)
+      dst[i] = (uint8_t)((offset + i) * 29 + 7);
+   src->bytes += bytes;
+   return (int64_t)bytes;
+}
+static int far_matches(const uint8_t *base, size_t at, size_t n)
+{
+   size_t i;
+   for (i = 0; i < n; i++)
+      if (base[at + i] != (uint8_t)((at + i) * 29 + 7))
+         return 0;
+   return 1;
+}
+static int far_feed_check(void)
+{
+   far_source src;
+   data_transfer_t *dt;
+   const uint8_t *base;
+   size_t blen = 0, step, tell, bound = MARGIN + LOOKAHD + (2u << 20);
+   const size_t len = 256u << 20;
+   if (!data_transfer_reserve_supported())
+   {
+      printf("[skip] far feed: no reservations on this build\n");
+      return 0;
+   }
+   memset(&src, 0, sizeof(src));
+   src.length = len;
+   if (!(dt = data_transfer_open_window_reader(len, KEEP, far_read_at, &src)))
+   { fail("far feed: open"); return 1; }
+   base = data_transfer_window_base(dt, &blen);
+   for (step = 0; step < 3; step++)
+   {
+      size_t before = src.bytes;
+      tell = len - (1u << 20) + (step == 1 ? 300u * 1024 : step == 2 ? 260u * 1024 : 0);
+      if (!data_transfer_window_feed(dt, tell, LOOKAHD, MARGIN)
+            || !far_matches(base, tell, 4096))
+      {
+         printf("[FAIL] far feed: step %u, bytes at tell\n", (unsigned)step);
+         bad = 1;
+         break;
+      }
+      if (src.bytes - before > bound
+            || data_transfer_window_resident(dt) > KEEP + bound)
+      {
+         printf("[FAIL] far feed: step %u read %lu bytes, resident %lu\n",
+               (unsigned)step, (unsigned long)(src.bytes - before),
+               (unsigned long)data_transfer_window_resident(dt));
+         bad = 1;
+         break;
+      }
+   }
+   data_transfer_free(dt);
+   if (step < 3)
+      return 1;
+   ok("far feed: started, moved and stepped back far into a file, read only near the consumer");
+   return 0;
+}
+
+#ifdef DT_COUNT_IO
+/* Cap real file reads to split a complete head into 16 pieces. A
+ * positional retry must advance the offset, and the seek fallback
+ * must only reposition once. The eager path should stay resident. */
+static void test_split_file_reads(const char *path, const uint8_t *ref)
+{
+   static const char *cases[] = {
+      "split file reads at successive offsets",
+      "split file reads after a single seek",
+      "split file reads into the resident buffer"
+   };
+   data_transfer_t *dt;
+   unsigned mode;
+   io_limit = KEEP / 16;
+   for (mode = 0; mode < 3; mode++)
+   {
+      const uint8_t *base;
+      size_t len = 0;
+      io_force_seek = mode == 1;
+      io_reads = io_ats = io_seeks = 0;
+      dt = mode == 2 ? data_transfer_open_window_ex(path, 0, KEEP)
+                     : data_transfer_open_window(path, KEEP);
+      base = dt ? data_transfer_window_base(dt, &len) : NULL;
+      if (!base || len != KEEP || data_transfer_window_resident(dt) != len
+            || io_reads != 16 || io_seeks != (mode == 2 || io_ats ? 0u : 1u)
+            || (mode == 2 && (io_ats || data_transfer_window_is_reserved(dt)))
+            || memcmp(base, ref, KEEP))
+         fail(cases[mode]);
+      else
+         ok(cases[mode]);
+      data_transfer_free(dt);
+   }
+   /* Split a refill that starts away from offset zero. */
+   for (mode = 0; mode < 2; mode++)
+   {
+      io_force_seek = mode;
+      dt = data_transfer_open_window(path, KEEP / 2);
+      if (!dt)
+         fail("open split refill fixture");
+      else if (data_transfer_window_is_reserved(dt))
+      {
+         io_reads = io_ats = io_seeks = 0;
+         if (!data_transfer_window_extend(dt, KEEP)
+               || io_reads != 8 || io_seeks != (io_ats ? 0u : 1u)
+               || memcmp(data_transfer_window_base(dt, NULL), ref, KEEP))
+            fail("short reads refill at the window offset");
+      }
+      data_transfer_free(dt);
+   }
+   io_force_seek = 0;
+   /* Interrupt the eager fill after one piece. The retained cursor
+    * must still serve a complete window from offset zero. */
+   io_reads = 0;
+   io_pause_once = 1;
+   dt = data_transfer_open_window_ex(path, KEEP, KEEP);
+   if (!dt || io_pause_once || !data_transfer_window_base(dt, NULL)
+         || memcmp(data_transfer_window_base(dt, NULL), ref, KEEP))
+      fail("retry interrupted resident read");
+   else
+      ok("retry interrupted resident read");
+   data_transfer_free(dt);
+   /* Once a positional read has delivered bytes, neither EOF nor
+    * an error on the remainder should restart it through a seek. */
+   for (mode = 0; mode < 2; mode++)
+   {
+      io_reads = io_ats = io_seeks = 0;
+      io_stop = mode ? -1 : 1;
+      dt = data_transfer_open_window(path, KEEP);
+      if (dt || io_reads != 1 || io_seeks != (io_ats ? 0u : 1u))
+         fail("interrupted partial head must fail without restarting");
+      data_transfer_free(dt);
+   }
+   io_stop = 0;
+   io_limit = 0;
+}
+#endif
+
+static int64_t resident_read(void *ud, uint8_t *dst, size_t len)
+{
+   int64_t result = *(int64_t*)ud;
+   if (len == 32)
+      memset(dst, 0x5a, len);
+   return result;
+}
+
+static void test_resident_read(void)
+{
+   int64_t result;
+   data_transfer_t *dt;
+   size_t len = 0;
+   const uint8_t *base;
+   for (result = -1; result <= 33; result++)
+   {
+      dt = data_transfer_read_window(32, resident_read, &result);
+      if (result != 32)
+      {
+         if (dt)
+            fail("resident window accepted incomplete or excessive read");
+      }
+      else
+      {
+         base = dt ? data_transfer_window_base(dt, &len) : NULL;
+         if (!base || len != 32 || base[0] != 0x5a || base[31] != 0x5a
+               || !data_transfer_complete(dt) || data_transfer_source_detach(dt, NULL))
+            fail("resident window must retain the complete read");
+      }
+      data_transfer_free(dt);
+   }
+   if (data_transfer_read_window(SIZE_MAX, resident_read, &result))
+      fail("resident window size overflow");
+}
+
 int main(void)
 {
    const char *path = "dtwin.bin";
@@ -966,7 +1355,36 @@ int main(void)
    const uint8_t *base; size_t blen = 0;
    FILE *f;
 
-   for (i = 0; i < n; i++) ref[i] = (uint8_t)(i * 211 + 13);
+   test_resident_read();
+   /* Give each 4 KiB read a distinct pattern so a retry at the
+    * wrong page offset cannot silently reproduce the expected bytes. */
+   for (i = 0; i < n; i++)
+      ref[i] = (uint8_t)(i * 211 + 13 + i / 4096);
+   /* A whole first read can use an owned buffer. The same file
+    * one byte over the limit still uses a moving window. */
+   f = fopen(path, "wb"); fwrite(ref, 1, 65536, f); fclose(f);
+#ifdef DT_COUNT_IO
+   test_split_file_reads(path, ref);
+#endif
+   if (!(dt = data_transfer_open_window_ex(path, 0, 65536)))
+   { fail("open resident window"); return 1; }
+   base = data_transfer_window_base(dt, &blen);
+   if (!base || blen != 65536 || data_transfer_window_is_reserved(dt)
+         || data_transfer_window_resident(dt) != blen
+         || memcmp(base, ref, blen))
+      fail("resident first read");
+   data_transfer_free(dt);
+
+   if (!(dt = data_transfer_open_window_ex(path, 0, 65535)))
+   { fail("open above resident limit"); return 1; }
+   base = data_transfer_window_base(dt, &blen);
+   if ((data_transfer_window_is_reserved(dt)
+            && data_transfer_window_resident(dt) != 0)
+         || !base || blen != 65536 || !data_transfer_window_extend(dt, blen)
+         || memcmp(base, ref, blen))
+      fail("window above resident limit");
+   data_transfer_free(dt);
+
    f = fopen(path, "wb"); fwrite(ref, 1, n, f); fclose(f);
 
    printf("reservations %s on this build\n",
@@ -987,7 +1405,7 @@ int main(void)
    if (data_transfer_window_is_reserved(dt))
    {
       uint8_t probe[16];
-      io_seeks = io_reads = 0;
+      io_seeks = io_reads = io_ats = 0;
       if (!data_transfer_window_extend(dt, KEEP + 4096)
             || !data_transfer_window_extend(dt, KEEP + 8192)
             || memcmp(base + KEEP, ref + KEEP, 8192))
@@ -1001,7 +1419,8 @@ int main(void)
             || !data_transfer_window_extend(dt, KEEP + 12288)
             || memcmp(base + KEEP, ref + KEEP, 12288))
          fail("metadata probes and window refill retain exact bytes");
-      if (io_seeks != 2 || io_reads != 5)
+      /* reads at offsets never seek */
+      if (io_seeks != (io_ats ? 0u : 2u) || io_reads != 5)
          fail("metadata probes only seek when changing ranges");
       else ok("metadata probes only seek when changing ranges");
       printf("window I/O: %u reads, %u seeks\n", io_reads, io_seeks);
@@ -1063,6 +1482,8 @@ int main(void)
    printf("[skip] residency bound: not measurable on this platform\n");
 #endif
 
+   bad |= callback_window_check();
+   bad |= far_feed_check();
    bad |= sparse_skip_check();
    bad |= pin_check();
    bad |= feed_budget_check();

@@ -25,12 +25,12 @@
 #include <file/archive_file.h>
 #include <string/stdstring.h>
 #include <lists/dir_list.h>
+#include "menu/menu_rows.h"
 #include <retro_miscellaneous.h>
 
 #include <compat/strl.h>
 
 #include "msg_hash.h"
-#include "list_special.h"
 #include "core_info.h"
 #include "file_path_special.h"
 
@@ -94,6 +94,7 @@ static char scan_file_exts_custom[PATH_MAX_LENGTH];
 static char scan_dat_file_path[PATH_MAX_LENGTH];
 /* A folder or a file */
 static char scan_content_dir[PATH_MAX_LENGTH];
+static enum manual_content_scan_path_kind scan_content_kind;
 /* Number of bytes held back when populating
  * manual_content_scan_task_config_t::system_name, so that the file
  * extensions appended to it downstream (".lpl", ".rdb") still fit in
@@ -400,6 +401,7 @@ void manual_content_scan_reset_settings(void)
    scan_file_exts_custom[0]        = '\0';
    scan_dat_file_path[0]           = '\0';
    scan_content_dir[0]             = '\0';
+   scan_content_kind               = MANUAL_CONTENT_SCAN_PATH_UNKNOWN;
    scan_system_name_content_dir[0] = '\0';
    scan_system_name_database[0]    = '\0';
    scan_system_name_custom[0]      = '\0';
@@ -409,6 +411,7 @@ void manual_content_scan_reset_settings(void)
 struct manual_content_scan_saved
 {
    scan_settings_t settings;
+   enum manual_content_scan_path_kind content_kind;
    char core_path[PATH_MAX_LENGTH];
    char file_exts_core[PATH_MAX_LENGTH];
    char file_exts_custom[PATH_MAX_LENGTH];
@@ -427,6 +430,7 @@ manual_content_scan_saved_t *manual_content_scan_save_settings(void)
    if (!sv)
       return NULL;
    sv->settings = scan_settings;
+   sv->content_kind = scan_content_kind;
    memcpy(sv->core_path,               scan_core_path,               sizeof(sv->core_path));
    memcpy(sv->file_exts_core,          scan_file_exts_core,          sizeof(sv->file_exts_core));
    memcpy(sv->file_exts_custom,        scan_file_exts_custom,        sizeof(sv->file_exts_custom));
@@ -444,6 +448,7 @@ void manual_content_scan_restore_settings(manual_content_scan_saved_t *sv)
    if (!sv)
       return;
    scan_settings = sv->settings;
+   scan_content_kind = sv->content_kind;
    memcpy(scan_core_path,               sv->core_path,               sizeof(scan_core_path));
    memcpy(scan_file_exts_core,          sv->file_exts_core,          sizeof(scan_file_exts_core));
    memcpy(scan_file_exts_custom,        sv->file_exts_custom,        sizeof(scan_file_exts_custom));
@@ -456,16 +461,21 @@ void manual_content_scan_restore_settings(manual_content_scan_saved_t *sv)
    free(sv);
 }
 
+static enum manual_content_scan_path_kind manual_content_scan_fs_kind(
+      const manual_content_scan_fs_t *fs)
+{
+   if (!fs || !(fs->content_stat & RETRO_VFS_STAT_IS_VALID))
+      return MANUAL_CONTENT_SCAN_PATH_UNKNOWN;
+   return (fs->content_stat & RETRO_VFS_STAT_IS_DIRECTORY)
+      ? MANUAL_CONTENT_SCAN_PATH_FOLDER : MANUAL_CONTENT_SCAN_PATH_FILE;
+}
+
 /* Sets content directory for next manual scan
  * operation.
  * Returns true if content directory is valid. */
-bool manual_content_scan_set_menu_content_dir(const char *content_dir)
-{
-   return manual_content_scan_set_menu_content_dir_fs(content_dir, NULL);
-}
-
-bool manual_content_scan_set_menu_content_dir_fs(const char *content_dir,
-      const manual_content_scan_fs_t *fs)
+static bool manual_content_scan_set_content_dir(const char *content_dir,
+      const manual_content_scan_fs_t *fs,
+      enum manual_content_scan_path_kind kind)
 {
    size_t _len;
    int path_stats;
@@ -525,9 +535,12 @@ bool manual_content_scan_set_menu_content_dir_fs(const char *content_dir,
    if (!dir_name || !*dir_name)
       goto error;
 
+   scan_content_kind = kind;
+
    /* A file takes the name of the folder that holds it,
     * as a scan of that folder would */
-   path_stats = fs ? fs->content_stat : path_stat(scan_content_dir);
+   path_stats = fs ? fs->content_stat
+         : manual_content_scan_content_stat(scan_content_dir);
    if (      (path_stats & RETRO_VFS_STAT_IS_VALID)
          && !(path_stats & RETRO_VFS_STAT_IS_DIRECTORY)
          &&  fill_pathname_parent_dir_name(scan_system_name_content_dir,
@@ -547,8 +560,37 @@ error:
     * content directory and associated 'directory'
     * system name */
    scan_content_dir[0]             = '\0';
+   scan_content_kind               = MANUAL_CONTENT_SCAN_PATH_UNKNOWN;
    scan_system_name_content_dir[0] = '\0';
    return false;
+}
+
+bool manual_content_scan_set_menu_content_dir(const char *content_dir)
+{
+   return manual_content_scan_set_content_dir(content_dir, NULL,
+         MANUAL_CONTENT_SCAN_PATH_UNKNOWN);
+}
+
+bool manual_content_scan_set_menu_content_dir_fs(const char *content_dir,
+      const manual_content_scan_fs_t *fs)
+{
+   return manual_content_scan_set_content_dir(content_dir, fs,
+         manual_content_scan_fs_kind(fs));
+}
+
+bool manual_content_scan_set_menu_content_dir_kind(const char *content_dir,
+      enum manual_content_scan_path_kind kind)
+{
+   return manual_content_scan_set_content_dir(content_dir, NULL, kind);
+}
+
+int manual_content_scan_content_stat(const char *path)
+{
+   if (scan_content_kind != MANUAL_CONTENT_SCAN_PATH_UNKNOWN)
+      return scan_content_kind == MANUAL_CONTENT_SCAN_PATH_FOLDER
+         ? RETRO_VFS_STAT_IS_VALID | RETRO_VFS_STAT_IS_DIRECTORY
+         : RETRO_VFS_STAT_IS_VALID;
+   return path_stat(path);
 }
 
 bool manual_content_scan_set_menu_scan_method(
@@ -780,6 +822,150 @@ error:
    return false;
 }
 
+struct scan_path_block
+{
+   struct scan_path_block *prev;
+   size_t used;
+   size_t capacity;
+};
+
+struct scan_paths *scan_paths_new(void)
+{
+   return (struct scan_paths*)calloc(1, sizeof(struct scan_paths));
+}
+
+void scan_paths_free(struct scan_paths *paths)
+{
+   if (paths)
+   {
+      while (paths->block)
+      {
+         struct scan_path_block *prev = paths->block->prev;
+         free(paths->block);
+         paths->block = prev;
+      }
+      free(paths->rows);
+      free(paths);
+   }
+}
+
+char *scan_paths_reserve(struct scan_paths *paths, size_t bytes, int type)
+{
+   struct scan_path_block *block = paths->block;
+   char *path;
+   if (paths->size == paths->capacity)
+   {
+      size_t cap;
+      struct scan_path_row *rows;
+      if (paths->capacity > SIZE_MAX / sizeof(*rows) / 2)
+         return NULL;
+      cap = paths->capacity ? paths->capacity * 2 : 8;
+      if (!(rows = (struct scan_path_row*)realloc(paths->rows, cap * sizeof(*rows))))
+         return NULL;
+      paths->rows = rows;
+      paths->capacity = cap;
+   }
+   if (!block || bytes > block->capacity - block->used)
+   {
+      size_t cap = block ? 4096 : 256;
+      if (cap < bytes)
+         cap = bytes;
+      if (cap > SIZE_MAX - sizeof(*block) ||
+          !(block = (struct scan_path_block*)malloc(sizeof(*block) + cap)))
+         return NULL;
+      block->prev = paths->block;
+      block->capacity = cap;
+      block->used = 0;
+      paths->block = block;
+   }
+   path = (char*)(block + 1) + block->used;
+   block->used += bytes;
+   paths->rows[paths->size].path = path;
+   paths->rows[paths->size++].type = type;
+   return path;
+}
+
+/* Only uncommitted appends, in insertion order, may be discarded. */
+void scan_paths_discard_tail(struct scan_paths *paths, size_t start)
+{
+   while (paths->size > start)
+   {
+      struct scan_path_block *block = paths->block;
+      char *path = paths->rows[--paths->size].path;
+      block->used = (size_t)(path - (char*)(block + 1));
+      if (!block->used)
+      {
+         paths->block = block->prev;
+         free(block);
+      }
+   }
+}
+
+bool scan_paths_append(struct scan_paths *paths, const char *path, int type)
+{
+   size_t bytes = strlen(path) + 1;
+   char *dest = scan_paths_reserve(paths, bytes, type);
+   if (!dest)
+      return false;
+   memcpy(dest, path, bytes);
+   return true;
+}
+
+struct scan_paths *scan_paths_clone(const struct scan_paths *paths)
+{
+   size_t i;
+   struct scan_paths *copy = scan_paths_new();
+   for (i = 0; copy && i < paths->size; i++)
+      if (!scan_paths_append(copy, paths->rows[i].path, paths->rows[i].type))
+      {
+         scan_paths_free(copy);
+         return NULL;
+      }
+   return copy;
+}
+
+static int scan_paths_compare(const void *a, const void *b)
+{
+   const struct scan_path_row *left = (const struct scan_path_row*)a;
+   const struct scan_path_row *right = (const struct scan_path_row*)b;
+   if (left->type != right->type)
+      return right->type - left->type;
+   return dir_list_compare_paths(left->path, right->path, false);
+}
+
+void scan_paths_sort(struct scan_paths *paths)
+{
+   if (paths->size > 1)
+      qsort(paths->rows, paths->size, sizeof(*paths->rows), scan_paths_compare);
+}
+
+static bool scan_paths_emit(void *ctx, const char *path, int type)
+{
+   return scan_paths_append((struct scan_paths*)ctx, path, type);
+}
+
+dir_list_iter_t *scan_paths_walk(const char *dir, const char *ext,
+      bool hidden, bool compressed, bool recursive, struct scan_paths *paths)
+{
+   return dir_list_iter_new_path_walk(dir, ext, false, hidden, compressed,
+         recursive, scan_paths_emit, paths);
+}
+
+struct scan_paths *scan_paths_list_dir(const char *dir, const char *ext,
+      bool hidden)
+{
+   struct scan_paths *paths = scan_paths_new();
+   dir_list_iter_t *iter = paths ? scan_paths_walk(dir, ext, hidden, false, false, paths) : NULL;
+   int done = iter ? dir_list_iter_step(iter, NULL, NULL) : -1;
+   dir_list_iter_free(iter);
+   if (done <= 0)
+   {
+      scan_paths_free(paths);
+      return NULL;
+   }
+   return paths;
+}
+
 /* Sets all parameters for the next manual scan
  * operation according the to recorded values in
  * the specified playlist.
@@ -787,7 +973,7 @@ error:
  * if playlist contains a valid scan record. */
 enum manual_content_scan_playlist_refresh_status
       manual_content_scan_set_menu_from_playlist_list(playlist_t *playlist,
-            const struct string_list *rdb_list)
+            const struct scan_paths *rdb_list)
 {
    return manual_content_scan_set_menu_from_playlist_list_fs(playlist,
          rdb_list, NULL);
@@ -795,7 +981,7 @@ enum manual_content_scan_playlist_refresh_status
 
 enum manual_content_scan_playlist_refresh_status
       manual_content_scan_set_menu_from_playlist_list_fs(
-            playlist_t *playlist, const struct string_list *rdb_list,
+            playlist_t *playlist, const struct scan_paths *rdb_list,
             const manual_content_scan_fs_t *fs)
 {
    const char *playlist_path    = NULL;
@@ -854,8 +1040,10 @@ enum manual_content_scan_playlist_refresh_status
    if (!*system_name)
       return MANUAL_CONTENT_SCAN_PLAYLIST_REFRESH_INVALID_SYSTEM_NAME;
 
-   /* Set content directory */
-   if (!manual_content_scan_set_menu_content_dir_fs(content_dir, fs))
+   /* Set content directory: a file scan saves none */
+   if (!manual_content_scan_set_content_dir(content_dir, fs,
+         fs ? manual_content_scan_fs_kind(fs)
+         : MANUAL_CONTENT_SCAN_PATH_FOLDER))
       return MANUAL_CONTENT_SCAN_PLAYLIST_REFRESH_INVALID_CONTENT_DIR;
 
    if (!manual_content_scan_set_menu_scan_use_db((enum manual_content_scan_db_usage)db_usage))
@@ -872,7 +1060,7 @@ enum manual_content_scan_playlist_refresh_status
       for (i = 0; i < rdb_list->size; i++)
       {
          char rdb_name[NAME_MAX_LENGTH];
-         const char *rdb_path = rdb_list->elems[i].data;
+         const char *rdb_path = rdb_list->rows[i].path;
          /* Sanity check */
          if (!rdb_path || !*rdb_path)
             continue;
@@ -995,24 +1183,22 @@ enum manual_content_scan_playlist_refresh_status
             const char *path_content_database, bool show_hidden_files)
 {
    enum manual_content_scan_playlist_refresh_status status;
-   struct string_list *rdb_list = NULL;
+   struct scan_paths *rdb_list = NULL;
 #ifdef HAVE_LIBRETRODB
    /* > If platform has database support, get names
     *   of all installed database files */
-   rdb_list = dir_list_new_special(
-         path_content_database,
-         DIR_LIST_DATABASES, NULL, show_hidden_files);
+   rdb_list = scan_paths_list_dir(path_content_database, "rdb", show_hidden_files);
 #endif
    status   = manual_content_scan_set_menu_from_playlist_list(playlist,
          rdb_list);
-   string_list_free(rdb_list);
+   scan_paths_free(rdb_list);
    return status;
 }
 
 /* Whether @name is an installed database: the basename,
  * without extension, of a path in @rdb_list */
 static bool manual_content_scan_rdb_list_has(
-      const struct string_list *rdb_list, const char *name)
+      const struct scan_paths *rdb_list, const char *name)
 {
    size_t i;
 
@@ -1022,7 +1208,7 @@ static bool manual_content_scan_rdb_list_has(
    for (i = 0; i < rdb_list->size; i++)
    {
       char rdb_name[NAME_MAX_LENGTH];
-      const char *rdb_path = rdb_list->elems[i].data;
+      const char *rdb_path = rdb_list->rows[i].path;
       if (!rdb_path || !*rdb_path)
          continue;
       fill_pathname(rdb_name, path_basename(rdb_path), "",
@@ -1304,7 +1490,7 @@ void manual_content_scan_fs_free(manual_content_scan_fs_t *fs)
 enum manual_content_scan_override_status
       manual_content_scan_apply_overrides(
             const manual_content_scan_overrides_t *ov,
-            const struct string_list *rdb_list, unsigned *count)
+            const struct scan_paths *rdb_list, unsigned *count)
 {
    return manual_content_scan_apply_overrides_fs(ov, rdb_list, count,
          NULL);
@@ -1313,7 +1499,7 @@ enum manual_content_scan_override_status
 enum manual_content_scan_override_status
       manual_content_scan_apply_overrides_fs(
             const manual_content_scan_overrides_t *ov,
-            const struct string_list *rdb_list, unsigned *count,
+            const struct scan_paths *rdb_list, unsigned *count,
             const manual_content_scan_fs_t *fs)
 {
    if (count)
@@ -1465,58 +1651,60 @@ bool manual_content_scan_get_menu_content_dir(const char **content_dir)
    return true;
 }
 
+const char *manual_content_scan_choice_label(bool database, unsigned index)
+{
+   static const enum msg_hash_enums methods[] = {
+      MENU_ENUM_LABEL_VALUE_SCAN_METHOD_AUTO,
+      MENU_ENUM_LABEL_VALUE_SCAN_METHOD_CUSTOM
+   };
+   static const enum msg_hash_enums usage[] = {
+      MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_STRICT,
+      MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_LOOSE,
+      MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_CUSTOM_DAT,
+      MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_CUSTOM_DAT_LOOSE,
+      MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_NONE
+   };
+   if (index >= (database ? ARRAY_SIZE(usage) : ARRAY_SIZE(methods)))
+      return NULL;
+   return msg_hash_to_str(database ? usage[index] : methods[index]);
+}
+
 bool manual_content_scan_get_menu_scan_method(const char **scan_method)
 {
-   if (scan_method)
-   {
-      switch (scan_settings.scan_method)
-      {
-         case MANUAL_CONTENT_SCAN_METHOD_AUTOMATIC:
-            *scan_method = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_METHOD_AUTO);
-            return true;
-         case MANUAL_CONTENT_SCAN_METHOD_CUSTOM:
-            *scan_method = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_METHOD_CUSTOM);
-            return true;
-         default:
-            break;
-      }
-   }
-   return false;
+   const char *name = manual_content_scan_choice_label(false, scan_settings.scan_method);
+   if (!scan_method || !name)
+      return false;
+   *scan_method = name;
+   return true;
 }
 
 bool manual_content_scan_get_menu_scan_use_db(const char **scan_use_db)
 {
-   if (scan_use_db)
-   {
-      switch (scan_settings.db_usage)
-      {
-         case MANUAL_CONTENT_SCAN_USE_DB_STRICT:
-            *scan_use_db = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_STRICT);
-            return true;
-         case MANUAL_CONTENT_SCAN_USE_DB_LOOSE:
-            *scan_use_db = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_LOOSE);
-            return true;
-         case MANUAL_CONTENT_SCAN_USE_DB_DAT_STRICT:
-            *scan_use_db = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_CUSTOM_DAT);
-            return true;
-         case MANUAL_CONTENT_SCAN_USE_DB_DAT_LOOSE:
-            *scan_use_db = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_CUSTOM_DAT_LOOSE);
-            return true;
-         case MANUAL_CONTENT_SCAN_USE_DB_NONE:
-            *scan_use_db = msg_hash_to_str(
-                  MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_NONE);
-            return true;
-         default:
-            break;
-      }
-   }
-   return false;
+   const char *name = manual_content_scan_choice_label(true, scan_settings.db_usage);
+   if (!scan_use_db || !name)
+      return false;
+   *scan_use_db = name;
+   return true;
+}
+
+void manual_content_scan_step_choice(bool database, bool forward, bool wraparound)
+{
+   unsigned last = database ? (unsigned)MANUAL_CONTENT_SCAN_USE_DB_NONE
+                            : (unsigned)MANUAL_CONTENT_SCAN_METHOD_CUSTOM;
+   unsigned index = database ? (unsigned)scan_settings.db_usage
+                             : (unsigned)scan_settings.scan_method;
+
+   if (index > last)
+      index = 0;
+   else if (forward)
+      index = index < last ? index + 1 : (wraparound ? 0 : last);
+   else
+      index = index ? index - 1 : (wraparound ? last : 0);
+
+   if (database)
+      manual_content_scan_set_menu_scan_use_db((enum manual_content_scan_db_usage)index);
+   else
+      manual_content_scan_set_menu_scan_method((enum manual_content_scan_method)index);
 }
 
 unsigned manual_content_scan_get_scan_db_select_enum(void)
@@ -1624,286 +1812,273 @@ bool manual_content_scan_get_menu_core_name(const char **core_name)
 
 /* Menu utility functions */
 
-
-struct string_list *manual_content_scan_get_menu_scan_method_list(void)
-{
-   union string_list_elem_attr attr;
-   struct string_list *name_list = string_list_new();
-
-   /* Sanity check */
-   if (!name_list)
-      return NULL;
-
-   attr.i = 0;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_METHOD_AUTO), attr))
-      goto error;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_METHOD_CUSTOM), attr))
-      goto error;
-
-   return name_list;
-
-error:
-   if (name_list)
-      string_list_free(name_list);
-   return NULL;
-
-}
-
-struct string_list *manual_content_scan_get_menu_scan_use_db_list(void)
-{
-   union string_list_elem_attr attr;
-   struct string_list *name_list = string_list_new();
-
-   /* Sanity check */
-   if (!name_list)
-      return NULL;
-
-   attr.i = 0;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_STRICT), attr))
-      goto error;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_LOOSE), attr))
-      goto error;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_CUSTOM_DAT), attr))
-      goto error;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_CUSTOM_DAT_LOOSE), attr))
-      goto error;
-
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_USE_DB_NONE), attr))
-      goto error;
-
-   return name_list;
-
-error:
-   if (name_list)
-      string_list_free(name_list);
-   return NULL;
-
-}
-
-
-struct string_list *manual_content_scan_get_menu_scan_db_select_list(
-               const char *path_content_database, bool show_hidden_files)
-{
-   union string_list_elem_attr attr;
-   struct string_list *name_list = string_list_new();
-
-   /* Sanity check */
-   if (!name_list)
-      return NULL;
-
-   attr.i = 0;
-
-   /* Add 'use content directory' entry */
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_DB_SELECT_AUTO_ANY), attr))
-      goto error;
-
-   /* Add 'use custom' entry */
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_SCAN_DB_SELECT_AUTO_FIRST), attr))
-      goto error;
-
 #ifdef HAVE_LIBRETRODB
-   /* If platform has database support, get names
-    * of all installed database files */
+struct manual_scan_database_walk
+{
+   manual_scan_names_t *names;
+   struct menu_string_store *strings;
+   const char *dir;
+   size_t dir_len, max_name, capacity;
+   bool slash;
+};
+
+static bool manual_scan_collect_name(void *ctx, const char *file, int type)
+{
+   struct manual_scan_database_walk *walk = (struct manual_scan_database_walk*)ctx;
+   manual_scan_names_t *names = walk->names;
+   size_t len = strlen(file);
+   size_t prefix = walk->dir_len + walk->slash;
+   char *stored;
+   (void)type;
+   if (len >= walk->max_name)
+      return true;
+   if (names->size == walk->capacity)
    {
-      /* Note: dir_list_new_special() is well behaved - the
-       * returned string list will only include database
-       * files (i.e. don't have to check for directories,
-       * or verify file extensions) */
-      struct string_list *rdb_list = dir_list_new_special(
-            path_content_database,
-            DIR_LIST_DATABASES, NULL, show_hidden_files);
-
-      if (rdb_list && rdb_list->size)
-      {
-         unsigned i;
-
-         /* Ensure database list is in alphabetical order */
-         dir_list_sort(rdb_list, true);
-
-         /* Loop over database files */
-         for (i = 0; i < rdb_list->size; i++)
-         {
-            char rdb_name[NAME_MAX_LENGTH];
-            const char *rdb_path = rdb_list->elems[i].data;
-            /* Sanity check */
-            if (!rdb_path || !*rdb_path)
-               continue;
-            fill_pathname(rdb_name, path_basename(rdb_path), "",
-                  sizeof(rdb_name));
-            if (!*rdb_name)
-               continue;
-            /* Add database name to list */
-            if (!string_list_append(name_list, rdb_name, attr))
-               goto error;
-         }
-      }
-
-      /* Clean up */
-      string_list_free(rdb_list);
+      size_t cap = walk->capacity ? walk->capacity * 2 : 32;
+      char **files;
+      if (cap <= walk->capacity || cap > SIZE_MAX / sizeof(*files)
+            || !(files = (char**)realloc(names->files, cap * sizeof(*files))))
+         return false;
+      names->files = files;
+      walk->capacity = cap;
    }
+   /* path_basename() recognizes archive delimiters before separators.
+    * Only an archive-qualified parent needs to survive for that lookup.
+    * Keep one separator otherwise, including for names like .zip#x.rdb. */
+   if (!(stored = menu_string_store_alloc(walk->strings, prefix + len + 1)))
+      return false;
+   if (walk->dir_len)
+      memcpy(stored, walk->dir, walk->dir_len);
+   if (walk->slash)
+      stored[walk->dir_len] = '/';
+   memcpy(stored + prefix, file, len + 1);
+   names->files[names->size++] = stored;
+   return true;
+}
 
+static int manual_scan_compare_names(const void *a, const void *b)
+{
+   return dir_list_compare_paths(*(char *const*)a, *(char *const*)b, false);
+}
+
+static void manual_scan_read_names(manual_scan_names_t *names,
+      struct menu_string_store **strings)
+{
+   settings_t *settings = config_get_ptr();
+   const char *dir = settings->paths.path_content_database;
+   struct manual_scan_database_walk walk = {0};
+   dir_list_iter_t *iter;
+   size_t len = strlen(dir);
+   if (!len || len >= PATH_MAX_LENGTH)
+      return;
+   walk.names = names;
+   walk.slash = dir[len - 1] != '/' && dir[len - 1] != '\\';
+   walk.max_name = PATH_MAX_LENGTH - len - walk.slash;
+   if (path_get_archive_delim(dir) || dir[len - 1] == '\\')
+   {
+      walk.dir = dir;
+      walk.dir_len = len;
+   }
+   else
+      walk.slash = true;
+   if (!*strings && !(*strings = menu_string_store_new(1024)))
+      return;
+   walk.strings = *strings;
+   iter = dir_list_iter_new_sink(dir, "rdb", false, settings->bools.show_hidden_files,
+         false, manual_scan_collect_name, &walk);
+   if (iter)
+   {
+      int result = dir_list_iter_step(iter, NULL, NULL);
+      dir_list_iter_free(iter);
+      if (result < 0)
+         names->size = 0;
+      else if (names->size > 1)
+         qsort(names->files, names->size, sizeof(*names->files), manual_scan_compare_names);
+   }
+}
 #endif
 
-   return name_list;
-
-error:
-   if (name_list)
-      string_list_free(name_list);
-   return NULL;
-}
-
-
-/* Creates a list of all possible 'system name' menu
- * strings, for use in 'menu_displaylist' drop-down
- * lists and 'menu_cbs_left/right'
- * > Returns NULL in the event of failure
- * > Returned string list must be free()'d */
-struct string_list *manual_content_scan_get_menu_system_name_list(
-      const char *path_content_database, bool show_hidden_files)
+const char *manual_content_scan_next_name(manual_scan_names_t *names,
+      struct menu_string_store **strings)
 {
-   union string_list_elem_attr attr;
-   struct string_list *name_list = string_list_new();
+   static const enum msg_hash_enums db[] = {
+      MENU_ENUM_LABEL_VALUE_SCAN_DB_SELECT_AUTO_ANY,
+      MENU_ENUM_LABEL_VALUE_SCAN_DB_SELECT_AUTO_FIRST
+   };
+   static const enum msg_hash_enums system[] = {
+      MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_SYSTEM_NAME_USE_CONTENT_DIR,
+      MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_SYSTEM_NAME_USE_CUSTOM,
+      MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_SYSTEM_NAME_USE_AUTO
+   };
+   size_t fixed = names->database ? ARRAY_SIZE(db) : ARRAY_SIZE(system);
 
-   /* Sanity check */
-   if (!name_list)
-      return NULL;
-
-   attr.i = 0;
-
-   /* Add 'use content directory' entry */
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_SYSTEM_NAME_USE_CONTENT_DIR), attr))
-      goto error;
-
-   /* Add 'use custom' entry */
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_SYSTEM_NAME_USE_CUSTOM), attr))
-      goto error;
-
-   /* Add 'use custom' entry */
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_SYSTEM_NAME_USE_AUTO), attr))
-      goto error;
+   if (names->pos < fixed)
+   {
+      size_t i = names->pos++;
+      return msg_hash_to_str(names->database ? db[i] : system[i]);
+   }
 
 #ifdef HAVE_LIBRETRODB
-   /* If platform has database support, get names
-    * of all installed database files */
+   /* Only enumerate files when navigation reaches the database rows. */
+   if (names->pos == fixed)
    {
-      /* Note: dir_list_new_special() is well behaved - the
-       * returned string list will only include database
-       * files (i.e. don't have to check for directories,
-       * or verify file extensions) */
-      struct string_list *rdb_list = dir_list_new_special(
-            path_content_database,
-            DIR_LIST_DATABASES, NULL, show_hidden_files);
-
-      if (rdb_list && rdb_list->size)
-      {
-         unsigned i;
-
-         /* Ensure database list is in alphabetical order */
-         dir_list_sort(rdb_list, true);
-
-         /* Loop over database files */
-         for (i = 0; i < rdb_list->size; i++)
-         {
-            char rdb_name[NAME_MAX_LENGTH];
-            const char *rdb_path = rdb_list->elems[i].data;
-            /* Sanity check */
-            if (!rdb_path || !*rdb_path)
-               continue;
-            fill_pathname(rdb_name, path_basename(rdb_path), "",
-                  sizeof(rdb_name));
-            if (!*rdb_name)
-               continue;
-            /* Add database name to list */
-            if (!string_list_append(name_list, rdb_name, attr))
-               goto error;
-         }
-      }
-
-      /* Clean up */
-      string_list_free(rdb_list);
+      manual_scan_read_names(names, strings);
+      if (!names->size)
+         names->pos++;
    }
 
+   while (names->pos - fixed < names->size)
+   {
+      char *name = (char*)path_basename(names->files[names->pos++ - fixed]);
+      char *dot = path_get_extension_mutable(name);
+      size_t length = dot ? (size_t)(dot - name) : strlen(name);
+      if (length >= NAME_MAX_LENGTH - 1)
+      {
+         name[NAME_MAX_LENGTH - 1] = '\0';
+         dot = path_get_extension_mutable(name);
+      }
+      if (dot)
+         *dot = '\0';
+      if (*name)
+         return name;
+   }
 #endif
-
-   return name_list;
-
-error:
-   if (name_list)
-      string_list_free(name_list);
    return NULL;
 }
 
-/* Creates a list of all possible 'core name' menu
- * strings, for use in 'menu_displaylist' drop-down
- * lists and 'menu_cbs_left/right'
- * > Returns NULL in the event of failure
- * > Returned string list must be free()'d */
-struct string_list *manual_content_scan_get_menu_core_name_list(void)
+void manual_content_scan_step_name(bool database, bool forward, bool wraparound)
 {
-   union string_list_elem_attr attr;
-   struct string_list *name_list    = string_list_new();
-   core_info_list_t *core_info_list = NULL;
+   manual_scan_names_t names = {0};
+   struct menu_string_store *strings = NULL;
+   const char *current = NULL;
+   const char *previous = NULL;
+   const char *name;
+   unsigned index = 0;
+   unsigned next = 0;
+   bool seek_last = false;
+   unsigned fixed = database ? (unsigned)MANUAL_CONTENT_SCAN_SELECT_DB_SPECIFIC
+                             : (unsigned)MANUAL_CONTENT_SCAN_SYSTEM_NAME_DATABASE;
 
-   /* Sanity check */
-   if (!name_list)
-      return NULL;
+   names.database = database;
+   if (database)
+      manual_content_scan_get_menu_scan_db_select(&current);
+   else
+      manual_content_scan_get_menu_system_name(&current);
 
-   attr.i = 0;
-
-   /* Add 'DETECT' entry */
-   if (!string_list_append(name_list, msg_hash_to_str(
-         MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_CORE_NAME_DETECT), attr))
-      goto error;
-
-   /* Get core list */
-   core_info_get_list(&core_info_list);
-
-   if (core_info_list)
+   while ((name = manual_content_scan_next_name(&names, &strings)))
    {
-      size_t i;
-      core_info_t *core_info = NULL;
-
-      /* Sort cores alphabetically */
-      core_info_qsort(core_info_list, CORE_INFO_LIST_SORT_DISPLAY_NAME);
-
-      /* Loop through cores */
-      for (i = 0; i < core_info_list->count; i++)
+      if (!current)
+         break;
+      if (!seek_last && string_is_equal(current, name))
       {
-         if ((core_info = core_info_get(core_info_list, i)))
+         if (forward)
          {
-            if (!core_info->display_name || !*core_info->display_name)
-               continue;
-            /* Add core name to list */
-            if (!string_list_append(name_list, core_info->display_name, attr))
-               goto error;
+            const char *following = manual_content_scan_next_name(&names, &strings);
+            if (following)
+            {
+               name = following;
+               next = index + 1;
+            }
+            else if (!wraparound)
+               next = index;
+            break;
          }
+         if (index || !wraparound)
+         {
+            next = index ? index - 1 : 0;
+            name = previous;
+            break;
+         }
+         seek_last = true;
       }
+      previous = name;
+      index++;
    }
 
-   return name_list;
+   /* A stale selection behaves as row zero. Moving left from there
+    * with wraparound also needs the final valid name. */
+   if (!name)
+   {
+      if (forward)
+      {
+         next = 1;
+         name = NULL;
+      }
+      else if (wraparound)
+      {
+         next = index - 1;
+         name = previous;
+      }
+   }
+   if (next > fixed)
+      next = fixed;
+   if (database)
+      manual_content_scan_set_menu_scan_db_select(
+            (enum manual_content_scan_db_selection)next, name);
+   else
+      manual_content_scan_set_menu_system_name(
+            (enum manual_content_scan_system_name_type)next, name);
+   free(names.files);
+   menu_string_store_release(strings);
+}
 
-error:
-   if (name_list)
-      string_list_free(name_list);
-   return NULL;
+void manual_content_scan_step_core(bool forward, bool wraparound)
+{
+   core_info_list_t *cores = NULL;
+   const char *current = NULL;
+   const char *first = NULL;
+   const char *previous = NULL;
+   const char *next = NULL;
+   size_t i;
+
+   core_info_get_list(&cores);
+   if (cores)
+      core_info_qsort(cores, CORE_INFO_LIST_SORT_DISPLAY_NAME);
+   if (cores && manual_content_scan_get_menu_core_name(&current))
+   {
+      const char *detect = msg_hash_to_str(
+            MENU_ENUM_LABEL_VALUE_MANUAL_CONTENT_SCAN_CORE_NAME_DETECT);
+      bool matched = string_is_equal(current, detect);
+
+      /* NULL represents Detect. Skip the same unnamed or pathless
+       * entries as the dropdown, preserving the first matching name. */
+      for (i = 0; i < cores->count; i++)
+      {
+         const core_info_t *core = &cores->list[i];
+         const char *name = core->display_name;
+         if (!core->path || !name || !*name)
+            continue;
+         if (!first)
+            first = name;
+         if (matched && forward)
+         {
+            next = name;
+            break;
+         }
+         if (!matched && string_is_equal(name, current))
+         {
+            if (!forward)
+            {
+               next = previous;
+               break;
+            }
+            matched = true;
+         }
+         previous = name;
+      }
+
+      if (i == cores->count)
+      {
+         /* A missing selection starts at Detect. Clamp or wrap at
+          * the last core (right) or at Detect (left). */
+         if (forward && !matched)
+            next = first;
+         else if (forward ? !wraparound : wraparound)
+            next = previous;
+      }
+   }
+   manual_content_scan_set_menu_core_name(next
+         ? MANUAL_CONTENT_SCAN_CORE_SET : MANUAL_CONTENT_SCAN_CORE_DETECT, next);
 }
 
 /****************/
@@ -1934,6 +2109,16 @@ bool manual_content_scan_is_single_playlist(void)
    return    scan_settings.scan_method != MANUAL_CONTENT_SCAN_METHOD_AUTOMATIC
           && manual_content_scan_task_name_type()
                 != MANUAL_CONTENT_SCAN_SYSTEM_NAME_AUTO;
+}
+
+/* @name is a whole name: a dot in it is not an extension to replace
+ * (Tiger - Game.com, VTech - V.Smile). */
+static void manual_content_scan_set_lpl_name(char *s, const char *name,
+      size_t len)
+{
+   size_t _len = strlcpy(s, name, len);
+   if (_len < len)
+      strlcpy_lit(s + _len, ".lpl", len - _len);
 }
 
 /* Parses current manual content scan settings,
@@ -1974,7 +2159,8 @@ bool manual_content_scan_get_task_config(
    if (!*scan_content_dir)
       return false;
 
-   task_config->content_is_file = !path_is_directory(scan_content_dir);
+   task_config->content_is_file = !(manual_content_scan_content_stat(
+         scan_content_dir) & RETRO_VFS_STAT_IS_DIRECTORY);
 
    strlcpy(
          task_config->content_dir,
@@ -2041,10 +2227,9 @@ bool manual_content_scan_get_task_config(
    /* Store database name and playlist path, depending on scan settings */
    /* Old manual scan method: db name == target playlist */
 
-   fill_pathname(
+   manual_content_scan_set_lpl_name(
          task_config->database_name,
          task_config->system_name,
-         ".lpl",
          sizeof(task_config->database_name));
 
    /* ...which can in turn be used to generate the
@@ -2068,10 +2253,9 @@ bool manual_content_scan_get_task_config(
       /* Pass the selected DB name to the task if there is one */
       if (scan_settings.db_selection == MANUAL_CONTENT_SCAN_SELECT_DB_SPECIFIC)
       {
-         fill_pathname(
+         manual_content_scan_set_lpl_name(
                task_config->database_name,
                scan_system_name_database,
-               ".lpl",
                sizeof(task_config->database_name));
       }
       /* Or make it empty (auto DB select case). The omit_db_ref is handled elsewhere. */
@@ -2081,10 +2265,9 @@ bool manual_content_scan_get_task_config(
          if (scan_settings.system_name_type == MANUAL_CONTENT_SCAN_SYSTEM_NAME_AUTO)
             task_config->playlist_file[0] = '\0';
          /* Abuse dat_file_path for a convenient placeholder value */
-         fill_pathname(
+         manual_content_scan_set_lpl_name(
                task_config->dat_file_path,
                scan_system_name_content_dir,
-               ".lpl",
                sizeof(task_config->dat_file_path));
       }
    }
@@ -2184,39 +2367,11 @@ bool manual_content_scan_get_task_config(
    return true;
 }
 
-/* Creates a list of all valid content in the specified
- * content directory
- * > Returns NULL in the event of failure
- * > Returned string list must be free()'d */
-/* Shared policy for both content-list builders below:
- * whether extension filtering applies and whether
- * compressed files must be listed. */
-static void manual_content_scan_content_list_policy(
-      manual_content_scan_task_config_t *task_config,
-      bool *filter_exts, bool *include_compressed)
-{
-   /* Check whether files should be filtered by
-    * extension */
-   *filter_exts = *task_config->file_exts;
-
-   /* Check whether compressed files should be
-    * included in the directory list
-    * > If compressed files are already listed in
-    *   the 'file_exts' string, they will be included
-    *   automatically
-    * > If we don't have a 'file_exts' list, then all
-    *   files must be included regardless of type
-    * > If user has enabled 'search inside archives',
-    *   then compressed files must of course be included */
-   *include_compressed = (!*filter_exts || task_config->search_archives);
-}
-
 bool manual_content_scan_content_list_iter_new(
       manual_content_scan_task_config_t *task_config,
-      struct string_list **list, dir_list_iter_t **iter)
+      struct scan_paths **list, dir_list_iter_t **iter)
 {
-   bool filter_exts;
-   bool include_compressed;
+   const char *exts;
 
    if (list)
       *list = NULL;
@@ -2227,45 +2382,45 @@ bool manual_content_scan_content_list_iter_new(
    if (!task_config || !*task_config->content_dir || !list || !iter)
       return false;
 
-   manual_content_scan_content_list_policy(task_config,
-         &filter_exts, &include_compressed);
+   exts = task_config->file_exts;
 
    if (path_is_directory(task_config->content_dir))
    {
-      if (!(*list = string_list_new()))
+      /* An expected file that has since become a folder */
+      if (task_config->content_is_file)
          return false;
 
-      /* Same parameters as the blocking getter's
-       * dir_list_new() call: exclude directories and
-       * hidden files */
-      *iter = dir_list_iter_new(
+      if (!(*list = scan_paths_new()))
+         return false;
+
+      *iter = scan_paths_walk(
             task_config->content_dir,
-            filter_exts ? task_config->file_exts : NULL,
-            false, /* include_dirs */
+            *exts ? exts : NULL,
             false, /* include_hidden */ /* todo: obey global settings? */
-            include_compressed,
+            !*exts || task_config->search_archives,
             task_config->search_recursively,
             *list);
 
       if (!*iter)
       {
-         string_list_free(*list);
+         scan_paths_free(*list);
          *list = NULL;
          return false;
       }
       return true;
    }
 
+   if (!task_config->content_is_file)
+      return false;
+
    /* A plain-file content dir needs no walk: the list
     * is complete here and *iter stays NULL. */
-   if (!(*list = string_list_new()))
+   if (!(*list = scan_paths_new()))
       return false;
    {
-      union string_list_elem_attr attr;
-      attr.i = 0;
-      if (!string_list_append(*list, task_config->content_dir, attr))
+      if (!scan_paths_append(*list, task_config->content_dir, 0))
       {
-         string_list_free(*list);
+         scan_paths_free(*list);
          *list = NULL;
          return false;
       }
@@ -2273,59 +2428,47 @@ bool manual_content_scan_content_list_iter_new(
    return true;
 }
 
-struct string_list *manual_content_scan_get_content_list(
-      manual_content_scan_task_config_t *task_config)
+/* Types 'cue' and 'gdi' are prioritized */
+static bool manual_scan_disc_descriptor(const char *path)
 {
-   bool filter_exts;
-   bool include_compressed;
-   struct string_list *dir_list = NULL;
-
-   /* Sanity check */
-   if (!task_config || !*task_config->content_dir)
-      return NULL;
-
-   manual_content_scan_content_list_policy(task_config,
-         &filter_exts, &include_compressed);
-
-   if (path_is_directory(task_config->content_dir))
+   const char *ext = path_get_extension(path);
+   if (ext)
    {
-      /* Get directory listing
-       * > Exclude directories and hidden files */
-      dir_list = dir_list_new(
-            task_config->content_dir,
-            filter_exts ? task_config->file_exts : NULL,
-            false, /* include_dirs */
-            false, /* include_hidden */ /* todo: obey global settings? */
-            include_compressed,
-            task_config->search_recursively
-      );
+      char e0, e1, e2;
+
+      /* ext[1] and ext[2] were read before anything established the
+       * string was that long, and path_get_extension() returns a
+       * pointer to the terminator for a path with no extension - a
+       * three byte read past the end of the string, on every element
+       * of the qsort() comparator below. */
+      if (!ext[0] || !ext[1] || !ext[2] || ext[3] != '\0')
+         return false;
+
+      e0 = ext[0] | 0x20;
+      e1 = ext[1] | 0x20;
+      e2 = ext[2] | 0x20;
+
+      return (e0 == 'c' && e1 == 'u' && e2 == 'e')
+          || (e0 == 'g' && e1 == 'd' && e2 == 'i');
    }
-   else
-   {
-      if ((dir_list = string_list_new()))
-      {
-         union string_list_elem_attr attr;
-         attr.i = 0;
-         string_list_append(dir_list, task_config->content_dir, attr);
-      }
-   }
+   return false;
+}
 
-   /* Sanity check */
-   if (!dir_list || dir_list->size < 1)
-      goto error;
+static int manual_scan_compare_disc_priority(const void *left, const void *right)
+{
+   const struct scan_path_row *le = (const struct scan_path_row*)left;
+   const struct scan_path_row *re = (const struct scan_path_row*)right;
+   bool                            l = manual_scan_disc_descriptor(le->path);
+   bool                            r = manual_scan_disc_descriptor(re->path);
 
-   /* Ensure list is in alphabetical order
-    * > Not strictly required, but task status
-    *   messages will be unintuitive if we leave
-    *   the order 'random' */
-   dir_list_sort(dir_list, true);
+   return (int) r - (int) l;
+}
 
-   return dir_list;
-
-error:
-   if (dir_list)
-      string_list_free(dir_list);
-   return NULL;
+void manual_content_scan_sort_disc_first(struct scan_paths *list)
+{
+   if (list->size > 1)
+      qsort(list->rows, list->size, sizeof(*list->rows),
+            manual_scan_compare_disc_priority);
 }
 
 /* Converts specified content path string to 'real'

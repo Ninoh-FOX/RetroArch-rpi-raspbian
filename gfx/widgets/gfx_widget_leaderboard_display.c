@@ -16,7 +16,6 @@
  */
 
 #include <compat/strl.h>
-#include <features/features_cpu.h>
 #include <string/stdstring.h>
 
 #include "../gfx_display.h"
@@ -323,12 +322,6 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
 
 
    {
-      float pure_white[16] = {
-         1.00, 1.00, 1.00, 1.00,
-         1.00, 1.00, 1.00, 1.00,
-         1.00, 1.00, 1.00, 1.00,
-         1.00, 1.00, 1.00, 1.00,
-      };
       unsigned i, x;
       dispgfx_widget_t         *p_dispwidget = (dispgfx_widget_t*)userdata;
       const video_frame_info_t *video_info   = (const video_frame_info_t*)data;
@@ -343,7 +336,6 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
       float char_x, char_y;
 
       gfx_display_set_alpha(p_dispwidget->backdrop_orig, DEFAULT_BACKDROP);
-      gfx_display_set_alpha(pure_white, 1.0f);
 
       for (i = 0; i < state->tracker_count; ++i)
       {
@@ -436,7 +428,7 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
                         0.0f, /* rad */
                         1.0f, /* cos(rad)   = cos(0)  = 1.0f */
                         0.0f, /* sine(rad)  = sine(0) = 0.0f */
-                        pure_white);
+                        p_dispwidget->pure_white);
 
                   gfx_display_blend_end(dispctx, video_info->userdata);
                }
@@ -458,7 +450,7 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
                      0.0f, /* rad */
                      1.0f, /* cos(rad)   = cos(0)  = 1.0f */
                      0.0f, /* sine(rad)  = sine(0) = 0.0f */
-                     pure_white);
+                     p_dispwidget->pure_white);
 
                gfx_display_blend_end(dispctx, video_info->userdata);
             }
@@ -468,7 +460,7 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
       if (     state->progress_tracker.show_until
             || state->progress_tracker.hold)
       {
-         retro_time_t now = cpu_features_get_time_usec();
+         retro_time_t now = video_info->frame_time;
 
          gfx_widget_progress_tracker_poll(&state->progress_tracker, now, false);
 
@@ -525,7 +517,7 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
                         0.0f, /* rad */
                         1.0f, /* cos(rad)   = cos(0)  = 1.0f */
                         0.0f, /* sine(rad)  = sine(0) = 0.0f */
-                        pure_white);
+                        p_dispwidget->pure_white);
 
                   gfx_display_blend_end(dispctx, video_info->userdata);
                }
@@ -547,7 +539,7 @@ static void gfx_widget_leaderboard_display_frame(void* data, void* userdata)
                      0.0f, /* rad */
                      1.0f, /* cos(rad)   = cos(0)  = 1.0f */
                      0.0f, /* sine(rad)  = sine(0) = 0.0f */
-                     pure_white);
+                     p_dispwidget->pure_white);
 
                gfx_display_blend_end(dispctx, video_info->userdata);
             }
@@ -831,8 +823,8 @@ static void gfx_widget_set_achievement_progress_state(const char* badge, const c
    }
    else
    {
-      /* show indicator */
-      const retro_time_t now = cpu_features_get_time_usec();
+      /* show indicator, timed from the frame the widgets animate by */
+      const retro_time_t now = anim_widgets_get_ptr()->cur_time;
       gfx_surface_t *image   = gfx_widget_progress_tracker_find_badge(tracker, badge);
 
       snprintf(tracker->next_display, sizeof(tracker->next_display), "%s", progress);

@@ -37,6 +37,7 @@
 
 #if defined(HAVE_RMP4) || defined(HAVE_RWEBM)
 #include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
 #include "subtitle_iso639.h"
 #endif
 
@@ -71,7 +72,10 @@ struct subtitle_webm
    size_t length, avail, need_hi, feed_from;
    size_t used, capacity, count, span_capacity;
    size_t header_size, header_done;
-   bool vtt;
+   size_t attachment_cursor, font_offset, font_left;
+   unsigned attachment_count;
+   uint8_t *font_dst;
+   bool vtt, ass;
 };
 #endif
 
@@ -108,6 +112,12 @@ static const char *subtitle_iso639(const char *code)
    return NULL;
 }
 #endif
+
+static bool subtitle_ass_extension(const char *extension)
+{
+   return extension && (string_is_equal_noncase(extension, ".ass")
+         || string_is_equal_noncase(extension, ".ssa"));
+}
 
 #ifdef HAVE_RWEBM
 static void subtitle_webm_free(struct subtitle_webm *webm)
@@ -159,6 +169,12 @@ static int subtitle_webm_open(struct subtitle_webm *webm, const char *path)
    if (!data_transfer_window_extend(webm->window, end)) return -1;
    webm->avail = end;
    return 0;
+}
+
+static bool subtitle_webm_ass(const char *id)
+{
+   return !strcmp(id, "S_TEXT/ASS") || !strcmp(id, "S_TEXT/SSA")
+      || !strcmp(id, "S_ASS") || !strcmp(id, "S_SSA");
 }
 
 static int subtitle_webm_vtt_metadata(const rwebm_packet *packet,
@@ -219,6 +235,51 @@ static int subtitle_webm_language(struct subtitle_webm *webm, int index)
    return 1;
 }
 
+static bool subtitle_webm_peek(void *user, size_t offset, void *dst, size_t size)
+{
+   return data_transfer_window_peek((data_transfer_t*)user, offset, dst, size);
+}
+
+/* Read directly into the track's final font storage. Each worker step
+ * walks one attachment or transfers at most 64 KiB. */
+static int subtitle_webm_fonts(task_subtitle_request_t *request)
+{
+   struct subtitle_webm *webm = request->webm;
+   rwebm_attachment_t file;
+   const char *name, *ext;
+   int result;
+   if (webm->font_left)
+   {
+      size_t n = webm->font_left > 65536 ? 65536 : webm->font_left;
+      if (!data_transfer_window_peek(webm->window, webm->font_offset,
+               webm->font_dst, n)) return -1;
+      webm->font_offset += n;
+      webm->font_dst += n;
+      webm->font_left -= n;
+      return 0;
+   }
+   if (webm->attachment_count++ >= 256) return 1;
+   result = rwebm_next_attachment(webm->demux, &webm->attachment_cursor,
+         subtitle_webm_peek, webm->window, &file);
+   /* Missing or malformed optional metadata leaves fallback fonts usable. */
+   if (result <= 0) return 1;
+   if (result == RWEBM_READ_YIELD) return 0;
+   name = strrchr(file.name, '/');
+   name = name ? name + 1 : file.name;
+   ext = strrchr(name, '\\');
+   if (ext) name = ext + 1;
+   ext = strrchr(name, '.');
+   if (!ext || (!string_is_equal_noncase(ext, ".ttf")
+            && !string_is_equal_noncase(ext, ".otf"))) return 0;
+   webm->font_dst = rsubtitle_ass_reserve_font(request->track, name, file.size);
+   if (webm->font_dst)
+   {
+      webm->font_left = file.size;
+      webm->font_offset = file.offset;
+   }
+   return 0;
+}
+
 static int subtitle_webm_step(task_subtitle_request_t *request)
 {
    struct subtitle_webm *webm = request->webm;
@@ -242,16 +303,18 @@ static int subtitle_webm_step(task_subtitle_request_t *request)
       track = rwebm_get_track(webm->demux, request->embedded_track);
       if (!track || track->type != RWEBM_TRACK_OTHER
             || (strcmp(track->codec_id, "S_TEXT/UTF8")
+               && !subtitle_webm_ass(track->codec_id)
                && strcmp(track->codec_id, "S_TEXT/WEBVTT")))
          return -1;
       if (!subtitle_webm_language(webm, request->embedded_track)) return -1;
+      webm->ass = subtitle_webm_ass(track->codec_id);
       webm->vtt = !strcmp(track->codec_id, "S_TEXT/WEBVTT");
-      if (webm->vtt)
+      if (webm->vtt || (webm->ass && track->codec_private_size))
       {
          webm->header_size = track->codec_private_size;
          if (!webm->header_size || webm->header_size >= RSUBTITLE_SRT_MAX_INPUT)
             return -1;
-         webm->header = (char*)malloc(webm->header_size);
+         webm->header = (char*)malloc(webm->header_size + (webm->ass ? 1 : 0));
          if (!webm->header) return -1;
       }
       return 0;
@@ -311,14 +374,27 @@ static int subtitle_webm_step(task_subtitle_request_t *request)
          request->track = rsubtitle_vtt_begin_cues(text, webm->used, spans,
                webm->count, metadata, header, webm->header_size);
       }
+      else if (webm->ass)
+      {
+         request->track = rsubtitle_ass_begin_cues(text, webm->used, spans, webm->count);
+         if (request->track && webm->header)
+         {
+            char *header = webm->header;
+            webm->header = NULL;
+            header[webm->header_size] = 0;
+            if (!rsubtitle_ass_take_header(request->track, header, webm->header_size + 1))
+               return -1;
+         }
+      }
       else
          request->track = rsubtitle_srt_begin_cues(text, webm->used, spans, webm->count);
       if (request->track)
       {
          char *language = webm->language;
          webm->language = NULL;
-         return rsubtitle_vtt_take_language(request->track, language,
-               webm->language_size) ? 1 : -1;
+         if (!rsubtitle_vtt_take_language(request->track, language,
+                  webm->language_size)) return -1;
+         return webm->ass ? 0 : 1;
       }
       return -1;
    }
@@ -524,7 +600,7 @@ static int subtitle_mp4_open(struct subtitle_mp4 *mp4, const char *path)
 static int subtitle_tx3g_text(struct subtitle_mp4 *mp4, size_t offset,
       size_t length, size_t *written)
 {
-   unsigned char prefix[2], *encoded = NULL;
+   unsigned char prefix[2];
    char *out;
    size_t i, n, used = 0, room;
    bool little;
@@ -549,9 +625,10 @@ static int subtitle_tx3g_text(struct subtitle_mp4 *mp4, size_t offset,
    little = n >= 2 && (unsigned char)out[0] == 0xff && (unsigned char)out[1] == 0xfe;
    if (little || (n >= 2 && (unsigned char)out[0] == 0xfe && (unsigned char)out[1] == 0xff))
    {
+      /* Each input pair emits at most three bytes. Starting the source
+       * n bytes ahead keeps unread pairs beyond the growing output. */
+      unsigned char *encoded = (unsigned char*)out + n;
       if (n & 1) return -1;
-      encoded = (unsigned char*)malloc(n);
-      if (!encoded) return -1;
       memcpy(encoded, out, n);
       for (i = 2; i < n; i += 2)
       {
@@ -560,15 +637,15 @@ static int subtitle_tx3g_text(struct subtitle_mp4 *mp4, size_t offset,
          if (scalar >= 0xd800 && scalar <= 0xdbff)
          {
             unsigned low;
-            if (n - i < 4) { free(encoded); return -1; }
+            if (n - i < 4) return -1;
             i += 2;
             low = little ? encoded[i] | (encoded[i + 1] << 8)
                : (encoded[i] << 8) | encoded[i + 1];
-            if (low < 0xdc00 || low > 0xdfff) { free(encoded); return -1; }
+            if (low < 0xdc00 || low > 0xdfff) return -1;
             scalar = 0x10000 + ((scalar - 0xd800) << 10) + low - 0xdc00;
          }
          else if (scalar >= 0xdc00 && scalar <= 0xdfff)
-         { free(encoded); return -1; }
+            return -1;
          if (scalar < 0x80) out[used++] = (char)scalar;
          else if (scalar < 0x800)
          {
@@ -589,12 +666,17 @@ static int subtitle_tx3g_text(struct subtitle_mp4 *mp4, size_t offset,
             out[used++] = (char)(0x80 | (scalar & 63));
          }
       }
-      free(encoded);
    }
    else used = n;
    if (used > 65536) return -1;
-   n = used; used = 0;
-   for (i = 0; i < n; i++)
+   n = used;
+   used = 0;
+   if (n > 16)
+   {
+      const char *cr = (const char*)memchr(out, '\r', n);
+      used = cr ? (size_t)(cr - out) : n;
+   }
+   for (i = used; i < n; i++)
    {
       if (out[i] == '\r')
       {
@@ -694,7 +776,6 @@ static void subtitle_task_unref(task_subtitle_request_t *request)
    if (retro_atomic_fetch_sub_int(&request->refs, 1) != 1)
       return;
    rsubtitle_srt_free(request->track);
-   free(request->path);
    free(request);
 }
 
@@ -720,6 +801,15 @@ static void subtitle_task_handler(retro_task_t *task)
       subtitle_task_finish(task, -1);
       return;
    }
+#ifdef HAVE_RWEBM
+   if (request->track && request->webm)
+   {
+      int status = subtitle_webm_fonts(request);
+      if (status < 0) subtitle_task_finish(task, -1);
+      else if (status > 0) subtitle_task_close(request);
+      return;
+   }
+#endif
    if (request->track)
    {
       nbio_budget_t budget;
@@ -794,7 +884,9 @@ static void subtitle_task_handler(retro_task_t *task)
          const char *extension = strrchr(request->path, '.');
          request->input = NULL;
          subtitle_task_close(request);
-         request->track = extension && string_is_equal_noncase(extension, ".vtt")
+         request->track = subtitle_ass_extension(extension)
+            ? rsubtitle_ass_begin(input, request->size)
+            : extension && string_is_equal_noncase(extension, ".vtt")
             ? rsubtitle_vtt_begin(input, request->size)
             : rsubtitle_srt_begin(input, request->size);
          if (!request->track)
@@ -825,24 +917,18 @@ static task_subtitle_request_t *subtitle_task_create(const char *path, int embed
    if (!path || !*path)
       return NULL;
    length = strlen(path);
-   if (length == (size_t)-1)
+   if (length >= (size_t)-1 - sizeof(*request))
       return NULL;
-   request = (task_subtitle_request_t*)calloc(1, sizeof(*request));
+   request = (task_subtitle_request_t*)calloc(1, sizeof(*request) + length + 1);
    if (!request)
       return NULL;
-   request->path = (char*)malloc(length + 1);
-   if (!request->path)
-   {
-      free(request);
-      return NULL;
-   }
+   request->path = (char*)(request + 1);
    memcpy(request->path, path, length + 1);
    request->embedded_track = embedded_track;
    request->source_kind = source_kind;
    task = task_init();
    if (!task)
    {
-      free(request->path);
       free(request);
       return NULL;
    }
@@ -855,7 +941,6 @@ static task_subtitle_request_t *subtitle_task_create(const char *path, int embed
    task_set_flags(task, RETRO_TASK_FLG_MUTE, true);
    if (!task_queue_push(task))
    {
-      free(request->path);
       free(request);
       free(task);
       return NULL;
@@ -914,7 +999,7 @@ void task_subtitle_release(task_subtitle_request_t *request)
 struct task_subtitle_catalog
 {
    struct RDIR *directory;
-   char *folder, *stem, *movie;
+   char *folder, *movie;
    task_subtitle_entry_t entries[SUBTITLE_CATALOG_LIMIT];
    unsigned embedded_cursor;
    bool directory_done;
@@ -924,7 +1009,7 @@ struct task_subtitle_catalog
 #ifdef HAVE_RWEBM
    struct subtitle_webm *webm;
 #endif
-   size_t count, stem_length;
+   size_t count, folder_length, stem_length;
    retro_atomic_int_t refs, cancelled, status;
 };
 
@@ -934,10 +1019,8 @@ static void subtitle_catalog_unref(task_subtitle_catalog_t *catalog)
    if (retro_atomic_fetch_sub_int(&catalog->refs, 1) != 1)
       return;
    for (i = 0; i < catalog->count; i++)
-      free((void*)catalog->entries[i].path);
-   free(catalog->folder);
-   free(catalog->stem);
-   free(catalog->movie);
+      if (catalog->entries[i].source == TASK_SUBTITLE_SIDECAR)
+         free((void*)catalog->entries[i].path);
    free(catalog);
 }
 
@@ -961,36 +1044,35 @@ static void subtitle_catalog_finish(retro_task_t *task, int status)
 static bool subtitle_catalog_add(task_subtitle_catalog_t *catalog,
       const char *name)
 {
-   size_t length = strlen(name), folder_length, index, i;
+   size_t length = strlen(name), folder_length = catalog->folder_length, index, i;
+   const char *stem = catalog->movie + folder_length;
    char *path;
    if (length < catalog->stem_length + 4
 #if defined(_WIN32)
-         || !string_starts_with_case_insensitive(name, catalog->stem)
+         || _strnicmp(name, stem, catalog->stem_length)
 #else
-         || memcmp(name, catalog->stem, catalog->stem_length)
+         || memcmp(name, stem, catalog->stem_length)
 #endif
          || name[catalog->stem_length] != '.'
          || (!string_is_equal_noncase(name + length - 4, ".srt")
+            && !subtitle_ass_extension(name + length - 4)
             && !string_is_equal_noncase(name + length - 4, ".vtt")))
       return true;
    if (retro_dirent_is_dir(catalog->directory, NULL))
       return true;
-   folder_length = strlen(catalog->folder);
    if (length > 32768 - folder_length)
+      return true;
+   /* Sidecars are collected before embedded tracks and share this folder. */
+   for (index = 0; index < catalog->count; index++)
+      if (strcmp(name, catalog->entries[index].path + folder_length) < 0)
+         break;
+   if (index == SUBTITLE_CATALOG_LIMIT)
       return true;
    path = (char*)malloc(folder_length + length + 1);
    if (!path)
       return false;
    memcpy(path, catalog->folder, folder_length);
    memcpy(path + folder_length, name, length + 1);
-   for (index = 0; index < catalog->count; index++)
-      if (strcmp(path, catalog->entries[index].path) < 0)
-         break;
-   if (index == SUBTITLE_CATALOG_LIMIT)
-   {
-      free(path);
-      return true;
-   }
    if (catalog->count == SUBTITLE_CATALOG_LIMIT)
       free((void*)catalog->entries[catalog->count - 1].path);
    else
@@ -1007,8 +1089,6 @@ static bool subtitle_catalog_add(task_subtitle_catalog_t *catalog,
 static int subtitle_catalog_webm(task_subtitle_catalog_t *catalog)
 {
    const rwebm_track *track;
-   char *path;
-   size_t length;
    if (!catalog->webm)
    {
       catalog->webm = (struct subtitle_webm*)calloc(1, sizeof(*catalog->webm));
@@ -1022,13 +1102,10 @@ static int subtitle_catalog_webm(task_subtitle_catalog_t *catalog)
    track = rwebm_get_track(catalog->webm->demux, catalog->embedded_cursor);
    if (track && track->type == RWEBM_TRACK_OTHER
          && (!strcmp(track->codec_id, "S_TEXT/UTF8")
+            || subtitle_webm_ass(track->codec_id)
             || !strcmp(track->codec_id, "S_TEXT/WEBVTT")))
    {
-      length = strlen(catalog->movie);
-      path = (char*)malloc(length + 1);
-      if (!path) return -1;
-      memcpy(path, catalog->movie, length + 1);
-      catalog->entries[catalog->count].path = path;
+      catalog->entries[catalog->count].path = catalog->movie;
       catalog->entries[catalog->count].source = TASK_SUBTITLE_WEBM;
       catalog->entries[catalog->count++].track = (int)catalog->embedded_cursor;
    }
@@ -1043,8 +1120,6 @@ static int subtitle_catalog_embedded(task_subtitle_catalog_t *catalog)
    const rmp4_track *track;
    const char *extension = strrchr(catalog->movie, '.');
    int result;
-   char *path;
-   size_t length;
 #endif
 #ifdef HAVE_RWEBM
    const char *webm_extension = strrchr(catalog->movie, '.');
@@ -1073,11 +1148,7 @@ static int subtitle_catalog_embedded(task_subtitle_catalog_t *catalog)
    track = rmp4_get_track(catalog->mp4->demux, catalog->embedded_cursor);
    if (track && track->type == RMP4_TRACK_OTHER && !strcmp(track->codec_id, "tx3g"))
    {
-      length = strlen(catalog->movie);
-      path = (char*)malloc(length + 1);
-      if (!path) return -1;
-      memcpy(path, catalog->movie, length + 1);
-      catalog->entries[catalog->count].path = path;
+      catalog->entries[catalog->count].path = catalog->movie;
       catalog->entries[catalog->count].source = TASK_SUBTITLE_MP4;
       catalog->entries[catalog->count++].track = (int)catalog->embedded_cursor;
    }
@@ -1181,26 +1252,19 @@ task_subtitle_catalog_t *task_subtitle_discover(const char *movie_path)
       end = length;
    if (end == start)
       return NULL;
-   catalog = (task_subtitle_catalog_t*)calloc(1, sizeof(*catalog));
+   catalog = (task_subtitle_catalog_t*)calloc(1, sizeof(*catalog) + length + start + 2);
    if (!catalog)
       return NULL;
    retro_atomic_int_init(&catalog->refs, 1);
    retro_atomic_int_init(&catalog->cancelled, 0);
    retro_atomic_int_init(&catalog->status, 0);
-   catalog->movie = (char*)malloc(length + 1);
-   catalog->folder = (char*)malloc(start + 1);
+   catalog->movie = (char*)(catalog + 1);
+   catalog->folder = catalog->movie + length + 1;
+   catalog->folder_length = start;
    catalog->stem_length = end - start;
-   catalog->stem = (char*)malloc(catalog->stem_length + 1);
-   if (!catalog->folder || !catalog->stem || !catalog->movie)
-   {
-      subtitle_catalog_unref(catalog);
-      return NULL;
-   }
    memcpy(catalog->movie, movie_path, length + 1);
    memcpy(catalog->folder, movie_path, start);
    catalog->folder[start] = '\0';
-   memcpy(catalog->stem, movie_path + start, catalog->stem_length);
-   catalog->stem[catalog->stem_length] = '\0';
    task = task_init();
    if (!task)
    {

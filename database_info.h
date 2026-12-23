@@ -100,8 +100,9 @@ typedef struct
    char *setting;
    char *visual;
    char *vehicular;
+   char *tags;
    char *publisher;
-   struct string_list *developer;
+   char *developer;
    char *origin;
    char *franchise;
    char *edge_magazine_review;
@@ -147,6 +148,7 @@ typedef struct
 #define DB_EXTRACT_MD5      (1 << 4)
 #define DB_EXTRACT_SHA1     (1 << 5)
 #define DB_EXTRACT_ROM_NAME (1 << 6)
+#define DB_EXTRACT_REGION   (1 << 7)
 
 /* Preset used by the ROM scanner */
 #define DB_EXTRACT_SCAN_FIELDS \
@@ -155,9 +157,25 @@ typedef struct
 database_info_list_t *database_info_list_new(const char *rdb_path,
       const char *query);
 
+/* Browse rows own only their name and original position for stable ties. */
+typedef struct
+{
+   char *name;
+   size_t index;
+} database_info_name_t;
+
+typedef struct
+{
+   database_info_name_t *list;
+   size_t count;
+   bool needs_sort;
+   struct rmsgpack_string_pool *pool;
+} database_info_names_t;
+
 /* One-slot cache of the most recent async database scan result
  * (see tasks/task_database_info.c). The cache retains ownership
  * of the returned list - callers must not free it. */
+const database_info_names_t *menu_dbinfo_cache_names(const char *path);
 database_info_list_t *menu_dbinfo_cache_get(const char *path,
       const char *query);
 bool menu_dbinfo_cache_has(const char *path, const char *query);
@@ -200,6 +218,13 @@ database_info_list_t *database_info_list_new_crc(
       database_info_crc_index_t *idx, const char *rdb_path,
       uint32_t crc, uint32_t archive_crc, unsigned fields);
 
+/* As above with a caller-owned result container. Pass an unused list.
+ * True includes an empty result on a miss. False requests query fallback.
+ * Release the contents with database_info_list_free(). */
+bool database_info_list_lookup_crc(database_info_list_t *list,
+      database_info_crc_index_t *idx, const char *rdb_path,
+      uint32_t crc, uint32_t archive_crc, unsigned fields);
+
 /* The same treatment for the serial lookup disc content uses.  A
  * serial is variable-length, so the index keeps a hash and the
  * candidate records are read back and compared exactly: a collision
@@ -225,7 +250,10 @@ enum database_info_index_want
    DATABASE_INFO_INDEX_HAS_SERIAL = (1 << 2),
    /* With CRC: the sizes of the records named for an archive, for
     * database_info_crc_index_may_hold_archive(). */
-   DATABASE_INFO_INDEX_ARCHIVE_SIZES = (1 << 3)
+   DATABASE_INFO_INDEX_ARCHIVE_SIZES = (1 << 3),
+   /* With CRC: the crc index keyed on the set fingerprints
+    * (set_fp1, set_fpm1) instead of crc, with no sizes. */
+   DATABASE_INFO_INDEX_SETFP      = (1 << 4)
 };
 
 /* Builds the crc index of a database and its serial index in one
@@ -263,26 +291,56 @@ void database_info_index_job_free(database_info_index_job_t *job);
 database_info_list_t *database_info_list_new_filtered(const char *rdb_path,
       const char *query, unsigned fields);
 
+/* database_info_list_new_filtered() a record at a time, for a task
+ * that must not hold a frame for a large database. _begin() opens it,
+ * or returns NULL as the one-shot read would fail. _step() reads
+ * records, consulting @budget_cb between them (at least one a call):
+ * 1 when all are read, 0 to be called again, -1 on failure. _end()
+ * hands the list over (NULL where the one-shot read gave NULL) and
+ * frees the read; _abort() frees it with what it read. */
+typedef struct database_info_list_read database_info_list_read_t;
+
+database_info_list_read_t *database_info_list_read_begin(
+      const char *rdb_path, const char *query, unsigned fields);
+
+int database_info_list_read_step(database_info_list_read_t *r,
+      bool (*budget_cb)(void *userdata), void *userdata);
+
+database_info_list_t *database_info_list_read_end(
+      database_info_list_read_t *r);
+
+void database_info_list_read_abort(database_info_list_read_t *r);
+
+/* Compact unfiltered browse. Use the same read_step and read_abort.
+ * names_free releases the entire returned list, including its wrapper. */
+database_info_list_read_t *database_info_names_read_begin(const char *path);
+database_info_names_t *database_info_names_read_end(database_info_list_read_t *r);
+void database_info_names_free(database_info_names_t *names);
+
 void database_info_list_free(database_info_list_t *list);
 
-database_info_handle_t *database_info_dir_init(const char *dir,
-      enum database_type type, char* file_exts,
-      bool show_hidden_files, bool recursive, bool include_archive, 
-      struct string_list **content_list);
+/* Puts a list's records into a new order, in place: the index at
+ * @order + j * @stride (a size_t) is the record that belongs at j, and
+ * becomes (size_t)-1 once j holds it. Each record moves once, cycle by
+ * cycle, @budget_cb (NULL: none) asked every batch of moves whether to
+ * go on; true once all are in place. @r starts zeroed. Stopped inside a
+ * cycle, one record is out of the list in @r: before the list is used
+ * or freed without finishing, _reorder_abort() puts it back, so each
+ * record is in the list once, if not in order. */
+typedef struct database_info_reorder
+{
+   database_info_t held;
+   size_t start;
+   size_t at;
+   bool in_cycle;
+} database_info_reorder_t;
 
-/* As database_info_dir_init(), but over a content list the caller has
- * already built (e.g. incrementally via dir_list_iter_step() so the
- * walk could be spread across task gathers).  Applies the same
- * cue/gdi-prioritising sort the directory variant applies and borrows
- * @list without taking ownership.  Returns NULL only on allocation
- * failure. */
-database_info_handle_t *database_info_dir_init_from_list(
-      enum database_type type, struct string_list *list);
+bool database_info_list_reorder_step(database_info_list_t *list,
+      database_info_reorder_t *r, size_t *order, size_t stride,
+      bool (*budget_cb)(void *userdata), void *userdata);
 
-database_info_handle_t *database_info_file_init(const char *path,
-      enum database_type type, retro_task_t *task, struct string_list **content_list);
-
-void database_info_free(database_info_handle_t *handle);
+void database_info_list_reorder_abort(database_info_list_t *list,
+      database_info_reorder_t *r);
 
 int database_info_build_query_enum(
       char *query, size_t len, enum database_query_type type, const char *path);

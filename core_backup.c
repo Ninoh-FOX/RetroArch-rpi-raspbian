@@ -16,8 +16,8 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
 #include <string/stdstring.h>
-#include <lists/string_list.h>
 #include <file/file_path.h>
 #include <streams/interface_stream.h>
 #include <streams/file_stream.h>
@@ -35,8 +35,8 @@
 struct core_backup_list
 {
    core_backup_list_entry_t *entries;
+   char *paths;
    size_t size;
-   size_t capacity;
 };
 
 /*********************/
@@ -160,8 +160,38 @@ bool core_backup_get_backup_path(
    return true;
 }
 
-/* Returns detected type of specified core backup file */
-enum core_backup_type core_backup_get_backup_type(const char *backup_path)
+/* Match the six nonempty fields used by string_split(), skipping
+ * repeated dots. The CRC field ends at a dot in the original path. */
+static bool core_backup_archive_fields(const char *name, const char *core_ext,
+      const char **crc_field)
+{
+   unsigned field = 0;
+   while (*name)
+   {
+      const char *start;
+      while (*name == '.')
+         name++;
+      if (!*name)
+         break;
+      start = name;
+      while (*name && *name != '.')
+         name++;
+      if (++field == 2)
+      {
+         if ((size_t)(name - start) != strlen(core_ext)
+               || !string_starts_with_case_insensitive(start, core_ext))
+            return false;
+      }
+      else if (field == 4 && crc_field)
+         *crc_field = start;
+      else if (field > 6)
+         return false;
+   }
+   return field == 6;
+}
+
+static enum core_backup_type core_backup_identify(const char *backup_path,
+      const char **crc_field)
 {
    char core_ext[16];
    const char *backup_ext            = NULL;
@@ -178,33 +208,9 @@ enum core_backup_type core_backup_get_backup_type(const char *backup_path)
          if (string_is_equal_noncase(backup_ext,
                   FILE_PATH_CORE_BACKUP_EXTENSION_NO_DOT))
          {
-            bool ret = false;
-            struct string_list *metadata_list = NULL;
-            const char *src_ext         = NULL;
-            /* Split the backup filename into its various
-             * metadata components */
-            const char *backup_filename = path_basename(backup_path);
-            if (!backup_filename || !*backup_filename)
-               return CORE_BACKUP_TYPE_INVALID;
-            metadata_list = string_split(backup_filename, ".");
-            if (!metadata_list)
-               return CORE_BACKUP_TYPE_INVALID;
-            if (metadata_list->size != 6)
-            {
-               string_list_free(metadata_list);
-               metadata_list = NULL;
-               return CORE_BACKUP_TYPE_INVALID;
-            }
-            /* Get extension of source core file */
-            src_ext = metadata_list->elems[1].data;
-            ret     = (!src_ext || !*src_ext)
-               || !string_is_equal_noncase(src_ext, core_ext);
-            string_list_free(metadata_list);
-            metadata_list = NULL;
-            /* Check whether extension is valid */
-            if (ret)
-               return CORE_BACKUP_TYPE_INVALID;
-            return CORE_BACKUP_TYPE_ARCHIVE;
+            return core_backup_archive_fields(path_basename(backup_path),
+                  core_ext, crc_field)
+                  ? CORE_BACKUP_TYPE_ARCHIVE : CORE_BACKUP_TYPE_INVALID;
          }
          /* Check if this is a plain dynamic library file */
          if (string_is_equal_noncase(backup_ext, core_ext))
@@ -214,51 +220,36 @@ enum core_backup_type core_backup_get_backup_type(const char *backup_path)
    return CORE_BACKUP_TYPE_INVALID;
 }
 
+enum core_backup_type core_backup_get_backup_type(const char *backup_path)
+{
+   return core_backup_identify(backup_path, NULL);
+}
+
 /* Fetches crc value of specified core backup file.
  * Returns true if successful */
 bool core_backup_get_backup_crc(char *s, uint32_t *crc)
 {
    enum core_backup_type backup_type;
+   const char *field = NULL;
    if ((!s || !*s) || !crc)
       return false;
    /* Get backup type */
-   backup_type = core_backup_get_backup_type(s);
+   backup_type = core_backup_identify(s, &field);
    switch (backup_type)
    {
       case CORE_BACKUP_TYPE_ARCHIVE:
          {
-            uint32_t val;
-            struct string_list *metadata_list = NULL;
-            bool ret                    = false;
-            const char *crc_str         = NULL;
-            /* Split the backup filename into its various
-             * metadata components */
-            const char *backup_filename = path_basename(s);
-            if (!backup_filename || !*backup_filename)
+            char *end;
+            /* Keep the optional 0x prefix, but reject signs, whitespace
+             * and partial conversions just like string_hex_to_unsigned. */
+            *crc = 0;
+            if (!isxdigit((unsigned char)*field))
                return false;
-            metadata_list = string_split(backup_filename, ".");
-            if (!metadata_list)
-               return false;
-            if (metadata_list->size != 6)
-            {
-               string_list_free(metadata_list);
-               metadata_list = NULL;
-               return false;
-            }
-
-            /* Get crc string */
-            crc_str = metadata_list->elems[3].data;
-            ret     = !crc_str || !*crc_str;
-            /* Convert to an integer */
-            val     = (uint32_t)string_hex_to_unsigned(crc_str);
-
-            string_list_free(metadata_list);
-            metadata_list = NULL;
-
-            if (ret || ((*crc = val) == 0))
-               return false;
+            *crc = (uint32_t)strtoul(field, &end, 16);
+            if (*end != '.')
+               *crc = 0;
+            return *crc != 0;
          }
-         return true;
       case CORE_BACKUP_TYPE_LIB:
          {
             intfstream_t *backup_file = NULL;
@@ -361,172 +352,135 @@ enum core_backup_type core_backup_get_core_path(
 /* Initialisation / De-Initialisation */
 /**************************************/
 
-/* Parses backup file name and adds to backup list, if valid */
-static bool core_backup_add_entry(core_backup_list_t *backup_list,
-      const char *core_filename, const char *backup_path)
+/* Most timestamps contain only digits. Preserve strtoul's handling
+ * of older noncanonical fields without copying the normal ones. */
+static bool core_backup_date_field(const char *p, unsigned width, unsigned *out)
 {
-   char *backup_filename           = NULL;
-   core_backup_list_entry_t *entry = NULL;
-   const char *p                   = NULL;
-   char *endptr                    = NULL;
-   unsigned long crc               = 0;
-   unsigned backup_mode            = 0;
-
-   if (  !backup_list
-       || (!core_filename || !*core_filename)
-       || (!backup_path || !*backup_path)
-       || (backup_list->size >= backup_list->capacity))
-      return false;
-
-   backup_filename = strdup(path_basename(backup_path));
-   if (!backup_filename)
-      return false;
-   if (!*backup_filename)
+   unsigned i, value = 0;
+   for (i = 0; i < width; i++)
    {
-      free(backup_filename);
-      return false;
-   }
-
-   /* Ensure base backup filename matches core */
-   if (!string_starts_with(backup_filename, core_filename))
-   {
-      free(backup_filename);
-      return false;
-   }
-
-   /* Remove backup file extension */
-   path_remove_extension(backup_filename);
-
-   /* Parse backup filename metadata
-    * - <core_filename>.<timestamp>.<crc>.<backup_mode>
-    * - timestamp: YYYYMMDDTHHMMSS */
-   entry = &backup_list->entries[backup_list->size];
-
-   p = backup_filename + strlen(core_filename);
-
-   /* Expect '.' separator before timestamp */
-   if (*p != '.')
-   {
-      free(backup_filename);
-      return false;
-   }
-   p++;
-
-   /* Timestamp must be exactly 15 characters: YYYYMMDDTHHMMSS */
-   if (strlen(p) < 15 || p[8] != 'T')
-   {
-      free(backup_filename);
-      return false;
-   }
-
-   /* Parse date/time components */
-   {
-      char buf[5];
-
-      /* Year (4 digits) */
-      memcpy(buf, p, 4);
-      buf[4] = '\0';
-      entry->date.year = (unsigned)strtoul(buf, &endptr, 10);
-      if (*endptr != '\0')
+      unsigned digit = (unsigned)(p[i] - '0');
+      if (digit > 9)
       {
-         free(backup_filename);
-         return false;
+         char buf[5];
+         char *end;
+         memcpy(buf, p, width);
+         buf[width] = '\0';
+         *out = (unsigned)strtoul(buf, &end, 10);
+         return *end == '\0';
       }
-      p += 4;
-
-      /* Month (2 digits) */
-      memcpy(buf, p, 2);
-      buf[2] = '\0';
-      entry->date.month = (unsigned)strtoul(buf, &endptr, 10);
-      if (*endptr != '\0')
-      {
-         free(backup_filename);
-         return false;
-      }
-      p += 2;
-
-      /* Day (2 digits) */
-      memcpy(buf, p, 2);
-      buf[2] = '\0';
-      entry->date.day = (unsigned)strtoul(buf, &endptr, 10);
-      if (*endptr != '\0')
-      {
-         free(backup_filename);
-         return false;
-      }
-      p += 2;
-
-      /* Skip 'T' separator */
-      p++;
-
-      /* Hour (2 digits) */
-      memcpy(buf, p, 2);
-      buf[2] = '\0';
-      entry->date.hour = (unsigned)strtoul(buf, &endptr, 10);
-      if (*endptr != '\0')
-      {
-         free(backup_filename);
-         return false;
-      }
-      p += 2;
-
-      /* Minute (2 digits) */
-      memcpy(buf, p, 2);
-      buf[2] = '\0';
-      entry->date.minute = (unsigned)strtoul(buf, &endptr, 10);
-      if (*endptr != '\0')
-      {
-         free(backup_filename);
-         return false;
-      }
-      p += 2;
-
-      /* Second (2 digits) */
-      memcpy(buf, p, 2);
-      buf[2] = '\0';
-      entry->date.second = (unsigned)strtoul(buf, &endptr, 10);
-      if (*endptr != '\0')
-      {
-         free(backup_filename);
-         return false;
-      }
-      p += 2;
+      value = value * 10 + digit;
    }
+   *out = value;
+   return true;
+}
 
-   /* Expect '.' separator before CRC */
-   if (*p != '.')
-   {
-      free(backup_filename);
+/* Parse <core>.<YYYYMMDDTHHMMSS>.<crc>.<mode>.<extension> without
+ * modifying the directory entry. */
+static bool core_backup_parse_entry(core_backup_list_entry_t *entry,
+      const char *core, size_t core_len, const char *path)
+{
+   const char *name, *p, *ext;
+   char *end;
+   unsigned long crc, mode;
+
+   name = path_basename(path);
+   if (strncmp(name, core, core_len) || name[core_len] != '.')
       return false;
-   }
-   p++;
-
-   /* Parse 8-character hex CRC */
-   crc = strtoul(p, &endptr, 16);
-   if (endptr != p + 8 || *endptr != '.')
-   {
-      free(backup_filename);
+   p = name + core_len + 1;
+   ext = strrchr(p, '.');
+   if (!ext || ext - p < 26 || p[8] != 'T' || p[15] != '.' || p[24] != '.')
       return false;
-   }
-   p = endptr + 1;
 
-   /* Parse backup mode */
-   backup_mode = (unsigned)strtoul(p, &endptr, 10);
-   if (endptr == p || *endptr != '\0')
-   {
-      free(backup_filename);
+   crc = strtoul(p + 16, &end, 16);
+   if (end != p + 24)
       return false;
-   }
+   mode = strtoul(p + 25, &end, 10);
+   if (end != ext)
+      return false;
+
+   if (!core_backup_date_field(p,      4, &entry->date.year)
+       || !core_backup_date_field(p+4,  2, &entry->date.month)
+       || !core_backup_date_field(p+6,  2, &entry->date.day)
+       || !core_backup_date_field(p+9,  2, &entry->date.hour)
+       || !core_backup_date_field(p+11, 2, &entry->date.minute)
+       || !core_backup_date_field(p+13, 2, &entry->date.second))
+      return false;
 
    entry->crc         = (uint32_t)crc;
-   entry->backup_mode = (enum core_backup_mode)backup_mode;
-
-   /* Cache backup path */
-   entry->backup_path = strdup(backup_path);
-   backup_list->size++;
-
-   free(backup_filename);
+   entry->backup_mode = (enum core_backup_mode)(unsigned)mode;
    return true;
+}
+
+struct core_backup_walk
+{
+   core_backup_list_t *list;
+   const char *core;
+   const char *dir;
+   size_t core_len, dir_len;
+   size_t used, path_capacity, entry_capacity;
+   bool slash;
+};
+
+static bool core_backup_collect(void *ctx, const char *name, int type)
+{
+   struct core_backup_walk *walk = (struct core_backup_walk*)ctx;
+   core_backup_list_t *list = walk->list;
+   core_backup_list_entry_t entry;
+   size_t prefix = walk->dir_len + walk->slash;
+   size_t len = strlen(name);
+   size_t need;
+   char *path;
+   (void)type;
+
+   if (len >= PATH_MAX_LENGTH - prefix)
+      return true;
+   len += prefix + 1;
+   if (len > SIZE_MAX - walk->used)
+      return false;
+   need = walk->used + len;
+   if (need > walk->path_capacity)
+   {
+      size_t cap = walk->path_capacity;
+      if (cap <= SIZE_MAX / 2)
+         cap *= 2;
+      if (cap < need)
+         cap = need;
+      if (!(path = (char*)realloc(list->paths, cap)))
+         return false;
+      list->paths = path;
+      walk->path_capacity = cap;
+   }
+   /* Write into the next free span. Only a valid backup consumes it. */
+   path = list->paths + walk->used;
+   memcpy(path, walk->dir, walk->dir_len);
+   if (walk->slash)
+      path[walk->dir_len] = '/';
+   memcpy(path + prefix, name, len - prefix);
+   if (!core_backup_parse_entry(&entry, walk->core, walk->core_len, path))
+      return true;
+
+   if (list->size == walk->entry_capacity)
+   {
+      size_t cap = walk->entry_capacity ? walk->entry_capacity * 2 : 4;
+      core_backup_list_entry_t *entries;
+      if (cap <= walk->entry_capacity || cap > SIZE_MAX / sizeof(*entries) ||
+            !(entries = (core_backup_list_entry_t*)realloc(list->entries, cap * sizeof(*entries))))
+         return false;
+      list->entries = entries;
+      walk->entry_capacity = cap;
+   }
+   entry.backup_path = NULL;
+   list->entries[list->size++] = entry;
+   walk->used = need;
+   return true;
+}
+
+static int core_backup_compare_entries(const void *a, const void *b)
+{
+   const core_backup_list_entry_t *x = (const core_backup_list_entry_t*)a;
+   const core_backup_list_entry_t *y = (const core_backup_list_entry_t*)b;
+   return dir_list_compare_paths(x->backup_path, y->backup_path, false);
 }
 
 /* Creates a new core backup list containing entries
@@ -536,11 +490,13 @@ static bool core_backup_add_entry(core_backup_list_t *backup_list,
 core_backup_list_t *core_backup_list_init(
       const char *core_path, const char *dir_core_assets)
 {
+   struct core_backup_walk walk = {0};
+   core_backup_list_t *list;
+   dir_list_iter_t *iter;
+   const char *core_filename;
+   char *path;
    size_t i;
-   const char *core_filename         = NULL;
-   struct string_list *dir_list      = NULL;
-   core_backup_list_t *backup_list   = NULL;
-   core_backup_list_entry_t *entries = NULL;
+   int result;
    char core_dir[DIR_MAX_LENGTH];
    char backup_dir[DIR_MAX_LENGTH];
    core_dir[0]   = '\0';
@@ -559,103 +515,47 @@ core_backup_list_t *core_backup_list_init(
          backup_dir, sizeof(backup_dir)))
       return NULL;
 
-   /* Get backup file list */
-   dir_list = dir_list_new(
-         backup_dir,
-         FILE_PATH_CORE_BACKUP_EXTENSION,
-         false, /* include_dirs */
-         false, /* include_hidden */
-         false, /* include_compressed */
-         false  /* recursive */
-   );
-
-   /* Sanity check */
-   if (!dir_list)
+   if (!(list = (core_backup_list_t*)calloc(1, sizeof(*list))))
       return NULL;
-
-   if (dir_list->size < 1)
+   walk.list = list;
+   walk.core = core_filename;
+   walk.core_len = strlen(core_filename);
+   walk.dir = backup_dir;
+   walk.dir_len = strlen(backup_dir);
+   walk.slash = walk.dir_len && backup_dir[walk.dir_len - 1] != '/' &&
+         backup_dir[walk.dir_len - 1] != '\\';
+   iter = dir_list_iter_new_sink(backup_dir, FILE_PATH_CORE_BACKUP_EXTENSION,
+         false, false, false, core_backup_collect, &walk);
+   if (iter)
    {
-      string_list_free(dir_list);
-      return NULL;
+      result = dir_list_iter_step(iter, NULL, NULL);
+      dir_list_iter_free(iter);
+      if (result > 0 && list->size)
+      {
+         /* The packed paths are stable now. Bind entries before sorting
+          * them into the same filename order as the directory listing. */
+         path = list->paths;
+         for (i = 0; i < list->size; i++)
+         {
+            list->entries[i].backup_path = path;
+            path += strlen(path) + 1;
+         }
+         if (list->size > 1)
+            qsort(list->entries, list->size, sizeof(*list->entries), core_backup_compare_entries);
+         return list;
+      }
    }
-
-   /* Ensure list is sorted in alphabetical order
-    * > This corresponds to 'timestamp' order */
-   dir_list_sort(dir_list, true);
-
-   /* Create entries array
-    * (Note: Set this to the full size of the directory
-    * list - this may be larger than we need, but saves
-    * many inefficiencies later)   */
-   if (!(entries = (core_backup_list_entry_t*)
-      calloc(dir_list->size, sizeof(*entries))))
-   {
-      string_list_free(dir_list);
-      return NULL;
-   }
-
-   /* Create core backup list */
-   if (!(backup_list = (core_backup_list_t*)malloc(sizeof(*backup_list))))
-   {
-      /* entries was allocated by the previous if-block and
-       * would leak if we only freed dir_list here. */
-      free(entries);
-      string_list_free(dir_list);
-      return NULL;
-   }
-
-   backup_list->entries  = NULL;
-   backup_list->capacity = 0;
-   backup_list->size     = 0;
-
-   backup_list->entries  = entries;
-   backup_list->capacity = dir_list->size;
-
-   /* Loop over backup files and parse file names */
-   for (i = 0; i < dir_list->size; i++)
-   {
-      const char *backup_path = dir_list->elems[i].data;
-      core_backup_add_entry(backup_list, core_filename, backup_path);
-   }
-
-   string_list_free(dir_list);
-
-   if (backup_list->size != 0)
-      return backup_list;
-
-   core_backup_list_free(backup_list);
+   core_backup_list_free(list);
    return NULL;
 }
 
-/* Frees specified core backup list */
-void core_backup_list_free(core_backup_list_t *backup_list)
+void core_backup_list_free(core_backup_list_t *list)
 {
-   size_t i;
-
-   if (!backup_list)
+   if (!list)
       return;
-
-   if (backup_list->entries)
-   {
-      for (i = 0; i < backup_list->size; i++)
-      {
-         core_backup_list_entry_t *entry = &backup_list->entries[i];
-
-         if (!entry)
-            continue;
-
-         if (entry->backup_path)
-         {
-            free(entry->backup_path);
-            entry->backup_path = NULL;
-         }
-      }
-
-      free(backup_list->entries);
-      backup_list->entries = NULL;
-   }
-
-   free(backup_list);
+   free(list->paths);
+   free(list->entries);
+   free(list);
 }
 
 /***********/

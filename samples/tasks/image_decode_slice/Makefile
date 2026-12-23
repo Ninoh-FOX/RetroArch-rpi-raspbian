@@ -32,12 +32,13 @@ SOURCES := image_decode_slice_test.c \
            $(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c \
            $(LIBRETRO_COMM_DIR)/file/file_path.c \
            $(LIBRETRO_COMM_DIR)/file/file_path_io.c \
-           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c \
-           $(LIBRETRO_COMM_DIR)/formats/image_texture.c \
+           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture.c $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
            $(LIBRETRO_COMM_DIR)/formats/image_texture_scale.c \
            $(LIBRETRO_COMM_DIR)/formats/image_texture_set.c \
            $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
            $(LIBRETRO_COMM_DIR)/formats/png/rpng.c \
+           $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
            $(LIBRETRO_COMM_DIR)/formats/png/rpng_apng.c \
            $(LIBRETRO_COMM_DIR)/gfx/scaler/pixconv.c \
            $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler.c \
@@ -56,12 +57,22 @@ SOURCES := image_decode_slice_test.c \
            $(LIBRETRO_COMM_DIR)/time/rtime.c \
            $(LIBRETRO_COMM_DIR)/vfs/vfs_implementation.c
 
+ifneq ($(ARCHIVE),)
+CFLAGS += -DHAVE_COMPRESSION
+SOURCES += $(LIBRETRO_COMM_DIR)/file/archive_file.c \
+           $(LIBRETRO_COMM_DIR)/file/archive_file_zlib.c \
+           $(LIBRETRO_COMM_DIR)/compat/compat_strcasestr.c \
+           $(LIBRETRO_COMM_DIR)/compat/compat_posix_string.c
+endif
+
 OBJS := $(call sample_objs,$(SOURCES:.c=.o))
 
 CFLAGS += -Wall -pedantic -std=gnu99 -g1 -O0 \
           -DHAVE_RPNG \
           -I$(REPO_ROOT) \
           -I$(LIBRETRO_COMM_DIR)/include
+
+CFLAGS += $(EXTRA_CFLAGS)
 
 ifneq ($(SANITIZER),)
    CFLAGS  := -fsanitize=$(SANITIZER) -fno-omit-frame-pointer $(CFLAGS)
@@ -85,3 +96,5 @@ clean:
 	rm -f $(TARGET) $(OBJS)
 
 .PHONY: clean
+
+$(call sample_objs,$(REPO_ROOT)/tasks/task_image.o) image_decode_slice_test.o: $(REPO_ROOT)/tasks/task_image_art.h $(REPO_ROOT)/tasks/task_image_art_path.h

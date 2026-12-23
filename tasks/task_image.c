@@ -18,12 +18,14 @@
 #include <string.h>
 
 #include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
 #include <formats/image.h>
 #include <compat/strl.h>
 #include <retro_miscellaneous.h>
 #include <features/features_cpu.h>
 
 #include "task_file_transfer.h"
+#include "task_image_art.h"
 #include "tasks_internal.h"
 
 #include "../configuration.h"
@@ -42,12 +44,22 @@ enum image_flags_enum
 struct nbio_image_handle
 {
    image_loader_t *loader;
+   task_image_art_t *art;
    unsigned frame_duration;
    unsigned upscale_threshold;
    unsigned downscale_cap;
    enum image_type_enum type;
    uint8_t flags;
    bool supports_rgba;
+};
+
+/* The queue owns one allocation. The transfer is first so its address
+ * is also the task state passed to the shared file handler. Only audio
+ * requests append an artwork scanner. Any owned path comes last. */
+struct task_image_state
+{
+   nbio_handle_t nbio;
+   struct nbio_image_handle image;
 };
 
 /* Decode-time window, shared by every image task in a tick.
@@ -118,11 +130,9 @@ static void task_image_cleanup(nbio_handle_t *nbio)
    {
       image_loader_free(image->loader);
       image->loader = NULL;
+      if (image->art)
+         task_image_art_free(image->art);
    }
-   if (nbio->path)
-      free(nbio->path);
-   if (nbio->data)
-      free(nbio->data);
    /* The video early-completion path can finish the task with the
     * read still in flight; both spines cancel it before releasing -
     * for an unwanted (never-detached) thumbnail that is the pay-off:
@@ -137,10 +147,7 @@ static void task_image_load_free(retro_task_t *task)
    nbio_handle_t *nbio  = task ? (nbio_handle_t*)task->state : NULL;
 
    if (nbio)
-   {
       task_image_cleanup(nbio);
-      free(nbio);
-   }
 }
 
 /* Open the loader over the nbio buffer and start the decode.  Called
@@ -164,6 +171,32 @@ static int task_image_thumbnail_setup(nbio_handle_t *nbio, bool partial)
    if (!image)
       return -1;
 
+   ptr = (void*)nbio_xfer_ptr(nbio, &len);
+   avail = len;
+   if (partial || image->art)
+   {
+      size_t done = 0, total = 0;
+      nbio_xfer_progress(nbio, &done, &total);
+      avail = done;
+   }
+   if (image->art)
+   {
+      int result = task_image_art_scan(image->art, (const uint8_t*)ptr, len, avail);
+      if (image->art->skip_to)
+      {
+         data_transfer_prefix_inert(nbio->xfer, image->art->skip_from, image->art->skip_to);
+         image->art->skip_to = 0;
+      }
+      if (result == 2) BIT32_SET(nbio->status_flags, NBIO_FLAG_IMAGE_SCAN_READY);
+      else BIT32_CLEAR(nbio->status_flags, NBIO_FLAG_IMAGE_SCAN_READY);
+      if (result == 2 || (result == 0 && partial)) return 1;
+      if (result != 1) return -1;
+      image->type = image->art->type;
+      ptr = (void*)(image->art->payload ? image->art->payload
+            : (const uint8_t*)ptr + image->art->offset);
+      len = avail = image->art->size;
+   }
+
    /* The decoders bake the output channel order from the request.
     * It was captured when this load was queued, but the driver's
     * wanted order is reset on every video reinit (core start/stop),
@@ -180,17 +213,15 @@ static int task_image_thumbnail_setup(nbio_handle_t *nbio, bool partial)
    gfx_surface_image_request(&req, want.rgba,
          (image->flags & IMAGE_FLAG_WANT_HDR) ? GFX_SURFACE_REQ_HDR : 0);
 
+   req.jpeg_thumbnail = true;
    if (!(image->loader = image_loader_new(image->type, &req)))
       return -1;
+   /* Headed for image_texture_scale's cap: where the decoder can, the
+    * rows go straight to that size and the full-size image is never
+    * made (the scale then leaves the result as it is) */
+   image_loader_set_row_sink(image->loader, image->downscale_cap,
+         &image_texture_downscale_sink);
 
-   ptr   = (void*)nbio_xfer_ptr(nbio, &len);
-   avail = len;
-   if (partial)
-   {
-      size_t done = 0, total = 0;
-      nbio_xfer_progress(nbio, &done, &total);
-      avail = done;
-   }
    if (!image_loader_start(image->loader, ptr, len, avail))
    {
       task_image_cleanup(nbio);
@@ -206,7 +237,7 @@ static int task_image_thumbnail_setup(nbio_handle_t *nbio, bool partial)
    image->frame_duration = (unsigned)((1.0 / refresh_rate) * 1000000.0f);
 
    image->flags                   &= ~IMAGE_FLAG_IS_FINISHED;
-   if (!partial)
+   if (!partial || image->art)
       nbio->is_finished            = true;
 
    return 0;
@@ -228,6 +259,11 @@ static int cb_nbio_image_thumbnail(void *data, size_t len)
        * (stalled at the byte frontier when the last bytes landed);
        * the next tick resumes and completes it. */
       image_loader_set_avail(image->loader, (size_t)-1);
+      nbio->is_finished = true;
+      return 0;
+   }
+   if (image->art)
+   {
       nbio->is_finished = true;
       return 0;
    }
@@ -256,7 +292,12 @@ bool task_image_load_handler(retro_task_t *task)
           * (PNG/JPEG), so the decode overlaps the read instead of
           * waiting for the completion callback.  Cheap: two field
           * reads and a header check on the resident bytes. */
-         if (nbio->xfer && !nbio->is_finished)
+         if (image->art && nbio->xfer)
+         {
+            if (task_image_thumbnail_setup(nbio, !nbio->is_finished) < 0)
+               return false;
+         }
+         else if (nbio->xfer && !nbio->is_finished)
          {
             size_t done = 0, total = 0;
             if (     nbio_xfer_progress(nbio, &done, &total) && done > 0
@@ -275,10 +316,8 @@ bool task_image_load_handler(retro_task_t *task)
 
          /* A decoder painting from a prefix walls at the resident
           * frontier: raise it each tick as the read advances.  A no-op
-          * once the read has completed.  WEBP sees the bytes it was
-          * started on and no more; it has no wall. */
-         if (     !nbio->is_finished && nbio->xfer
-               && image->type != IMAGE_TYPE_WEBP)
+          * once the read has completed. */
+         if (!nbio->is_finished && nbio->xfer && !image->art)
          {
             size_t done = 0, total = 0;
             if (nbio_xfer_progress(nbio, &done, &total))
@@ -330,6 +369,15 @@ bool task_image_load_handler(retro_task_t *task)
    }
 
    return true;
+}
+
+size_t task_image_source_size(retro_task_t *task)
+{
+   nbio_handle_t *nbio = task ? (nbio_handle_t*)task->state : NULL;
+   size_t length = 0;
+   if (nbio && nbio->xfer && BIT32_GET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK))
+      data_transfer_ptr(nbio->xfer, &length);
+   return length;
 }
 
 bool task_image_detach_video_stream(retro_task_t *task,
@@ -402,24 +450,32 @@ int task_image_png_probe(retro_task_t *task)
 
 typedef struct
 {
-   char *path;
+   /* The worker consumes the path before publishing its result. */
+   union
+   {
+      const char *path;
+      struct texture_image *img;
+   } data;
    void *ud;
-   struct texture_image *img;
    int png_probe;
 } task_image_set_item_t;
 
 typedef struct
 {
-   task_image_set_item_t *items;
-   retro_task_t *task;
-   task_image_set_cb_t cb;
    uint64_t tag;
+   task_image_set_cb_t cb;
    image_texture_request_t req;
    unsigned n;
    unsigned upscale_threshold;
    unsigned downscale_cap;
    uint8_t flags;
 } task_image_set_t;
+
+/* The items immediately follow the header in the same allocation. */
+static INLINE task_image_set_item_t *task_image_set_items(task_image_set_t *set)
+{
+   return (task_image_set_item_t*)(set + 1);
+}
 
 static bool task_image_set_cancelled(void *ud)
 {
@@ -432,45 +488,77 @@ static bool task_image_set_cancelled(void *ud)
  * decode both stop once the set is cancelled. */
 static void task_image_set_one(unsigned i, void *ud)
 {
-   task_image_set_t      *set  = (task_image_set_t*)ud;
-   task_image_set_item_t *item = &set->items[i];
-   enum image_type_enum type   = image_texture_get_type(item->path);
+   retro_task_t          *task = (retro_task_t*)ud;
+   task_image_set_t      *set  = (task_image_set_t*)task->state;
+   task_image_set_item_t *item = task_image_set_items(set) + i;
+   const char *path            = item->data.path;
+   enum image_type_enum type   = image_texture_get_type(path);
    struct data_transfer *dt;
-   image_loader_t *l;
+   task_image_art_t art;
    const uint8_t *ptr;
    size_t len = 0;
+   bool kept  = false;
+   bool artwork = type == IMAGE_TYPE_NONE && task_image_art_path(path);
 
+   item->data.img  = NULL;
    item->png_probe = -1;
-   if (     type == IMAGE_TYPE_NONE
-         || task_image_set_cancelled(set->task)
-         || !(dt = data_transfer_open_prefix(item->path, 0)))
+   if (     (type == IMAGE_TYPE_NONE && !artwork)
+         || task_image_set_cancelled(task)
+         || !(dt = task_image_transfer_open(path)))
       return;
-   data_transfer_iterate(dt, 0);
-   ptr = data_transfer_ptr(dt, &len);
-   if (     data_transfer_complete(dt) && ptr && len
-         && (l = image_loader_new(type, &set->req)))
+   if (artwork)
    {
-      image_loader_set_abort(l, task_image_set_cancelled, set->task);
-      if (     image_loader_start(l, ptr, len, len)
-            && image_loader_step(l, NULL, 0) == IMAGE_LOADER_DONE
-            && (item->img = (struct texture_image*)malloc(
-                  sizeof(*item->img))))
+      int result = 0;
+      memset(&art, 0, sizeof(art));
+      do
       {
-         if (image_loader_finish(l, item->img))
+         if (task_image_set_cancelled(task)) break;
+         ptr = data_transfer_ptr(dt, &len);
+         result = task_image_art_scan(&art, ptr, len, data_transfer_avail(dt));
+         if (art.skip_to)
          {
-            item->png_probe = image_loader_png_probe(l);
-            image_texture_scale(item->img,
-                  set->upscale_threshold, set->downscale_cap);
+            data_transfer_prefix_inert(dt, art.skip_from, art.skip_to);
+            art.skip_to = 0;
          }
-         else
-         {
-            free(item->img);
-            item->img = NULL;
-         }
+         if (result == 2) continue;
+         if (result != 0 || data_transfer_complete(dt)
+               || data_transfer_failed(dt) || data_transfer_capped(dt)) break;
+         data_transfer_iterate(dt, 65536);
+      } while (true);
+      if (task_image_set_cancelled(task) || result != 1)
+      {
+         task_image_art_free(&art);
+         data_transfer_free(dt);
+         return;
       }
-      image_loader_free(l);
+      ptr = art.payload ? art.payload : data_transfer_ptr(dt, &len) + art.offset;
+      len = art.size;
+      type = art.type;
    }
-   data_transfer_free(dt);
+   else
+   {
+      data_transfer_iterate(dt, 0);
+      ptr = data_transfer_ptr(dt, &len);
+   }
+   if (     (artwork || data_transfer_complete(dt)) && ptr && len
+         && (item->data.img = (struct texture_image*)malloc(sizeof(*item->data.img))))
+   {
+      if (image_texture_load_buffer_sink_probe(dt, &kept, item->data.img,
+               type, ptr, len, &set->req, task_image_set_cancelled,
+               task, &item->png_probe, set->downscale_cap,
+               &image_texture_downscale_sink))
+         image_texture_scale(item->data.img,
+               set->upscale_threshold, set->downscale_cap);
+      else
+      {
+         free(item->data.img);
+         item->data.img = NULL;
+      }
+   }
+   if (artwork)
+      task_image_art_free(&art);
+   if (!kept)
+      data_transfer_free(dt);
 }
 
 /* The worker: the whole set at once, then done. Its decodes run
@@ -486,10 +574,13 @@ static void task_image_set_handler(retro_task_t *task)
    gfx_surface_query_requirements(0, &want);
    gfx_surface_image_request(&set->req, want.rgba,
          (set->flags & IMAGE_FLAG_WANT_HDR) ? GFX_SURFACE_REQ_HDR : 0);
-   set->task                = task;
 
-   image_texture_set_run_ex(set->n, task_image_set_one, set,
+   set->req.jpeg_thumbnail = true;
+   image_texture_set_run_ex(set->n, task_image_set_one, task,
          data_transfer_pool_flush);
+   /* All indices have run and joined, including cancelled items.
+    * Until then cleanup must never interpret a path as an image. */
+   set->flags |= IMAGE_FLAG_IS_FINISHED;
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 }
 
@@ -506,32 +597,36 @@ static void task_image_set_done(retro_task_t *task, void *task_data,
       return;
    for (i = 0; i < set->n; i++)
    {
-      struct texture_image *img = set->items[i].img;
-      set->items[i].img         = NULL;
-      set->cb(img, set->items[i].png_probe, set->items[i].ud);
+      task_image_set_item_t *item = task_image_set_items(set) + i;
+      if (set->flags & IMAGE_FLAG_IS_FINISHED)
+         set->cb(item->data.img, item->png_probe, item->ud);
+      else
+         set->cb(NULL, 0, item->ud);
    }
+   /* Every image now belongs to its callback. Cleanup only needs
+    * to walk the items when retirement skipped delivery. */
+   set->n = 0;
 }
 
-static void task_image_set_free(task_image_set_t *set)
+static void task_image_set_release_images(task_image_set_t *set)
 {
    unsigned i;
-   for (i = 0; i < set->n; i++)
+   unsigned n = (set->flags & IMAGE_FLAG_IS_FINISHED) ? set->n : 0;
+   for (i = 0; i < n; i++)
    {
-      if (set->items[i].img)
+      task_image_set_item_t *item = task_image_set_items(set) + i;
+      if (item->data.img)
       {
-         image_texture_free(set->items[i].img);
-         free(set->items[i].img);
+         image_texture_free(item->data.img);
+         free(item->data.img);
       }
-      free(set->items[i].path);
    }
-   free(set->items);
-   free(set);
 }
 
 static void task_image_set_cleanup(retro_task_t *task)
 {
    if (task && task->state)
-      task_image_set_free((task_image_set_t*)task->state);
+      task_image_set_release_images((task_image_set_t*)task->state);
 }
 
 bool task_push_image_load_set(const char *const *paths,
@@ -542,26 +637,44 @@ bool task_push_image_load_set(const char *const *paths,
    task_image_set_t *set;
    retro_task_t *t;
    unsigned i;
+   size_t count = n;
+   size_t bytes;
+   char *dst = NULL;
+   bool borrow = (load_flags & TASK_IMAGE_LOAD_BORROW_PATHS) != 0;
 
-   if (!paths || !n || !cb)
+   /* Owned strings follow the items and share their lifetime. Borrowed
+    * strings need neither a sizing pass nor storage in the set. */
+   if (!paths || !n || !cb
+         || count > ((size_t)-1 - sizeof(*set)) / sizeof(task_image_set_item_t))
       return false;
-   if (!(set = (task_image_set_t*)calloc(1, sizeof(*set))))
+   bytes = sizeof(*set) + count * sizeof(task_image_set_item_t);
+   if (!borrow)
+      for (i = 0; i < n; i++)
+      {
+         size_t len = paths[i] ? strlen(paths[i]) : 0;
+         if (len >= (size_t)-1 - bytes)
+            return false;
+         bytes += len + 1;
+      }
+   if (!(t = task_init_with_state(bytes)))
       return false;
-   if (!(set->items = (task_image_set_item_t*)calloc(n,
-               sizeof(*set->items))))
-   {
-      free(set);
-      return false;
-   }
+   set = (task_image_set_t*)t->state;
    set->n = n;
+   if (!borrow)
+      dst = (char*)(task_image_set_items(set) + count);
    for (i = 0; i < n; i++)
    {
-      if (!(set->items[i].path = strdup(paths[i] ? paths[i] : "")))
+      task_image_set_item_t *item = task_image_set_items(set) + i;
+      const char *path = paths[i] ? paths[i] : "";
+      if (dst)
       {
-         task_image_set_free(set);
-         return false;
+         size_t len = strlen(path) + 1;
+         memcpy(dst, path, len);
+         path = dst;
+         dst += len;
       }
-      set->items[i].ud = item_uds ? item_uds[i] : NULL;
+      item->data.path = path;
+      item->ud = item_uds ? item_uds[i] : NULL;
    }
    set->cb                = cb;
    set->tag               = tag;
@@ -569,12 +682,6 @@ bool task_push_image_load_set(const char *const *paths,
    set->downscale_cap     = downscale_cap;
    set->flags             = (load_flags & TASK_IMAGE_LOAD_HDR)
       ? IMAGE_FLAG_WANT_HDR : 0;
-   if (!(t = task_init()))
-   {
-      task_image_set_free(set);
-      return false;
-   }
-   t->state    = set;
    t->handler  = task_image_set_handler;
    t->cleanup  = task_image_set_cleanup;
    t->callback = task_image_set_done;
@@ -606,18 +713,36 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
       retro_task_callback_t cb, void *user_data)
 {
    bool supports_rgba = (load_flags & TASK_IMAGE_LOAD_RGBA) ? true : false;
+   enum image_type_enum type = image_texture_get_type(fullpath);
+   bool artwork = type == IMAGE_TYPE_NONE && task_image_art_path(fullpath);
    nbio_handle_t             *nbio   = NULL;
    struct nbio_image_handle   *image = NULL;
-   retro_task_t                   *t = task_init();
+   retro_task_t                   *t;
+   struct task_image_state *state;
+   size_t state_size = sizeof(*state) + (artwork ? sizeof(task_image_art_t) : 0);
+   size_t path_size = 0;
 
-   if (!t)
-      return false;
-
-   if (!(nbio = (nbio_handle_t*)malloc(sizeof(*nbio))))
+   /* Unsupported audio has no artwork loader; do not read its audio payload just
+    * to discover that it is not an image. */
+   if (type == IMAGE_TYPE_NONE && !artwork) return false;
+   if (!(load_flags & TASK_IMAGE_LOAD_BORROW_PATHS))
    {
-      free(t);
-      return false;
+      path_size = strlen(fullpath) + 1;
+      if (path_size > (size_t)-1 - state_size)
+         return false;
    }
+   if (!(t = task_init_with_state(state_size + path_size)))
+      return false;
+   state = (struct task_image_state*)t->state;
+   nbio  = &state->nbio;
+   image = &state->image;
+   if (path_size)
+   {
+      nbio->path = (char*)state + state_size;
+      memcpy(nbio->path, fullpath, path_size);
+   }
+   else
+      nbio->path = (char*)fullpath;
 
    nbio->type          = NBIO_TYPE_NONE;
    nbio->is_finished   = false;
@@ -631,24 +756,11 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
       BIT32_SET(nbio->status_flags, NBIO_FLAG_IMAGE_SUPPORTS_RGBA);
    BIT32_SET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK);
 
-   if (!(image = (struct nbio_image_handle*)malloc(sizeof(*image))))
-   {
-      free(nbio);
-      free(t);
-      return false;
-   }
-
-   nbio->path                        = strdup(fullpath);
-   if (!nbio->path)
-   {
-      free(image);
-      free(nbio);
-      free(t);
-      return false;
-   }
-
-   image->type                       = image_texture_get_type(fullpath);
+   image->type                       = type;
    image->loader                     = NULL;
+   image->art = artwork ? (task_image_art_t*)(state + 1) : NULL;
+   if (image->art)
+      memset(image->art, 0, sizeof(*image->art));
    image->frame_duration             = 0;
    image->upscale_threshold          = upscale_threshold;
    image->downscale_cap              = downscale_cap;
@@ -681,14 +793,21 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
       case IMAGE_TYPE_MP4:
          nbio->type = NBIO_TYPE_MP4;
          break;
+      case IMAGE_TYPE_GIF:
+         nbio->type = NBIO_TYPE_GIF;
+         break;
       default:
          nbio->type = NBIO_TYPE_NONE;
          break;
    }
 
+   if (image->art)
+   {
+      nbio->type = NBIO_TYPE_IMAGE_ART;
+      BIT32_SET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK);
+   }
    nbio->data          = (struct nbio_image_handle*)image;
 
-   t->state           = nbio;
    t->handler         = task_file_load_handler;
    t->cleanup         = task_image_load_free;
    t->callback        = cb;

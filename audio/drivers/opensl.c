@@ -23,7 +23,6 @@
 
 #include <retro_atomic.h>
 #include <retro_math.h>
-#include <retro_timers.h>
 #include <rthreads/retro_eventcount.h>
 
 #include "../audio_driver.h"
@@ -35,7 +34,26 @@
  * block finishes - so the value only decides how long a device that
  * has stopped consuming takes to be noticed.  Matches the flat
  * bail-out timeouts in sdl2_audio.c and wasapi.c. */
+#ifndef OPENSL_STALL_TIMEOUT_US
 #define OPENSL_STALL_TIMEOUT_US 256000
+#endif
+
+/* Audio the core may hand a restarted player that plays none of it
+ * before the player is taken for lost: a slow output coming back
+ * (Bluetooth, an HDMI resync) plays within it. Counted in the frames
+ * handed over, so no clock is read. */
+#define OPENSL_LOST_MS     1000
+/* Players opened in turn for one lost track before the driver gives
+ * up until the next stop and start. */
+#define OPENSL_REOPEN_MAX  3
+
+#define SL_FLAG_WAS_STOPPED (1u << 0)
+#define SL_FLAG_RESTARTED   (1u << 1)
+#define SL_FLAG_REOPENED    (1u << 2)
+#define SL_FLAG_LOST        (1u << 3)
+#define SL_FLAG_STALLED     (1u << 4)
+
+#define SL_BLOCK(sl, i) ((sl)->buffer_chunk + (size_t)(i) * (sl)->buf_size)
 
 /* Helper macros, COM-style. */
 #define SLObjectItf_Realize(a, ...) ((*(a))->Realize(a, __VA_ARGS__))
@@ -50,8 +68,9 @@
 
 typedef struct sl
 {
-   uint8_t **buffer;
+   /* The blocks, one arena: block i at i * buf_size. */
    uint8_t *buffer_chunk;
+   retro_atomic_int_t *reinit_request;
 
    SLObjectItf engine_object;
    SLEngineItf engine;
@@ -75,6 +94,11 @@ typedef struct sl
    unsigned channels;
    bool nonblock;
    bool is_paused;
+   unsigned flags;
+   size_t consumed_at_start;
+   size_t stall_mark;
+   size_t dropped;
+   size_t lost_bytes;
 } sl_t;
 
 /* What the callback reaches.  Android dispatches into a player after
@@ -112,6 +136,9 @@ typedef struct sl_shared
     * play next and goes quiet until the writer enqueues again. */
    retro_atomic_size_t underruns;
    unsigned frames_per_block;
+   /* Players opened for a lost track since one last played; kept
+    * across the free and init that open them. */
+   unsigned reopens;
    bool park_ready;
 } sl_shared_t;
 
@@ -178,32 +205,16 @@ static void sl_free(void *data)
     * mutex, freed by our Destroy while its callback thread was still
     * in flight.  The spec makes Destroy synchronize with callbacks,
     * but Android's implementation has raced that when torn down from
-    * PLAYING with buffers still queued.  So: stop, clear the queue,
-    * and confirm the STOPPED transition (bounded - GetPlayState is
-    * cheap and the transition is normally immediate) before any
-    * Destroy, so the AudioTrack thread has nothing left to run when
-    * the objects go. */
+    * PLAYING with buffers still queued.  So: stop and clear the queue
+    * before any Destroy.  libwilhelm stores the STOPPED state before
+    * SetPlayState returns, so there is no transition to wait out; a
+    * dispatch still in flight past Destroy finds the live gate above
+    * closed and the shared state it touches never freed. */
    if (sl->player)
    {
       SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_STOPPED);
       if (sl->buffer_queue)
          (*sl->buffer_queue)->Clear(sl->buffer_queue);
-      {
-         /* A foreign API's state transition has nothing to park on,
-          * so this one confirmation loop polls - iteration-bounded,
-          * cold path, once per session.  Normally the very first
-          * read already says STOPPED. */
-         int i;
-         SLuint32 state = SL_PLAYSTATE_PLAYING;
-         for (i = 0; i < 50; i++)
-         {
-            if (   SLPlayItf_GetPlayState(sl->player, &state)
-                     != SL_RESULT_SUCCESS
-                || state == SL_PLAYSTATE_STOPPED)
-               break;
-            retro_sleep(1);
-         }
-      }
    }
 
    if (sl->buffer_queue_object)
@@ -217,7 +228,6 @@ static void sl_free(void *data)
 
    /* sl_shared.park is not freed here: the callback that outlives the
     * player notifies it. It is initialized once and reused. */
-   free(sl->buffer);
    free(sl->buffer_chunk);
    free(sl);
 }
@@ -245,6 +255,10 @@ static void *sl_init(const char *device, unsigned rate, unsigned latency,
    (void)device;
    if (!sl)
       goto error;
+
+   sl->reinit_request = &audio_state_get_ptr()->reinit_request;
+   if (sl_shared.reopens)
+      sl->flags |= SL_FLAG_REOPENED;
 
    /* calloc zero-fill is not a portable initializer for an atomic -
     * initialize it explicitly before anything can touch it. */
@@ -404,18 +418,12 @@ static void *sl_init(const char *device, unsigned rate, unsigned latency,
    GOTO_IF_FAIL(SLObjectItf_Realize(sl->buffer_queue_object, SL_BOOLEAN_FALSE));
 
    sl->buf_size               = frames_per_block * frame_size;
+   sl->lost_bytes             = (size_t)rate * OPENSL_LOST_MS / 1000 * frame_size;
    sl_shared.frames_per_block = frames_per_block;
-
-   sl->buffer       = (uint8_t**)calloc(sizeof(uint8_t*), sl->buf_count);
-   if (!sl->buffer)
-      goto error;
 
    sl->buffer_chunk = (uint8_t*)calloc(sl->buf_count, sl->buf_size);
    if (!sl->buffer_chunk)
       goto error;
-
-   for (i = 0; i < sl->buf_count; i++)
-      sl->buffer[i] = sl->buffer_chunk + i * sl->buf_size;
 
    RARCH_LOG("[OpenSL] Setting audio latency: Block size = %u, Blocks = %u, Total = %u...\n",
          sl->buf_size, sl->buf_count, sl->buf_size * sl->buf_count);
@@ -437,7 +445,7 @@ static void *sl_init(const char *device, unsigned rate, unsigned latency,
    sl->buffer_index       = 0;
 
    for (i = 0; i < sl->buf_count; i++)
-      (*sl->buffer_queue)->Enqueue(sl->buffer_queue, sl->buffer[i], sl->buf_size);
+      (*sl->buffer_queue)->Enqueue(sl->buffer_queue, SL_BLOCK(sl, i), sl->buf_size);
 
    GOTO_IF_FAIL(SLObjectItf_GetInterface(sl->buffer_queue_object, SL_IID_PLAY, &sl->player));
    GOTO_IF_FAIL(SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_PLAYING));
@@ -455,6 +463,8 @@ static bool sl_stop(void *data)
    sl_t      *sl = (sl_t*)data;
    sl->is_paused = (SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_STOPPED)
          == SL_RESULT_SUCCESS) ? true : false;
+   if (sl->is_paused)
+      sl->flags |= SL_FLAG_WAS_STOPPED;
 
    return sl->is_paused ? true : false;
 }
@@ -479,6 +489,15 @@ static bool sl_start(void *data, bool is_shutdown)
    sl_t      *sl = (sl_t*)data;
    sl->is_paused = (SLPlayItf_SetPlayState(sl->player, SL_PLAYSTATE_PLAYING)
          == SL_RESULT_SUCCESS) ? false : true;
+   if (sl->flags & SL_FLAG_WAS_STOPPED)
+   {
+      sl->flags        |= SL_FLAG_RESTARTED;
+      sl_shared.reopens = 0;
+   }
+   else
+      sl->flags        &= ~SL_FLAG_RESTARTED;
+   sl->flags            &= ~(SL_FLAG_WAS_STOPPED | SL_FLAG_STALLED);
+   sl->consumed_at_start = retro_atomic_load_acquire_size(&sl_shared.consumed);
    return sl->is_paused ? false : true;
 }
 
@@ -488,7 +507,7 @@ static bool sl_start(void *data, bool is_shutdown)
 static bool sl_enqueue(sl_t *sl)
 {
    SLresult res = (*sl->buffer_queue)->Enqueue(sl->buffer_queue,
-         sl->buffer[sl->buffer_index], sl->buf_size);
+         SL_BLOCK(sl, sl->buffer_index), sl->buf_size);
    if (res != SL_RESULT_SUCCESS)
    {
       RARCH_ERR("[OpenSL] Failed to write. Error: 0x%x.\n", (unsigned)res);
@@ -499,11 +518,74 @@ static bool sl_enqueue(sl_t *sl)
    return true;
 }
 
+/* A whole queue played: the track came back, as blocks still in
+ * flight at the stop cannot add up to that much. */
+static bool sl_disarm_if_played(sl_t *sl, size_t played)
+{
+   size_t base = (sl->flags & SL_FLAG_RESTARTED) ? sl->consumed_at_start : 0;
+   if (played - base < (size_t)sl->buf_count * sl_shared.frames_per_block)
+      return false;
+   sl->flags        &= ~(SL_FLAG_RESTARTED | SL_FLAG_REOPENED);
+   sl_shared.reopens = 0;
+   return true;
+}
+
+/* The watchdog ran out: nothing waits on the device again until it
+ * plays, so a device gone quiet holds no thread up. */
+static void sl_stalled(sl_t *sl)
+{
+   sl->flags     |= SL_FLAG_STALLED;
+   sl->stall_mark = retro_atomic_load_acquire_size(&sl_shared.consumed);
+   sl->dropped    = 0;
+}
+
+static bool sl_still_stalled(sl_t *sl)
+{
+   if (!(sl->flags & SL_FLAG_STALLED))
+      return false;
+   if (retro_atomic_load_acquire_size(&sl_shared.consumed) == sl->stall_mark)
+      return true;
+   sl->flags &= ~SL_FLAG_STALLED;
+   return false;
+}
+
+/* Restarted after a stop and still taking nothing: Android can bring
+ * the track back paused behind the player (sleep and wake over HDMI),
+ * where no play state reaches it. Only a new player plays, so the
+ * frontend is asked to open one, as for an AAudio disconnect. */
+static void sl_drop(sl_t *sl, size_t len)
+{
+   if (     sl->is_paused
+         || !(sl->flags & (SL_FLAG_RESTARTED | SL_FLAG_REOPENED))
+         || sl_disarm_if_played(sl, sl->stall_mark))
+      return;
+   sl->dropped += len;
+   if (     sl->dropped < sl->lost_bytes
+         || sl_shared.reopens >= OPENSL_REOPEN_MAX)
+      return;
+   sl_shared.reopens++;
+   sl->flags |= SL_FLAG_LOST;
+   retro_atomic_store_release_int(sl->reinit_request, 1);
+}
+
 static ssize_t sl_write(void *data, const void *s, size_t len)
 {
    size_t _len = 0;
    sl_t           *sl = (sl_t*)data;
    const uint8_t *buf = (const uint8_t*)s;
+
+   /* A lost or stalled player takes everything, waiting on nothing,
+    * until it is replaced or plays again. */
+   if (sl->flags & SL_FLAG_LOST)
+      return (ssize_t)len;
+   if (sl_still_stalled(sl))
+   {
+      sl_drop(sl, len);
+      return (ssize_t)len;
+   }
+   if (sl->flags & (SL_FLAG_RESTARTED | SL_FLAG_REOPENED))
+      sl_disarm_if_played(sl,
+            retro_atomic_load_acquire_size(&sl_shared.consumed));
 
    while (len)
    {
@@ -539,6 +621,7 @@ static ssize_t sl_write(void *data, const void *s, size_t len)
             if (!retro_eventcount_commit_wait_timeout(&sl_shared.park, key,
                      OPENSL_STALL_TIMEOUT_US))
             {
+               sl_stalled(sl);
                stalled = true;
                break;
             }
@@ -555,7 +638,7 @@ static ssize_t sl_write(void *data, const void *s, size_t len)
 
       if (avail_write)
       {
-         memcpy(sl->buffer[sl->buffer_index] + sl->buffer_ptr, buf, avail_write);
+         memcpy(SL_BLOCK(sl, sl->buffer_index) + sl->buffer_ptr, buf, avail_write);
          sl->buffer_ptr += avail_write;
          buf            += avail_write;
          len            -= avail_write;
@@ -582,8 +665,12 @@ static size_t sl_write_begin(void *data, size_t len, void **region)
    sl_t  *sl = (sl_t*)data;
    size_t free_blocks, span;
    *region = NULL;
-   if (!sl || !sl->buffer_chunk)
+   if (     !sl || !sl->buffer_chunk || (sl->flags & SL_FLAG_LOST)
+         || sl_still_stalled(sl))
       return 0;
+   if (sl->flags & (SL_FLAG_RESTARTED | SL_FLAG_REOPENED))
+      sl_disarm_if_played(sl,
+            retro_atomic_load_acquire_size(&sl_shared.consumed));
    free_blocks = sl->buf_count
       - (size_t)retro_atomic_load_acquire_int(&sl_shared.buffered_blocks);
    if (!free_blocks)
@@ -597,7 +684,7 @@ static size_t sl_write_begin(void *data, size_t len, void **region)
       span = len;
    if (!span)
       return 0;
-   *region = sl->buffer[sl->buffer_index] + sl->buffer_ptr;
+   *region = SL_BLOCK(sl, sl->buffer_index) + sl->buffer_ptr;
    return span;
 }
 
@@ -626,6 +713,8 @@ static size_t sl_wait_writable(void *data, size_t len)
 
    if (len > total / 2)
       len = total / 2;
+   if ((sl->flags & SL_FLAG_LOST) || sl_still_stalled(sl))
+      return len;
 
    for (;;)
    {
@@ -658,7 +747,10 @@ static size_t sl_wait_writable(void *data, size_t len)
          }
          if (!retro_eventcount_commit_wait_timeout(&sl_shared.park, key,
                   OPENSL_STALL_TIMEOUT_US))
+         {
+            sl_stalled(sl);
             return 0;
+         }
       }
    }
 }
@@ -726,3 +818,232 @@ audio_driver_t audio_opensl = {
    sl_write_begin,
    sl_write_end
 };
+
+#if defined(HAVE_MICROPHONE) && defined(ANDROID)
+#include "../microphone_driver.h"
+#include "../common/android_audio.h"
+
+#define SL_MIC_SLOTS 4
+
+typedef struct sl_mic
+{
+   SLObjectItf engine;
+   SLObjectItf recorder;
+   SLRecordItf record;
+   SLAndroidSimpleBufferQueueItf queue;
+   size_t block;
+   size_t offset;
+   unsigned first;
+   int submitted[SL_MIC_SLOTS];
+   retro_atomic_int_t take; /* Odd while recording. */
+   retro_atomic_int_t failed;
+} sl_mic_t;
+
+/* A late completion only wakes a reader. Queue ownership is determined
+ * from the live recorder's GetState, never from a callback count. */
+static retro_eventcount_t sl_mic_park;
+static bool sl_mic_park_ready;
+
+static void sl_mic_callback(SLAndroidSimpleBufferQueueItf queue, void *ctx)
+{
+   retro_eventcount_notify(&sl_mic_park);
+}
+
+static void *sl_mic_init(void)
+{
+   if (!sl_mic_park_ready)
+      sl_mic_park_ready = retro_eventcount_init(&sl_mic_park);
+   return sl_mic_park_ready ? &microphone_opensl : NULL;
+}
+
+static void sl_mic_free(void *ctx) {}
+
+static void sl_mic_close(void *ctx, void *handle)
+{
+   sl_mic_t *m = (sl_mic_t*)handle;
+   if (!m)
+      return;
+   if (m->record)
+      (*m->record)->SetRecordState(m->record, SL_RECORDSTATE_STOPPED);
+   if (m->queue)
+      (*m->queue)->Clear(m->queue);
+   if (m->recorder)
+      SLObjectItf_Destroy(m->recorder);
+   if (m->engine)
+      SLObjectItf_Destroy(m->engine);
+   free(m);
+}
+
+static unsigned char *sl_mic_slot(sl_mic_t *m, unsigned i)
+{
+   return (unsigned char*)(m + 1) + i * m->block;
+}
+
+static void *sl_mic_open(void *ctx, const char *device, unsigned rate,
+      unsigned latency, unsigned *new_rate)
+{
+   SLEngineItf engine;
+   const SLInterfaceID iid = SL_IID_ANDROIDSIMPLEBUFFERQUEUE;
+   const SLboolean required = SL_BOOLEAN_TRUE;
+   SLDataLocator_IODevice input = { SL_DATALOCATOR_IODEVICE,
+      SL_IODEVICE_AUDIOINPUT, SL_DEFAULTDEVICEID_AUDIOINPUT, NULL };
+   SLDataLocator_AndroidSimpleBufferQueue queue = {
+      SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, SL_MIC_SLOTS };
+   SLDataFormat_PCM format = { SL_DATAFORMAT_PCM, 1, 0,
+      SL_PCMSAMPLEFORMAT_FIXED_16, SL_PCMSAMPLEFORMAT_FIXED_16,
+      SL_SPEAKER_FRONT_CENTER, SL_BYTEORDER_LITTLEENDIAN };
+   SLDataSource src = { &input, NULL };
+   SLDataSink sink = { &queue, &format };
+   sl_mic_t *m;
+   unsigned i;
+   size_t frames;
+   if (!ctx || !new_rate || !rate || rate > 192000 ||
+         (device && *device && strcmp(device, "default")) ||
+         !frontend_android_microphone_permission())
+      return NULL;
+   frames = MAX((size_t)1, (size_t)rate * MIN(latency ? latency : 32, 256u)
+         / (1000 * SL_MIC_SLOTS));
+   m = (sl_mic_t*)calloc(1, sizeof(*m) + SL_MIC_SLOTS * frames * sizeof(int16_t));
+   if (!m)
+      return NULL;
+   m->block = frames * sizeof(int16_t);
+   retro_atomic_int_init(&m->take, 0);
+   retro_atomic_int_init(&m->failed, 0);
+   format.samplesPerSec = rate * 1000;
+   if (slCreateEngine(&m->engine, 0, NULL, 0, NULL, NULL) != SL_RESULT_SUCCESS ||
+         SLObjectItf_Realize(m->engine, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+         SLObjectItf_GetInterface(m->engine, SL_IID_ENGINE, &engine) != SL_RESULT_SUCCESS ||
+         (*engine)->CreateAudioRecorder(engine, &m->recorder, &src, &sink, 1,
+               &iid, &required) != SL_RESULT_SUCCESS ||
+         SLObjectItf_Realize(m->recorder, SL_BOOLEAN_FALSE) != SL_RESULT_SUCCESS ||
+         SLObjectItf_GetInterface(m->recorder, SL_IID_RECORD, &m->record) != SL_RESULT_SUCCESS ||
+         SLObjectItf_GetInterface(m->recorder, iid, &m->queue) != SL_RESULT_SUCCESS ||
+         (*m->queue)->RegisterCallback(m->queue, sl_mic_callback, NULL) != SL_RESULT_SUCCESS)
+      goto error;
+   for (i = 0; i < SL_MIC_SLOTS; i++)
+   {
+      m->submitted[i] = 1;
+      if ((*m->queue)->Enqueue(m->queue, sl_mic_slot(m, i), m->block) != SL_RESULT_SUCCESS)
+         goto error;
+   }
+   *new_rate = rate;
+   return m;
+error:
+   sl_mic_close(ctx, m);
+   return NULL;
+}
+
+static bool sl_mic_alive(const void *ctx, const void *handle)
+{
+   const sl_mic_t *m = (const sl_mic_t*)handle;
+   return m && (retro_atomic_load_acquire_int(&m->take) & 1) &&
+         !retro_atomic_load_acquire_int(&m->failed);
+}
+
+static bool sl_mic_state(void *handle, bool active)
+{
+   sl_mic_t *m = (sl_mic_t*)handle;
+   int take;
+   if (!m || retro_atomic_load_acquire_int(&m->failed))
+      return false;
+   take = retro_atomic_load_acquire_int(&m->take);
+   if ((bool)(take & 1) == active)
+      return true;
+   if ((*m->record)->SetRecordState(m->record,
+            active ? SL_RECORDSTATE_RECORDING : SL_RECORDSTATE_STOPPED) != SL_RESULT_SUCCESS)
+      return false;
+   retro_atomic_store_release_int(&m->take, (take + 1u) & INT_MAX);
+   retro_eventcount_notify(&sl_mic_park);
+   return true;
+}
+
+static bool sl_mic_start(void *ctx, void *handle) { return sl_mic_state(handle, true); }
+static bool sl_mic_stop(void *ctx, void *handle) { return sl_mic_state(handle, false); }
+
+/* Reader owns first and offset. A completed slot stays out of the
+ * device queue through the final release, even if control restarts. */
+static void sl_mic_release(void *handle, size_t len)
+{
+   sl_mic_t *m = (sl_mic_t*)handle;
+   unsigned i = m->first;
+   m->offset += len;
+   if (m->offset != m->block)
+      return;
+   m->submitted[i] = retro_atomic_load_acquire_int(&m->take);
+   if ((*m->queue)->Enqueue(m->queue, sl_mic_slot(m, i), m->block) != SL_RESULT_SUCCESS)
+      retro_atomic_store_release_int(&m->failed, 1);
+   m->first = (i + 1) % SL_MIC_SLOTS;
+   m->offset = 0;
+}
+
+static size_t sl_mic_available(sl_mic_t *m)
+{
+   SLAndroidSimpleBufferQueueState state;
+   unsigned ready;
+   int take = retro_atomic_load_acquire_int(&m->take);
+   if (!(take & 1) || retro_atomic_load_acquire_int(&m->failed) ||
+         (*m->queue)->GetState(m->queue, &state) != SL_RESULT_SUCCESS ||
+         state.count > SL_MIC_SLOTS)
+      return 0;
+   ready = SL_MIC_SLOTS - state.count;
+   while (ready && m->submitted[m->first] != take)
+   {
+      sl_mic_release(m, m->block - m->offset);
+      ready--;
+   }
+   return ready ? m->block - m->offset : 0;
+}
+
+static const void *sl_mic_borrow(void *handle, size_t *len)
+{
+   sl_mic_t *m = (sl_mic_t*)handle;
+   size_t avail = m ? sl_mic_available(m) : 0;
+   *len = MIN(*len, avail) & ~(sizeof(int16_t) - 1);
+   return *len ?
+         sl_mic_slot(m, m->first) + m->offset : NULL;
+}
+
+static size_t sl_mic_wait(void *ctx, void *handle, size_t len)
+{
+   sl_mic_t *m = (sl_mic_t*)handle;
+   size_t avail;
+   if (!m)
+      return 0;
+   avail = sl_mic_available(m);
+   if (!avail && sl_mic_alive(ctx, m))
+   {
+      int key = retro_eventcount_prepare_wait(&sl_mic_park);
+      avail = sl_mic_available(m);
+      if (avail || !sl_mic_alive(ctx, m))
+         retro_eventcount_cancel_wait(&sl_mic_park);
+      else
+      {
+         retro_eventcount_commit_wait_timeout(&sl_mic_park, key, 10000);
+         avail = sl_mic_available(m);
+      }
+   }
+   return avail;
+}
+
+static int sl_mic_read(void *ctx, void *handle, void *dst, size_t len)
+{
+   sl_mic_t *m = (sl_mic_t*)handle;
+   size_t avail;
+   if (!m || !dst)
+      return -1;
+   avail = sl_mic_available(m);
+   len = MIN(len, avail) & ~(size_t)1;
+   if (len)
+   {
+      memcpy(dst, sl_mic_slot(m, m->first) + m->offset, len);
+      sl_mic_release(m, len);
+   }
+   return (int)len;
+}
+
+microphone_driver_t microphone_opensl = {
+   sl_mic_init, sl_mic_free, sl_mic_read, "opensl", NULL, NULL,
+   sl_mic_open, sl_mic_close, sl_mic_alive, sl_mic_start, sl_mic_stop,
+   NULL, sl_mic_wait, NULL, sl_mic_release, true, sl_mic_borrow
+};
+#endif

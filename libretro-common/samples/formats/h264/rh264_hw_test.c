@@ -17,7 +17,11 @@
  * own: every sample's presentation time is in the MP4, so the shown
  * pictures' times must rise and every sample must be shown - which the
  * software decoder of the same stream must do as well, picture for
- * picture. Streams from x264 cover CAVLC and CABAC, B-pyramids
+ * picture. Each sample is tagged with its index (rh264_video_set_tag),
+ * and the tag each picture comes out with must name a sample of its
+ * own: presentation times rising, every sample named once - on both
+ * paths, which hand pictures out in another order than they went in.
+ * Streams from x264 cover CAVLC and CABAC, B-pyramids
  * (adaptive reference marking), several references, weighted
  * prediction, slices, open GOPs and cropping; with catch-up on, the
  * non-reference pictures are passed over on both paths alike. An
@@ -98,6 +102,7 @@ typedef struct
    int fn[FAKE_SLOTS], poc0[FAKE_SLOTS], poc1[FAKE_SLOTS];
    int sample[FAKE_SLOTS];    /* decode index of its picture          */
    int ndecoded;
+   int idr_pic_id;
    int errors;
    char first_error[160];
    /* the shown pictures' decode indices, in order */
@@ -207,6 +212,7 @@ static int fake_decode(void *dec, const rh264_hw_pic_t *pic)
    fake.poc0[pic->slot]    = pic->poc[0];
    fake.poc1[pic->slot]    = pic->poc[1];
    fake.sample[pic->slot]  = cur_sample;
+   if (pic->idr) fake.idr_pic_id = pic->idr_pic_id;
    fake.ndecoded++;
    return 0;
 }
@@ -280,7 +286,24 @@ typedef struct
    int failed;                  /* a decode or drain refused            */
    int order[MAX_SAMPLES];      /* hw: decode index of each shown       */
    int materialized;
+   int tags_bad;                /* a tag named no sample, out of order, or twice */
+   int64_t tag_pts;             /* the last tag's sample's time         */
+   uint8_t tagged[MAX_SAMPLES]; /* samples a shown picture's tag named  */
 } result_t;
+
+/* The picture just handed out names its own sample. */
+static void tag_shown(rh264_video *v, result_t *res)
+{
+   uint64_t k = rh264_video_tag(v);
+   if (     k >= (uint64_t)res->n || k >= MAX_SAMPLES || res->tagged[k]
+         || (res->shown && res->pts[k] <= res->tag_pts))
+   {
+      res->tags_bad++;
+      return;
+   }
+   res->tagged[k] = 1;
+   res->tag_pts   = res->pts[k];
+}
 
 static int deferred_output(rh264_video *v, result_t *res)
 {
@@ -379,6 +402,7 @@ static int decode(const char *mp4, int hw, int skip_lo, int skip_hi,
       if (res->n < MAX_SAMPLES)
          res->pts[res->n] = pkt.timestamp;
       cur_sample = res->n;
+      rh264_video_set_tag(v, (uint64_t)res->n);
       rh264_video_set_skip_nonref(v,
             res->n >= skip_lo && res->n < skip_hi);
       {
@@ -401,6 +425,7 @@ static int decode(const char *mp4, int hw, int skip_lo, int skip_hi,
       {
          if (hw >= 3 && deferred_output(v, res) != 0)
          { res->failed = 1; break; }
+         tag_shown(v, res);
          res->shown++;
       }
    }
@@ -413,6 +438,7 @@ static int decode(const char *mp4, int hw, int skip_lo, int skip_hi,
          break;
       if (hw >= 3 && deferred_output(v, res) != 0)
       { res->failed = 1; break; }
+      tag_shown(v, res);
       res->shown++;
    }
    if (hw >= 2)
@@ -518,6 +544,8 @@ static void hw_case(const char *name, const char *src, int frames,
    decode(mp4, 1, -1, -1, 1, &hw);
    snprintf(label, sizeof(label), "%s: software shows every sample", name);
    check(label, !sw.failed && sw.shown == sw.n && sw.n == frames);
+   snprintf(label, sizeof(label), "%s: each picture's tag names its sample", name);
+   check(label, !sw.tags_bad && !hw.tags_bad);
    snprintf(label, sizeof(label), "%s: %s", name,
          expect_hw ? "decodes on the backend" : "stays in software");
    check(label, hw.hw == expect_hw);
@@ -568,6 +596,37 @@ static void hw_case(const char *name, const char *src, int frames,
    }
 }
 
+/* A 16x16 Baseline I_PCM picture. A 16-bit frame_num followed by
+ * idr_pic_id 65535 puts 00 00 03 00 inside the slice header. */
+static void escaped_header_case(void)
+{
+   static const uint8_t avcc[] = {
+      1, 66, 0, 10, 0xff, 0xe1, 0, 7, 0x67, 66, 0, 10, 0x8d, 0xd3, 0xc8,
+      1, 0, 4, 0x68, 0xce, 0x38, 0x80
+   };
+   static const uint8_t header[] = {
+      0x65, 0xb8, 0, 0, 3, 0, 4, 0, 0, 8, 0x68
+   };
+   uint8_t packet[4 + sizeof(header) + 384 + 1];
+   unsigned len = sizeof(packet) - 4;
+   rh264_video *v = rh264_video_open();
+   int ok = 0;
+   packet[0] = packet[1] = 0;
+   packet[2] = (uint8_t)(len >> 8);
+   packet[3] = (uint8_t)len;
+   memcpy(packet + 4, header, sizeof(header));
+   memset(packet + 4 + sizeof(header), 0x80, 385);
+   memset(&fake, 0, sizeof(fake));
+   if (v && rh264_video_set_extradata(v, avcc, sizeof(avcc)) == 0 &&
+       rh264_video_set_hw(v, 1) && rh264_video_decode(v, packet, sizeof(packet)) >= 0)
+   {
+      rh264_video_drain(v);
+      ok = fake.ndecoded == 1 && fake.idr_pic_id == 65535 && !fake.errors;
+   }
+   check("escaped IDR header preserves idr_pic_id at backend submission", ok);
+   if (v) rh264_video_close(v);
+}
+
 int main(void)
 {
    result_t r;
@@ -583,6 +642,7 @@ int main(void)
       return 2;
    rh264_set_hw_backend(&fake_ops);
 
+   escaped_header_case();
    hw_case("baseline", "testsrc2=s=176x144:r=25", 40,
          "-profile:v baseline -preset medium -g 12", 1);
    hw_case("main_bpyr", "testsrc2=s=176x144:r=25", 60,

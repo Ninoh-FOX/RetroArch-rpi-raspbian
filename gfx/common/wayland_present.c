@@ -21,6 +21,7 @@
 #include <poll.h>
 
 #include <features/features_cpu.h>
+#include <retro_miscellaneous.h>
 
 #include "wayland_present.h"
 #include "wayland/presentation-time.h"
@@ -34,12 +35,6 @@
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #endif
-
-typedef struct wl_present_feedback
-{
-   struct wp_presentation_feedback *feedback;
-   struct wl_list                   link;
-} wl_present_feedback_t;
 
 static void wl_present_clock_id(void *data,
       struct wp_presentation *presentation, uint32_t clock_id)
@@ -57,6 +52,16 @@ static const struct wp_presentation_listener wl_present_listener = {
    wl_present_clock_id,
 };
 
+static void wl_present_release(wl_present_feedback_t *fb)
+{
+   wl_list_remove(&fb->link);
+   wp_presentation_feedback_destroy(fb->feedback);
+   if (fb->overflow)
+      free(fb);
+   else
+      fb->feedback = NULL;
+}
+
 static void wl_present_remove(wl_present_t *present,
       struct wp_presentation_feedback *feedback)
 {
@@ -65,9 +70,7 @@ static void wl_present_remove(wl_present_t *present,
    {
       if (fb->feedback == feedback)
       {
-         wl_list_remove(&fb->link);
-         wp_presentation_feedback_destroy(fb->feedback);
-         free(fb);
+         wl_present_release(fb);
          return;
       }
    }
@@ -91,6 +94,8 @@ static void wl_present_feedback_presented(void *data,
    present->last_ust         = sec * 1000000000ULL + (uint64_t)tv_nsec;
    present->refresh_interval = (uint64_t)refresh;
    present->presented        = true;
+   present->tearing          =
+      !(flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
 }
 
 static void wl_present_feedback_discarded(void *data,
@@ -121,15 +126,26 @@ void wl_present_bind(wl_present_t *present, struct wl_display *dpy,
 
 void wl_present_request(wl_present_t *present, struct wl_surface *surface)
 {
-   wl_present_feedback_t *fb = (wl_present_feedback_t*)calloc(1, sizeof(*fb));
+   wl_present_feedback_t *fb = NULL;
+   unsigned i;
+   for (i = 0; i < ARRAY_SIZE(present->feedback_slots); i++)
+      if (!present->feedback_slots[i].feedback)
+      {
+         fb = &present->feedback_slots[i];
+         break;
+      }
    if (!fb)
-      return;
-
+   {
+      if (!(fb = (wl_present_feedback_t*)malloc(sizeof(*fb))))
+         return;
+      fb->overflow = true;
+   }
    if (!(fb->feedback = wp_presentation_feedback(present->presentation,
                surface)))
    {
       RARCH_ERR("[Wayland] Failed to create feedback object.\n");
-      free(fb);
+      if (fb->overflow)
+         free(fb);
       return;
    }
 
@@ -191,11 +207,7 @@ void wl_present_destroy(wl_present_t *present)
    {
       wl_present_feedback_t *fb, *tmp;
       wl_list_for_each_safe(fb, tmp, &present->feedbacks, link)
-      {
-         wl_list_remove(&fb->link);
-         wp_presentation_feedback_destroy(fb->feedback);
-         free(fb);
-      }
+         wl_present_release(fb);
       wp_presentation_destroy(present->presentation);
    }
    if (present->queue)
@@ -236,23 +248,25 @@ void wl_frame_request(wl_frame_t *frame, struct wl_display *dpy,
 }
 
 bool wl_frame_wait(wl_frame_t *frame, struct wl_display *dpy,
-      retro_time_t deadline)
+      retro_time_t timeout_us)
 {
    struct pollfd pfd;
+   cpu_features_bound_t bound;
    pfd.fd     = wl_display_get_fd(dpy);
    pfd.events = POLLIN;
+   cpu_features_bound_begin(&bound, timeout_us);
 
    while (frame->cb)
    {
-      retro_time_t now = cpu_features_get_time_usec();
-      if (now >= deadline)
+      retro_time_t left = cpu_features_bound_left(&bound);
+      if (left <= 0)
          break;
       if (wl_display_dispatch_queue_pending(dpy, frame->queue) != 0)
          continue;
       if (wl_display_prepare_read_queue(dpy, frame->queue) == -1)
          continue;
       pfd.revents = 0;
-      if (poll(&pfd, 1, (int)((deadline - now) / 1000)) <= 0)
+      if (poll(&pfd, 1, (int)((left + 999) / 1000)) <= 0)
       {
          wl_display_cancel_read(dpy);
          break;

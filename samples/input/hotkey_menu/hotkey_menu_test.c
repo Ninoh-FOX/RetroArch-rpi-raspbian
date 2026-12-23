@@ -7,6 +7,8 @@
 #define INPUT_CONFIG_BIND(port, i) (&input_config_binds[0][i])
 #define input_state_wrap(input, data, pad, info, binds, blocked, port, device, idx, id) \
    source_down(device, id)
+/* pressed on the port's own controller: no sharer's binds are read */
+#define input_share_uses_enable(b, pressed, i) (abort(), false)
 
 static retro_keybind_set binds;
 struct retro_keybind *input_config_binds[MAX_USERS] = { binds };
@@ -49,7 +51,23 @@ static int32_t source_down(unsigned device, unsigned id)
    return 0;
 }
 
+/* The port's kept key report: no input driver is up here, so the
+ * global key read below is the one taken */
+typedef struct { uint32_t key_down[(RETROK_LAST + 31) / 32]; } input_port_keys_t;
+static input_port_keys_t port_keys;
+#define input_port_keys_get(input, data, port) (&port_keys)
+
 #include "driver_code.inc"
+
+/* The hotkey set the frontend makes when a bind changes: each
+ * hotkey's key */
+static void hotkey_set_keys(void)
+{
+   unsigned i;
+   for (i = RARCH_FIRST_META_KEY; i < RARCH_BIND_LIST_END; i++)
+      input_hotkey_set.key[i - RARCH_FIRST_META_KEY] =
+         (uint16_t)RETRO_KEYBIND_KEY(&input_config_binds[0][i]);
+}
 
 static input_driver_state_t state;
 static input_device_driver_t pad;
@@ -91,6 +109,7 @@ static void chord(bool open, bool other, bool blocked)
    input_bits_t bits;
    unsigned frame;
    memset(&bits, 0, sizeof(bits));
+   hotkey_set_keys();
    for (frame = 0; frame < 3; frame++)
    {
       press(context, RARCH_MENU_TOGGLE, false, blocked, &bits);

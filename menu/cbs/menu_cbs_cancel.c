@@ -61,10 +61,10 @@ int action_cancel_pop_default(const char *path,
     * > If so, remove the last search term */
    if (   menu_search_terms
        && menu_driver_search_filter_enabled(menu_label, menu_type)
-       && menu_entries_search_pop())
+       && menu_entries_search_pop(&new_selection_ptr))
    {
-      /* Reset navigation pointer */
-      menu_st->selection_ptr      = 0;
+      /* Back to where the list was when the term was entered */
+      menu_st->selection_ptr      = new_selection_ptr;
       if (menu_st->driver_ctx->navigation_set)
          menu_st->driver_ctx->navigation_set(menu_st->userdata, false);
       /* Refresh menu */
@@ -128,14 +128,9 @@ static int action_cancel_cheat_details(const char *path,
 static int action_cancel_core_content(const char *path,
       const char *label, unsigned type, size_t idx)
 {
-   const char *menu_path               = NULL;
    const char *menu_label              = NULL;
-   menu_handle_t *menu                 = menu_state_get_ptr()->driver_data;
 
-   menu_entries_get_last_stack(&menu_path, &menu_label, NULL, NULL, NULL);
-
-   if (menu)
-      menu->core_content_dir[0] = '\0';
+   menu_entries_get_last_stack(NULL, &menu_label, NULL, NULL, NULL);
 
    /* The core updater list can be reached from both
     * 'Online Updater' and 'Load Core' - flushing the stack
@@ -144,31 +139,14 @@ static int action_cancel_core_content(const char *path,
     * ever occupies a single stack level, so a normal pop
     * (which also handles removing search terms) returns to
     * whichever menu it was opened from. */
-   if (string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_CORE_UPDATER_LIST_STR))
+   if (     string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_CORE_UPDATER_LIST_STR)
+         || string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_CORE_CONTENT_LIST_STR))
       return action_cancel_pop_default(path, label, type, idx);
 
    if (string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_CORE_CONTENT_DIRS_LIST_STR))
       menu_entries_flush_stack(MENU_ENUM_LABEL_ONLINE_UPDATER_STR, 0);
    else if (string_is_equal(menu_label, MENU_ENUM_LABEL_DOWNLOAD_CORE_CONTENT_DIRS_STR))
       menu_entries_flush_stack(MENU_ENUM_LABEL_ONLINE_UPDATER_STR, 0);
-   else if (string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_CORE_CONTENT_LIST_STR))
-   {
-      /* Remember which directory is being left so that when the user
-       * goes back to the parent, it selects the core content directory
-       * the user was just in. */
-      if (menu && menu_path && *menu_path)
-         strlcpy(menu->core_content_dir, path_basename(menu_path),
-               sizeof(menu->core_content_dir));
-
-      menu_entries_flush_stack(MENU_ENUM_LABEL_ONLINE_UPDATER_STR, 0);
-#ifdef HAVE_NETWORKING
-      /* Allow going back from sub-categories within the Content Downloader. */
-      action_ok_core_content_dirs_list(
-            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_DOWNLOAD_CORE_CONTENT),
-            MENU_ENUM_LABEL_DOWNLOAD_CORE_CONTENT_DIRS_STR,
-            MENU_SETTING_ACTION, 0, 0);
-#endif
-   }
    else if (string_is_equal(menu_label, MENU_ENUM_LABEL_DEFERRED_CORE_SYSTEM_FILES_LIST_STR))
       menu_entries_flush_stack(MENU_ENUM_LABEL_ONLINE_UPDATER_STR, 0);
    else
@@ -256,7 +234,7 @@ static int menu_cbs_init_bind_cancel_compare_type(menu_file_list_cbs_t *cbs,
 
 int menu_cbs_init_bind_cancel(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx,
       const char *menu_label, size_t menu_lbl_len)
 {

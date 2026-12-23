@@ -225,7 +225,7 @@ const struct input_key_map input_config_key_map[] = {
    { "app2", RETROK_LAUNCH_APP2 },
 
    { "nul", RETROK_UNKNOWN },
-   { NULL, RETROK_UNKNOWN },
+   { "", RETROK_UNKNOWN },
 };
 
 #ifdef HAVE_LIBNX
@@ -984,7 +984,9 @@ const struct rarch_key_map rarch_key_map_sdl3[] = {
 };
 #endif
 
-#ifdef HAVE_WIN32INPUT
+/* Also the native Win32 desktop companion's (its window cycle hotkey),
+ * whatever input driver the build has */
+#if defined(HAVE_WIN32INPUT) || (defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__))
 /* The keyboard's scancodes, the extended keys with 0x80 added: what
  * the window procedure makes of a key message, and what DirectInput
  * calls its DIK_ codes. The same keys as rarch_key_map_dinput below,
@@ -2469,27 +2471,22 @@ enum retro_key input_keymaps_translate_keysym_to_rk(unsigned sym)
    return RETROK_UNKNOWN;
 }
 
-void input_keymaps_translate_rk_to_str(enum retro_key key, char *s, size_t len)
+const char *input_keymaps_get_key_name(enum retro_key key)
 {
+   static const char letters[][2] = {
+      "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+      "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"
+   };
    unsigned i;
 
-   *s = '\0';
-
+   if (key == RETROK_UNKNOWN)
+      return "nul";
    if (key >= RETROK_a && key <= RETROK_z)
-   {
-      s[0] = (key - RETROK_a) + 'a';
-      s[1] = '\0';
-      return;
-   }
-
-   for (i = 0; input_config_key_map[i].str; i++)
-   {
-      if (input_config_key_map[i].key != key)
-         continue;
-
-      strlcpy(s, input_config_key_map[i].str, len);
-      break;
-   }
+      return letters[key - RETROK_a];
+   for (i = 0; i < ARRAY_SIZE(input_config_key_map) - 1; i++)
+      if (input_config_key_map[i].key == key)
+         return input_config_key_map[i].str;
+   return "";
 }
 
 /**

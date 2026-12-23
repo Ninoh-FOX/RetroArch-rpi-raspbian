@@ -36,13 +36,13 @@
 #include <boolean.h>
 #include <encodings/utf.h>
 #include <string/stdstring.h>
-#include <lists/string_list.h>
 #include <queues/task_queue.h>
 #include <retro_timers.h>
 #include <retro_atomic.h>
 #include <sstream>
 #include <iomanip>
 
+#include "command.h"
 #include "configuration.h"
 #include "paths.h"
 
@@ -54,6 +54,10 @@
 #include "../../gfx/video_defines.h"
 #include "uwp_func.h"
 #include "uwp_async.h"
+#include "../../frontend/clipboard.h"
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <compat/strl.h>
 
 using namespace RetroArchUWP;
@@ -1054,15 +1058,21 @@ extern "C" {
       return ret;
    }
 
-   void uwp_fill_installed_core_packages(struct string_list *list)
+   void uwp_visit_core_packages(void (*visit)(const char*, void*), void *ctx)
    {
       for (auto package : Package::Current().Dependencies())
       {
          if (package.IsOptional())
          {
-            string_list_elem_attr attr{};
             std::wstring path = std::wstring(package.InstalledLocation().Path().c_str()) + L"\\cores";
-            string_list_append(list, utf16_to_utf8_string_alloc(path.c_str()), attr);
+            char buf[MAX_PATH];
+            char *value = utf16_to_utf8_string_buf_or_alloc(path.c_str(), buf, sizeof(buf));
+            if (value)
+            {
+               visit(value, ctx);
+               if (value != buf)
+                  free(value);
+            }
          }
       }
    }
@@ -1159,28 +1169,35 @@ extern "C" {
 
    enum retro_language uwp_get_language(void)
    {
-      size_t _len;
-      char lang_iso[16];
-      auto lang                 = winrt::Windows::System::UserProfile::GlobalizationPreferences::Languages().GetAt(0);
-      struct string_list  split = {0};
-      char lang_bcp[16]         = {0};
-
-      wcstombs(lang_bcp, lang.c_str(), sizeof(lang_bcp));
-
-      /* Trying to convert BCP 47 language codes to ISO 639 ones */
-      string_list_initialize(&split);
-      string_split_noalloc(&split, lang_bcp, "-");
-
-      _len = strlcpy(lang_iso, split.elems[0].data, sizeof(lang_iso));
-
-      if (split.size >= 2)
+      char lang_iso[16] = {};
+      auto lang = winrt::Windows::System::UserProfile::GlobalizationPreferences::Languages().GetAt(0);
+      const wchar_t *part = lang.c_str();
+      size_t used = 0;
+      for (unsigned i = 0; i < 3; i++)
       {
-         _len += strlcpy_lit(lang_iso + _len, "_", sizeof(lang_iso) - _len);
-         strlcpy(lang_iso       + _len,
-               split.elems[split.size >= 3 ? 2 : 1].data,
-               sizeof(lang_iso) - _len);
+         while (*part == L'-')
+            part++;
+         if (!*part)
+            break;
+         const wchar_t *end = part;
+         while (*end && *end != L'-')
+            end++;
+         const wchar_t *next = end;
+         while (*next == L'-')
+            next++;
+         if (i != 1 || !*next)
+         {
+            if (i && used < sizeof(lang_iso) - 1)
+               lang_iso[used++] = '_';
+            while (part < end && used < sizeof(lang_iso) - 1)
+            {
+               if (*part > 127)
+                  return retroarch_get_language_from_iso("");
+               lang_iso[used++] = (char)*part++;
+            }
+         }
+         part = next;
       }
-      string_list_deinitialize(&split);
       return retroarch_get_language_from_iso(lang_iso);
    }
 
@@ -1220,6 +1237,10 @@ extern "C" {
       {
          hstring cpu_id;
          hstring cpu_name;
+
+         /* The CPU does not change: enumerated once */
+         if (win32_cpu_model_name[0])
+            return win32_cpu_model_name;
 
          /* GUID_DEVICE_PROCESSOR: {97FADB10-4E33-40AE-359C-8BEF029DBDD0} */
          hstring if_filter = L"System.Devices.InterfaceClassGuid:=\"{97FADB10-4E33-40AE-359C-8BEF029DBDD0}\"";
@@ -1262,10 +1283,100 @@ extern "C" {
 
          if (!cpu_name.empty())
          {
-            wcstombs(win32_cpu_model_name, cpu_name.c_str(), sizeof(win32_cpu_model_name));
-            return win32_cpu_model_name;
+            wcstombs(win32_cpu_model_name, cpu_name.c_str(), sizeof(win32_cpu_model_name) - 1);
+            if (win32_cpu_model_name[0])
+               return win32_cpu_model_name;
          }
       }
       return "Unknown";
    }
+}
+
+char *frontend_clipboard_get_text(void)
+{
+   using namespace winrt::Windows::ApplicationModel::DataTransfer;
+   try
+   {
+      auto view = Clipboard::GetContent();
+      if (view.Contains(StandardDataFormats::Text()))
+      {
+         auto value = RunAsync<winrt::hstring>([&view]() { return view.GetTextAsync(); });
+         return _strdup(winrt::to_string(value).c_str());
+      }
+   }
+   catch (...) { }
+   return nullptr;
+}
+
+bool frontend_clipboard_set_text(const char *text)
+{
+   using namespace winrt::Windows::ApplicationModel::DataTransfer;
+   if (!text)
+      return false;
+   try
+   {
+      DataPackage data;
+      data.SetText(winrt::to_hstring(text));
+      Clipboard::SetContent(data);
+      return true;
+   }
+   catch (...) { return false; }
+}
+
+char *frontend_clipboard_get_file(void)
+{
+   using namespace winrt::Windows::ApplicationModel::DataTransfer;
+   using namespace winrt::Windows::Foundation::Collections;
+   try
+   {
+      auto view = Clipboard::GetContent();
+      if (view.Contains(StandardDataFormats::StorageItems()))
+      {
+         auto items = RunAsync<IVectorView<winrt::Windows::Storage::IStorageItem>>(
+               [&view]() { return view.GetStorageItemsAsync(); });
+         if (items.Size() == 1)
+         {
+            auto path = items.GetAt(0).Path();
+            if (!path.empty())
+               return _strdup(winrt::to_string(path).c_str());
+         }
+      }
+   }
+   catch (...) { }
+   return nullptr;
+}
+
+bool frontend_clipboard_get_image(struct clipboard_image *image)
+{
+   using namespace winrt::Windows::ApplicationModel::DataTransfer;
+   using namespace winrt::Windows::Graphics::Imaging;
+   using namespace winrt::Windows::Storage::Streams;
+   try
+   {
+      auto view = Clipboard::GetContent();
+      if (!view.Contains(StandardDataFormats::Bitmap()))
+         return false;
+      auto ref = RunAsync<RandomAccessStreamReference>([&view]() { return view.GetBitmapAsync(); }, nullptr);
+      auto stream = RunAsync<IRandomAccessStreamWithContentType>([&ref]() { return ref.OpenReadAsync(); });
+      auto decoder = RunAsync<BitmapDecoder>([&stream]() { return BitmapDecoder::CreateAsync(stream); }, nullptr);
+      unsigned w = decoder.PixelWidth(), h = decoder.PixelHeight();
+      if (!w || !h || w > CLIPBOARD_MAX_PIXELS / h)
+         return false;
+      auto provider = RunAsync<PixelDataProvider>([&decoder]() {
+         return decoder.GetPixelDataAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
+               BitmapTransform(), ExifOrientationMode::IgnoreExifOrientation,
+               ColorManagementMode::DoNotColorManage);
+      }, nullptr);
+      auto bytes = provider.DetachPixelData();
+      if (bytes.size() != w * h * 4)
+         return false;
+      image->pixels = (uint32_t*)malloc(bytes.size());
+      if (!image->pixels)
+         return false;
+      memcpy(image->pixels, bytes.data(), bytes.size());
+      image->width = w;
+      image->height = h;
+      return true;
+   }
+   catch (...) { return false; }
 }

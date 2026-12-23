@@ -37,7 +37,7 @@
 #endif
 
 #ifndef IS_SALAMANDER
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #endif
 
 #include "../frontend_driver.h"
@@ -490,7 +490,7 @@ enum frontend_architecture frontend_ctr_get_arch(void)
 static int frontend_ctr_parse_drive_list(void* data, bool load_content)
 {
 #ifndef IS_SALAMANDER
-   file_list_t* list = (file_list_t*)data;
+   menu_rows_t* list = (menu_rows_t*)data;
    enum msg_hash_enums enum_idx = load_content
       ? MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR
       : MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -590,6 +590,13 @@ static void frontend_ctr_get_name(char* s, size_t len)
    }
 }
 
+#ifndef HAVE_DYNAMIC
+static const char *frontend_ctr_core_name(bool salamander)
+{
+   return salamander ? "retroarch.core" : (envIsHomebrew() ? "3dsx" : "cia");
+}
+#endif
+
 frontend_ctx_driver_t frontend_ctx_ctr =
 {
    frontend_ctr_get_env,         /* get_env                        */
@@ -626,5 +633,10 @@ frontend_ctx_driver_t frontend_ctx_ctr =
    NULL,                         /* set_gamemode                   */
    NULL, /* get_display_type */
    "ctr",                        /* ident                          */
-   NULL                          /* get_video_driver               */
+   NULL,                          /* get_video_driver               */
+   NULL, /* root_in_drive_list */
+   NULL, /* set_power_plan */
+#ifndef HAVE_DYNAMIC
+   frontend_ctr_core_name
+#endif
 };

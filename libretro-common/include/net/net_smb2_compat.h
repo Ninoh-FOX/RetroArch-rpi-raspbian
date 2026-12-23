@@ -150,6 +150,9 @@ static INLINE int  smb2_disconnect_share(struct smb2_context *ctx) { rsmb_discon
 static INLINE int  smb2_context_active(struct smb2_context *ctx)   { return rsmb_get_fd(SMB2_CTX(ctx)) >= 0; }
 static INLINE int  smb2_echo(struct smb2_context *ctx)             { return rsmb_echo(SMB2_CTX(ctx)); }
 static INLINE const char *smb2_get_error(struct smb2_context *ctx) { return rsmb_get_error(SMB2_CTX(ctx)); }
+/* The step a failed smb2_connect_share() was on; RSMB_PHASE_NONE when a
+ * KRB5 request had no realm or got no ticket. Built-in client only. */
+static INLINE enum rsmb_phase smb2_get_phase(struct smb2_context *ctx) { return rsmb_get_phase(SMB2_CTX(ctx)); }
 
 static INLINE struct smb2fh *smb2_open(struct smb2_context *ctx, const char *path, int flags)
 {
@@ -199,8 +202,10 @@ static INLINE uint32_t smb2_get_max_write_size(struct smb2_context *ctx) { retur
 static INLINE int smb2_stat(struct smb2_context *ctx, const char *path, struct smb2_stat_64 *st)
 {
    struct rsmb_stat rs;
-   if (rsmb_stat(SMB2_CTX(ctx), path, &rs) != 0)
-      return -1;
+   int rc = rsmb_stat(SMB2_CTX(ctx), path, &rs);
+   /* any failure negative, as callers test: no path leaves @st unset */
+   if (rc != 0)
+      return rc < 0 ? rc : -1;
    st->smb2_type  = rs.is_dir ? SMB2_TYPE_DIRECTORY : SMB2_TYPE_FILE;
    st->smb2_size  = rs.size;
    st->smb2_mtime = rs.mtime;

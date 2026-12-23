@@ -22,8 +22,7 @@
 #include <boolean.h>
 #include <retro_atomic.h>
 #include <retro_common_api.h>
-#include <lists/file_list.h>
-#include <lists/string_list.h>
+#include "../menu/menu_rows.h"
 
 #ifdef HAVE_CONFIG_H
 #include "../config.h"
@@ -124,7 +123,7 @@ typedef struct ui_window
    void (*destroy)(void *data);
    void (*set_focused)(void *data);
    void (*set_visible)(void *data, bool visible);
-   void (*set_title)(void *data, char *buf);
+   void (*set_title)(void *data, const char *buf);
    void (*set_droppable)(void *data, bool droppable);
    bool (*focused)(void *data);
    const char *ident;
@@ -142,12 +141,20 @@ typedef struct ui_companion_driver
    void (*iterate)(void *data);
    void (*event_command)(void *data, enum event_command action);
    void (*notify_refresh)(void *data);
+   /* The stored thumbnail matches of @playlist_path changed. */
+   void (*notify_thumbnails)(void *data, const char *playlist_path);
+   /* The cached core updater list was published (fetched, or found
+    * empty on a failed fetch). Main thread. */
+   void (*notify_core_updater_list)(void *data);
+   /* The core's options, their visibility or values changed. Any
+    * thread a core calls the environment from: mark and post only. */
+   void (*notify_core_options)(void *data);
    void (*msg_queue_push)(void *data, const char *msg, unsigned priority, unsigned duration, bool flush);
    void (*render_messagebox)(const char *msg);
    void *(*get_main_window)(void *data);
    void (*log_msg)(void *data, const char *msg);
    bool (*is_active)(void *data);
-   struct string_list *(*get_app_icons)(void);
+   bool (*has_app_icons)(void);
    void (*set_app_icon)(const char *icon);
    uintptr_t (*get_app_icon_texture)(const char *icon);
    ui_browser_window_t *browser_window;
@@ -189,6 +196,12 @@ uint8_t ui_companion_get_flags(void);
 void ui_companion_event_command(enum event_command action);
 
 void ui_companion_driver_notify_refresh(void);
+
+void ui_companion_driver_notify_thumbnails(const char *playlist_path);
+
+void ui_companion_driver_notify_core_updater_list(void);
+
+void ui_companion_driver_notify_core_options(void);
 
 const ui_msg_window_t *ui_companion_driver_get_msg_window_ptr(void);
 

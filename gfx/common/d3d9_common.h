@@ -30,7 +30,30 @@
 #include <formats/image.h>
 
 #include "d3d_common.h"
+#ifdef HAVE_THREADS
+#include "cpu_menu_memory.h"
+#endif
+#include "menu_bloom.h"
 #include "../../verbosity.h"
+
+/* A draw can bind 16 pixel samplers, a displacement sampler and four
+ * vertex samplers. Remember each native stage once, in binding order. */
+struct d3d9_bound_slots
+{
+   unsigned slots[21];
+   unsigned count;
+};
+
+static INLINE void d3d9_note_bound_slot(struct d3d9_bound_slots *bound,
+      unsigned slot)
+{
+   unsigned i;
+   for (i = 0; i < bound->count; i++)
+      if (bound->slots[i] == slot)
+         return;
+   if (bound->count < sizeof(bound->slots) / sizeof(bound->slots[0]))
+      bound->slots[bound->count++] = slot;
+}
 
 /* Views on the PC: Xbox 360 cores have none */
 #ifndef _XBOX
@@ -97,19 +120,34 @@ typedef struct d3d9_views
     * register */
    void                  *ps[D3D9_VIEWS_PS_COUNT];
    int                   ps_reg[D3D9_VIEWS_PS_COUNT];
+   /* The layout the views were last drawn with */
+   video_views_layout_t  layout;
    unsigned              frame_dims;
    /* For get_flags on the main thread: whether views may be drawn, and
-    * whether the last frame with a map drew it whole */
+    * whether a map is drawn whole: the last frame's, or with none what
+    * one would get */
    retro_atomic_int_t    allowed;
    retro_atomic_int_t    fallback;
+   /* The opacity views are drawn at, views_alpha's */
+   unsigned              alpha;
    bool                  tried;
    bool                  failed;
    /* The canvas, and the UI layer with its alpha kept apart */
    bool                  blend;
    bool                  layer;
+   /* The device blends by a factor, which opacity takes */
+   bool                  factor;
    bool                  active;
    bool                  direct_seen;
    bool                  preset_seen;
+   /* The frame drawn is a hardware core's texture */
+   bool                  hw_frame;
+   /* The preset chains' frames are render targets each view is copied
+    * into on the GPU: from a hardware frame, or beside a view drawn
+    * straight from a software frame, from the texture it was written
+    * into once */
+   bool                  gpu_copy;
+   bool                  hw_seen;
 } d3d9_views_t;
 #endif
 
@@ -136,6 +174,9 @@ typedef struct d3d9_video
    LPDIRECT3DDEVICE9 dev;
    LPDIRECT3D9 d3d9;
    D3DVIEWPORT9 out_vp;
+   /* A screenshot's surface, while the frame it is of is drawn again:
+    * see d3d9_read_dest_take(). Borrowed from read_viewport. */
+   LPDIRECT3DSURFACE9 read_dest;
    float translate_x;
    float translate_y;
 
@@ -169,6 +210,9 @@ typedef struct d3d9_video
     * with a different `rgb32` value.  Defaults to false; the first
     * call will see a NULL tex and create one regardless. */
    bool menu_tex_rgb32;
+#ifdef HAVE_THREADS
+   gfx_cpu_menu_memory_t menu_mem;
+#endif
    /* With Direct3D 9Ex Presentation on, the device's Ex interface
     * (held by the device, so not released here), and where frames
     * wait for the display beside Present: 1 after it, -1 before it
@@ -186,6 +230,32 @@ typedef struct d3d9_video
    d3d9_sw_fb_t sw_fb;
 #ifdef D3D9_VIEWS
    d3d9_views_t views;
+   struct
+   {
+      d3d9_views_target_t tex[2];
+      LPDIRECT3DSURFACE9 target;
+      LPDIRECT3DSURFACE9 depth;
+      LPDIRECT3DSTATEBLOCK9 state;
+      void *ps;
+      D3DVIEWPORT9 viewport;
+      menu_bloom_pass_t plan[MENU_BLOOM_PASSES];
+      int ps_reg;
+      unsigned dims;
+      unsigned passes;
+      bool failed;
+   } bloom;
+   /* The menu's backdrop blur, drawn with the glow's shader: the rect
+    * stretched to half into tex[MENU_BLUR_COPY], in the target's
+    * format, and blurred between tex[0] and tex[1] */
+   struct
+   {
+      d3d9_views_target_t tex[3];
+      D3DFORMAT copy_format;
+      DWORD filter;
+      unsigned dims;
+      bool checked;
+      bool failed;
+   } blur;
 #endif
 #ifdef D3D9_HW_RENDER
    /* A core rendering with this device: libretro_d3d9.h */
@@ -298,6 +368,51 @@ void d3d9_present_init(d3d9_video_t *d3d, bool vsync);
  * 0 where neither can say. Never blocks. */
 retro_time_t d3d9_last_present_time(d3d9_video_t *d3d);
 
+/* The matrix that puts [0,1] coordinates on a viewport of @vp_dims, with
+ * @y_sign 1 for y up and -1 for y down, for mul(vector, matrix); with
+ * @columns the transpose, which the Cg shaders take. Direct3D 9 has a
+ * pixel's centre at its whole coordinate, so everything goes half a pixel
+ * left and up for texels to land on pixels. */
+static INLINE void d3d9_ortho_pixels(float *ortho, unsigned vp_dims,
+      float y_sign, bool columns)
+{
+   unsigned vp_width  = VIDEO_SCALE_W(vp_dims);
+   unsigned vp_height = VIDEO_SCALE_H(vp_dims);
+   float move_x       = -1.0f;
+   float move_y       = -y_sign;
+   if (vp_width && vp_height)
+   {
+      move_x         -= 1.0f / (float)vp_width;
+      move_y         += 1.0f / (float)vp_height;
+   }
+   memset(ortho, 0, 16 * sizeof(*ortho));
+   ortho[0]                 = 2.0f;
+   ortho[5]                 = 2.0f * y_sign;
+   ortho[10]                = 1.0f;
+   ortho[15]                = 1.0f;
+   ortho[columns ? 3 : 12]  = move_x;
+   ortho[columns ? 7 : 13]  = move_y;
+}
+
+/* Copies the back buffer for the read_viewport that asked for this frame,
+ * before Present: what the buffer holds after it is not defined, and it
+ * was drawn with the menu. read_dest left set says there is no copy. */
+static INLINE void d3d9_read_dest_take(d3d9_video_t *d3d)
+{
+#ifndef _XBOX
+   LPDIRECT3DSURFACE9 d3d9_back = NULL;
+   if (     !d3d->read_dest
+         || FAILED(IDirect3DDevice9_GetBackBuffer(d3d->dev, 0, 0,
+               D3DBACKBUFFER_TYPE_MONO, (LPDIRECT3DSURFACE9*)&d3d9_back))
+         || !d3d9_back)
+      return;
+   if (SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(d3d->dev,
+               d3d9_back, d3d->read_dest)))
+      d3d->read_dest = NULL;
+   IDirect3DSurface9_Release(d3d9_back);
+#endif
+}
+
 /* A frame's Present, as d3d9_present_init set it up. Under Direct3D
  * 9Ex Presentation it is timed for the threaded presenter
  * (get_last_present_wait): with V-Sync on the time is spent waiting
@@ -311,7 +426,7 @@ static INLINE HRESULT d3d9_present(d3d9_video_t *d3d)
       HRESULT hr;
       const d3d9_dev_ex_vtbl_t *vt =
             (const d3d9_dev_ex_vtbl_t*)d3d->dev_ex->lpVtbl;
-      retro_time_t at = cpu_features_get_time_usec();
+      retro_perf_tick_t at = cpu_features_get_perf_counter();
       if (d3d->wait_for_vblank < 0)
       {
          vt->WaitForVBlank(d3d->dev_ex, 0);
@@ -325,7 +440,8 @@ static INLINE HRESULT d3d9_present(d3d9_video_t *d3d)
             vt->WaitForVBlank(d3d->dev_ex, 0);
       }
       d3d->present_wait  = d3d->video_info.vsync
-         ? cpu_features_get_time_usec() - at : 0;
+         ? cpu_features_perf_to_usec(cpu_features_get_perf_counter() - at)
+         : 0;
       d3d->present_shown = d3d->video_info.vsync
          && d3d->wait_for_vblank > 0;
       return hr;

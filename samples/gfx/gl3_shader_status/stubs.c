@@ -32,14 +32,45 @@ bool slang_compile_builtin(const char *source, bool fragment,
    return *blob && *text;
 }
 bool slang_compile_remapped(void) { return false; }
+unsigned test_colour_compiles;
+bool test_colour_refused;
+bool slang_compile_colour(const char *path,
+      const uint32_t *vs, size_t vs_words,
+      const uint32_t *fs, size_t fs_words, bool source,
+      const void *target, int *verdict,
+      struct slang_blob **vb, struct slang_blob **fb, char **vt, char **ft)
+{
+   (void)path; (void)vs; (void)vs_words; (void)fs; (void)fs_words;
+   (void)source; (void)target;
+   test_colour_compiles++;
+   *verdict = test_colour_refused ? 2 : 0;
+   *vb = *fb = NULL;
+   *vt = *ft = NULL;
+   return true;
+}
 void rslc_result_free(void *r) { (void)r; }
 
 void RARCH_LOG(const char *fmt, ...)  { (void)fmt; }
 void RARCH_WARN(const char *fmt, ...) { (void)fmt; }
 
 const char *msg_hash_to_str(unsigned id) { (void)id; return ""; }
-void input_driver_set_shader_uses_sensors(int on) { (void)on; }
-int  input_driver_read_sensor_snapshot(void *s) { (void)s; return 0; }
+/* The shader readers of sensors, the borrows of their snapshot, the
+ * frame last borrowed for and how many borrows were for another than
+ * the one before */
+int      test_sensor_readers;
+unsigned test_sensor_borrows;
+uint64_t test_sensor_frame;
+unsigned test_sensor_frame_changes;
+static const float test_sensor_noughts[9];
+void input_driver_shader_sensors_ref(void)   { test_sensor_readers++; }
+void input_driver_shader_sensors_unref(void) { test_sensor_readers--; }
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame)
+{
+   if (test_sensor_borrows++ && frame != test_sensor_frame)
+      test_sensor_frame_changes++;
+   test_sensor_frame = frame;
+   return test_sensor_noughts;
+}
 int  video_shader_load_preset_into_shader(const char *p, void *s)
 { (void)p; (void)s; return 0; }
 /* A test that follows what is drawn into framebuffers hooks this. */
@@ -49,7 +80,29 @@ void gl3_framebuffer_copy(unsigned fb_id)
    if (test_framebuffer_copied)
       test_framebuffer_copied(fb_id);
 }
-void gl3_framebuffer_copy_partial(void) { }
+/* A copy out of part of a texture: the last one's arguments */
+struct test_partial_copy
+{
+   unsigned fb_id, vbo, w, h, image, calls;
+   float ox, oy, rx, ry;
+};
+struct test_partial_copy test_partial_copy;
+void gl3_framebuffer_copy_partial(unsigned fb_id, unsigned program,
+      unsigned vbo, int loc, unsigned w, unsigned h, unsigned image,
+      float ox, float oy, float rx, float ry)
+{
+   (void)program; (void)loc;
+   test_partial_copy.fb_id = fb_id;
+   test_partial_copy.vbo   = vbo;
+   test_partial_copy.w     = w;
+   test_partial_copy.h     = h;
+   test_partial_copy.image = image;
+   test_partial_copy.ox    = ox;
+   test_partial_copy.oy    = oy;
+   test_partial_copy.rx    = rx;
+   test_partial_copy.ry    = ry;
+   test_partial_copy.calls++;
+}
 uint32_t gl3_get_cross_compiler_target_version(void) { return 430; }
 int  gl3_spirv_binary_supported(void) { return 0; }
 void spirv_opengl_lower(void) { }
@@ -81,12 +134,14 @@ void glBindTexture(void) { }
 void glClear(void) { }
 void glClearColor(void) { }
 void glColorMask(void) { }
+void glCopyTexSubImage2D(void) { }
 void glDeleteTextures(void) { }
 void glDisable(void) { }
 void glDrawArrays(void) { }
 void glEnable(void) { }
 void glGenTextures(void) { }
 unsigned glGetError(void) { return 0; }
+void glGetIntegerv(unsigned pname, int *v) { (void)pname; *v = 0; }
 void glPixelStorei(void) { }
 void glScissor(void) { }
 void glTexParameteri(void) { }

@@ -137,12 +137,17 @@ static int16_t sdl3_joypad_get_axis(sdl3_joypad_t *pad, unsigned axis)
  * turns the driver on: its default is SDL's and differs by platform
  * (on for macOS, off elsewhere), and asking for it with a default of
  * off said no on macOS, where the axes were there. */
-static bool sdl3_joypad_has_pressure_axes(SDL_Joystick *joypad,
+static unsigned sdl3_joypad_mapped_axis_count(SDL_Joystick *joypad,
       int32_t vendor, int32_t product)
 {
-   return vendor  == 0x054c
-       && product == 0x0268
-       && SDL_GetNumJoystickAxes(joypad) > SDL_GAMEPAD_AXIS_COUNT;
+   if (vendor  == 0x054c
+       && product == 0x0268)
+   {
+      int num_axes = SDL_GetNumJoystickAxes(joypad);
+      if (num_axes > SDL_GAMEPAD_AXIS_COUNT)
+         return (unsigned)num_axes;
+   }
+   return SDL_GAMEPAD_AXIS_COUNT;
 }
 
 static bool sdl3_joypad_set_rumble_gain(unsigned pad, unsigned gain)
@@ -327,12 +332,11 @@ static void sdl3_joypad_connect(SDL_JoystickID jid)
        *
        * -flibit
        */
-      pad->num_axes    = SDL_GAMEPAD_AXIS_COUNT;
       pad->num_buttons = SDL_GAMEPAD_BUTTON_COUNT;
       pad->num_hats    = 0;
-      if (sdl3_joypad_has_pressure_axes(joypad, vendor, product))
+      pad->num_axes = sdl3_joypad_mapped_axis_count(joypad, vendor, product);
+      if (pad->num_axes > SDL_GAMEPAD_AXIS_COUNT)
       {
-         pad->num_axes = (unsigned)SDL_GetNumJoystickAxes(joypad);
          RARCH_LOG("[SDL3] Pad #%d: reading %u pressure-sensitive button axes.\n",
                slot, pad->num_axes - SDL_GAMEPAD_AXIS_COUNT);
       }
@@ -650,24 +654,28 @@ static int16_t sdl3_joypad_state(
 
 static void sdl3_joypad_poll(void)
 {
-   SDL_Event event;
+   SDL_Event events[8];
+   int count, i;
 
    /* Detects devices too: before the read, so the flush below can't
     * drop what it adds. */
    if (!sdl3_pump_input_events())
       SDL_UpdateGamepads();
 
-   while (SDL_PeepEvents(&event, 1, SDL_GETEVENT,
-            SDL_EVENT_JOYSTICK_ADDED, SDL_EVENT_JOYSTICK_REMOVED) > 0)
+   while ((count = SDL_PeepEvents(events, sizeof(events) / sizeof(events[0]),
+            SDL_GETEVENT, SDL_EVENT_JOYSTICK_ADDED, SDL_EVENT_JOYSTICK_REMOVED)) > 0)
    {
-      switch (event.type)
+      for (i = 0; i < count; i++)
       {
-         case SDL_EVENT_JOYSTICK_ADDED:
-            sdl3_joypad_connect(event.jdevice.which);
-            break;
-         case SDL_EVENT_JOYSTICK_REMOVED:
-            sdl3_joypad_disconnect(event.jdevice.which);
-            break;
+         switch (events[i].type)
+         {
+            case SDL_EVENT_JOYSTICK_ADDED:
+               sdl3_joypad_connect(events[i].jdevice.which);
+               break;
+            case SDL_EVENT_JOYSTICK_REMOVED:
+               sdl3_joypad_disconnect(events[i].jdevice.which);
+               break;
+         }
       }
    }
 

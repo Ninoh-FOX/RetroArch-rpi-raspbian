@@ -93,6 +93,7 @@ endif
 libogc_platform    :=
 
 ifeq ($(platform), ngc)
+   HAVE_RPDF ?= 0
    libogc_platform    := 1
 else ifeq ($(platform), wii)
    libogc_platform    := 1
@@ -196,10 +197,13 @@ else ifeq ($(libogc_platform), 1)
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_RMODTRACKER                := 1
    HAVE_OVERLAY             := 1
    HAVE_7ZIP                := 1
    HAVE_RZSTD               := 1
+   HAVE_CHD                 := 1
+   HAVE_RCHD                := 1
    HAVE_CONFIGFILE          := 1
    HAVE_PATCH               := 1
    HAVE_CHEATS              := 1
@@ -245,6 +249,8 @@ else ifeq ($(platform), xenon360)
    PLATCFLAGS               += -u read -u _start -u exc_base
    HAVE_THREADS             := 1
    HAVE_GETOPT_LONG         := 1
+   HAVE_CHD                 := 1
+   HAVE_RCHD                := 1
    RARCH_CONSOLE             = 1
    HAVE_CONFIGFILE          := 1
    HAVE_PATCH               := 1
@@ -272,6 +278,7 @@ else ifeq ($(platform), psp1)
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_KERNEL_PRX          := 1
    #HAVE_LANGEXTRA          := 1
    RARCH_CONSOLE             = 1
@@ -291,11 +298,11 @@ else ifeq ($(platform), vita)
    LD = arm-vita-eabi-ld$(EXE_EXT)
    EXT_TARGET := $(TARGET_NAME)_$(platform).velf
    EXT_INTER_TARGET := $(TARGET_NAME)_$(platform).elf
-   MACHDEP := -DVITA
+   MACHDEP := -DVITA -DHAVE_MICROPHONE
    PLATCFLAGS := -mfloat-abi=hard -fsingle-precision-constant \
         -mword-relocations -fno-unwind-tables -fno-asynchronous-unwind-tables -ftree-vectorize -fno-optimize-sibling-calls
    LIBS += -lSceDisplay_stub -lSceGxm_stub -lSceNet_stub -lSceNetCtl_stub\
-           -lSceSysmodule_stub -lSceCtrl_stub -lSceHid_stub -lSceTouch_stub -lSceAudio_stub -lSceFiber_stub\
+           -lSceSysmodule_stub -lSceCtrl_stub -lSceHid_stub -lSceTouch_stub -lSceAudio_stub -lSceAudioIn_stub -lSceFiber_stub\
            -lScePower_stub -lSceRtc_stub -lSceCommonDialog_stub \
            -lSceMotion_stub -lSceAppMgr_stub -lm -lc
 
@@ -324,6 +331,7 @@ else ifeq ($(platform), vita)
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_GXM              := 1
    HAVE_NETWORKING          := 1
@@ -346,6 +354,7 @@ else ifeq ($(platform), windows_msvc6_x86)
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 0
    HAVE_IFINFO              := 0
@@ -397,6 +406,7 @@ else ifeq ($(platform), windows_msvc2003_x86)
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 0
@@ -454,6 +464,7 @@ else ifeq ($(platform), windows_msvc2005_x86)
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 0
@@ -542,6 +553,7 @@ else ifneq (,$(findstring windows_msvc2010,$(platform)))
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 1
@@ -638,6 +650,7 @@ else ifneq (,$(findstring windows_msvc2012,$(platform)))
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 1
@@ -725,6 +738,7 @@ else ifneq (,$(findstring windows_msvc2013,$(platform)))
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 1
@@ -812,6 +826,7 @@ else ifneq (,$(findstring windows_msvc2015,$(platform)))
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 1
@@ -914,6 +929,7 @@ else ifeq (qnx,$(platform))
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 1
@@ -960,6 +976,7 @@ else ifneq (,$(findstring unix,$(platform)))
    HAVE_RJPEG               := 1
    HAVE_RBMP                := 1
    HAVE_RTGA                := 1
+   HAVE_RGIF                := 1
    HAVE_7ZIP                := 1
    HAVE_NETWORKING          := 1
    HAVE_IFINFO              := 1
@@ -1046,6 +1063,9 @@ ifeq ($(BIG_STACK),1)
    CFLAGS      += -DBIG_STACK
 endif
 
+HAVE_RPDF ?= 1
+CFLAGS += -DHAVE_RPDF=$(HAVE_RPDF)
+
 ifeq ($(HAVE_RJPEG), 1)
    CFLAGS      += -DHAVE_RJPEG
 endif
@@ -1077,6 +1097,9 @@ endif
 ifeq ($(HAVE_RTGA), 1)
    CFLAGS      += -DHAVE_RTGA
 endif
+ifeq ($(HAVE_RGIF), 1)
+   CFLAGS      += -DHAVE_RGIF
+endif
 
 ifeq ($(HAVE_BSV_MOVIE), 1)
    CFLAGS      += -DHAVE_BSV_MOVIE
@@ -1091,6 +1114,14 @@ ifeq ($(HAVE_7ZIP), 1)
 endif
 ifeq ($(HAVE_RZSTD), 1)
    CFLAGS      += -DHAVE_RZSTD
+endif
+
+# Only the built-in reader: this Makefile has never wired up libchdr.
+# griffin.c switches on the codecs rchd calls.
+ifeq ($(HAVE_CHD), 1)
+ifeq ($(HAVE_RCHD), 1)
+   CFLAGS      += -DHAVE_CHD -DHAVE_RCHD
+endif
 endif
 
 ifeq ($(HAVE_SCREENSHOTS), 1)
@@ -1127,6 +1158,12 @@ endif
 
 ifeq ($(HAVE_RFLV), 1)
    CFLAGS      += -DHAVE_RFLV
+endif
+
+ifeq ($(HAVE_MF_AUDIO), 1)
+   ifeq ($(system_platform), win)
+      CFLAGS   += -DHAVE_MF_AUDIO
+   endif
 endif
 
 ifeq ($(HAVE_IFINFO), 1)
@@ -1396,3 +1433,15 @@ endif
 
 print-%:
 	@echo '$*=$($*)'
+
+ifeq ($(HAVE_PYROWAVE),1)
+include Makefile.pyrowave
+CFLAGS += -I$(PYROWAVE_GENERATED_DIR)
+griffin/griffin.o: $(PYROWAVE_GENERATED_HEADER)
+endif
+
+ifneq ($(filter 1,$(HAVE_D3D10) $(HAVE_D3D11) $(HAVE_D3D12)),)
+include Makefile.d3d_shaders
+CFLAGS += -I$(D3D_SHADER_GENERATED_DIR)
+griffin/griffin.o: $(D3D_SHADER_GENERATED_HEADER)
+endif

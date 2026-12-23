@@ -55,9 +55,11 @@ static const char *gfx_instrument_names[GFX_INSTR_COUNT] = {
    "frame_copy_host",
    "frame_lent_window",
    "frame_mem",
+   "frame_kept",
    "hw_drop",
    "hw_drop_submit",
-   "upload_submit"
+   "upload_submit",
+   "upload_mip_blit"
 };
 
 int gfx_instrument_get(enum gfx_instrument_counter c)

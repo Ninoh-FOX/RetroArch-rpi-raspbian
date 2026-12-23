@@ -17,7 +17,7 @@
 #define RETROARCH_MICROPHONE_DRIVER_H
 
 #include <boolean.h>
-#include <lists/string_list.h>
+#include "device_list.h"
 #include <retro_common_api.h>
 #ifdef HAVE_THREADS
 #include <rthreads/rthreads.h>
@@ -350,7 +350,7 @@ typedef struct microphone_driver
     * an empty list if no capture devices are available,
     * or \c NULL if there was an error.
     **/
-   struct string_list *(*device_list_new)(const void *driver_context);
+   struct audio_device_list *(*device_list_new)(const void *driver_context);
 
    /**
     * Frees the microphone list that was returned by \c device_list_new.
@@ -362,7 +362,7 @@ typedef struct microphone_driver
     * @param[in] devices Pointer to the device list
     * that was returned by \c device_list_new.
     */
-   void (*device_list_free)(const void *driver_context, struct string_list *devices);
+   void (*device_list_free)(const void *driver_context, struct audio_device_list *devices);
 
    /**
     * Initializes a microphone.
@@ -494,18 +494,29 @@ typedef struct microphone_driver
     * @return Bytes available now, or 0 if none are coming from this call.
     */
    size_t (*wait_readable)(void *driver_context, void *mic_context, size_t len);
+
+   /* Optional pair for the sole capture reader. Lend exactly len bytes
+    * of naturally aligned, contiguous mono samples, or return NULL without
+    * consuming anything. The samples must stay valid through conversion
+    * or resampling until release_read consumes len bytes. No other read
+    * or wait occurs during a loan. */
+   const void *(*borrow_read)(void *mic_context, size_t len);
+   void (*release_read)(void *mic_context, size_t len);
+   /* read() queries the device or waits for a bounded interval and
+    * accepts a short transfer directly into the caller's buffer. */
+   bool bounded_device_read;
+   /* Same lifetime as borrow_read. A successful loan may shorten *len
+    * to the contiguous whole samples available in this device block. */
+   const void *(*borrow_read_some)(void *mic_context, size_t *len);
 } microphone_driver_t;
 
 typedef struct microphone_driver_state
 {
    /**
-    * Backing storage for every int16 and every float staging buffer the
-    * mic pipeline uses. The named buffer pointers below are views into
-    * one of these two blocks and are never freed individually; see
-    * mic_driver_allocate_frames() for the layout. Allocated on first
-    * microphone open, freed by microphone_driver_deinit().
+    * Shared staging storage allocated when needed and freed at deinit.
+    * Integer and float views are mutually exclusive. Device input shares
+    * the resampler output region, as described in mic_driver_allocate_frames().
     */
-   int16_t *arena_int16;
    float   *arena_float;
 
    /**
@@ -518,17 +529,6 @@ typedef struct microphone_driver_state
     * The length of \c input_frames in bytes.
     */
    size_t input_frames_length;
-
-   /**
-    * The buffer that receives samples that have been
-    * converted to floating-point format, if necessary.
-    */
-   float *converted_input_frames;
-
-   /**
-    * The length of \c converted_input_frames in bytes.
-    */
-   size_t converted_input_frames_length;
 
    /**
     * The buffer that stores microphone samples
@@ -567,26 +567,13 @@ typedef struct microphone_driver_state
     */
    size_t resampled_frames_length;
 
-
-   /**
-    * The buffer that stores microphone samples
-    * after they've been resampled
-    * and converted to mono.
-    */
-   float *resampled_mono_frames;
-
-   /**
-    * The length of \c resampled_mono_frames in bytes.
-    */
-   size_t resampled_mono_frames_length;
-
    /**
     * The current microphone driver.
     * Will be a pointer to one of the elements of \c microphone_drivers.
     */
    const microphone_driver_t *driver;
 
-   struct string_list *devices_list;
+   struct audio_device_list *devices_list;
    /* The driver whose device_list_new built devices_list, so its
     * device_list_free releases it, whatever driver is configured or
     * running when the list is next rebuilt. */
@@ -610,6 +597,10 @@ typedef struct microphone_driver_state
    enum resampler_quality resampler_quality;
 
    char resampler_ident[64];
+
+   /* Main thread: the microphone was stopped by audio_driver_set_away()
+    * and is started again when the application comes back. */
+   bool away_stopped;
 } microphone_driver_state_t;
 
 /**
@@ -678,6 +669,15 @@ bool microphone_driver_set_mic_state(retro_microphone_t *microphone, bool state)
 bool microphone_driver_get_mic_state(const retro_microphone_t *microphone);
 
 /**
+ * The microphone interface's version 2 \c get_mic_status: the state of
+ * \c microphone, or with \c NULL of microphone support.
+ *
+ * @see retro_microphone_interface::get_mic_status
+ */
+enum retro_capture_status microphone_driver_get_mic_status(
+      const retro_microphone_t *microphone);
+
+/**
  * Reads a particular number of samples from a microphone
  * and stores it in a buffer.
  * This should be called by the core each frame if there's an active microphone.
@@ -705,6 +705,19 @@ extern microphone_driver_t microphone_null;
  * The ALSA-backed microphone driver.
  */
 extern microphone_driver_t microphone_alsa;
+extern microphone_driver_t microphone_pulse;
+extern microphone_driver_t microphone_jack;
+extern microphone_driver_t microphone_openal;
+extern microphone_driver_t microphone_tinyalsa;
+extern microphone_driver_t microphone_wavein;
+extern microphone_driver_t microphone_oss;
+extern microphone_driver_t microphone_audioio;
+extern microphone_driver_t microphone_asio;
+extern microphone_driver_t microphone_vita;
+extern microphone_driver_t microphone_switch;
+extern microphone_driver_t microphone_web;
+extern microphone_driver_t microphone_opensl;
+extern microphone_driver_t microphone_aaudio;
 
 /**
  * The multithreaded ALSA-backed microphone driver.
@@ -761,6 +774,7 @@ bool microphone_driver_find_driver(
       const char *prefix,
       bool verbosity_enabled);
 
+const char *microphone_driver_step_device(const char *current, bool next);
 bool microphone_driver_get_devices_list(void **ptr);
 
 /* Rebuilds the microphone device list from the configured driver:

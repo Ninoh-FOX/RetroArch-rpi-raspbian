@@ -77,6 +77,12 @@ struct android_app;
 #define ANDROID_DISPLAY_ON       (1 << 2)
 #define ANDROID_DISPLAY_PRIVATE  (1 << 3)
 #define ANDROID_DISPLAY_PHYSICAL (1 << 4)
+#define ANDROID_DISPLAY_REFUSED  (1 << 5)
+#define ANDROID_DISPLAY_DEFAULT  (1 << 6)
+#define ANDROID_DISPLAY_EXTERNAL (1 << 7)
+#define ANDROID_DISPLAY_INTERNAL (1 << 8)
+#define ANDROID_DISPLAY_HDR      (1 << 9)
+#define ANDROID_DISPLAY_HDR_KNOWN (1 << 10)
 
 /* Fingers tracked on each display */
 #define MAX_TOUCH 16
@@ -85,8 +91,8 @@ struct android_app;
  * LTRIGGER, RTRIGGER, BRAKE, GAS */
 #define ANDROID_JOYSTICK_AXES 10
 
-/* What native input reads of a key or a joystick move, from the input
- * queue or from the second display's window */
+/* What native input reads of a key or a joystick move from the input
+ * queue */
 typedef struct android_input_fields
 {
    int64_t event_time; /* ns, AKeyEvent_getEventTime()'s clock */
@@ -173,17 +179,11 @@ struct android_input_reader
    retro_atomic_int_t quit;
 };
 
-/* The least number of keys and stick moves the second display's ring
- * holds; a down or a move leaves room for this many ups */
-#define ANDROID_SECOND_INPUTS    512
-#define ANDROID_SECOND_INPUT_UPS 32
-
 /* A touch on the second display, UI thread to the input poll */
 typedef struct android_second_touch
 {
    int32_t pointer_id;
-   int32_t x;          /* surface pixels */
-   int32_t y;
+   uint32_t pos;       /* surface pixels, VIDEO_POS_PACK */
    int32_t generation; /* nativeSurfaceChanged()'s, for the surface */
    int32_t down;
 } android_second_touch_t;
@@ -194,6 +194,7 @@ struct android_second_surface
 {
    ANativeWindow *window;
    unsigned dims;       /* VIDEO_SCALE_PACK */
+   float peak_nits;     /* the display's, 0 where it reports none */
    int generation;
    int request;         /* the show request it was made for */
 };
@@ -202,9 +203,6 @@ struct android_second_display
 {
    /* android_second_touch_t records, UI thread to app thread */
    retro_spsc_t touches;
-   /* android_input_fields_t records: the keys and stick moves its
-    * window received, UI thread to app thread */
-   retro_spsc_t inputs;
    /* The newest surface not yet taken, struct android_second_surface *;
     * the taker owns it. UI thread in, video thread out. */
    retro_atomic_ptr_t surface;
@@ -221,6 +219,9 @@ struct android_second_display
    /* Video thread: a hide sent while no window held anything; the
     * surfaces made for earlier requests are given up, 0 none */
    retro_atomic_int_t released;
+   /* UI thread in, or the app thread when it could not ask; app thread
+    * out: the number of the last move Java could not start, 0 none */
+   retro_atomic_int_t move_failed;
 };
 
 /* Request number @a was sent before @b; wrap-safe */
@@ -285,8 +286,8 @@ struct android_app
    int destroy_from_framework;
 
    /*  Below are "private" implementation of RA code. */
-   /* Written by the app thread when the focus of its two windows
-    * changes (android_focus.h), read by the video thread in
+   /* Written by the app thread when the Activity's window gains or
+    * loses the focus (android_focus.h), read by the video thread in
     * dispserv_android.c. */
    retro_atomic_int_t unfocused;
    /* App thread only */
@@ -303,13 +304,13 @@ struct android_app
    float    gravity_accum_y;
    unsigned gravity_sample_count;
    bool     gravity_calibrated;
-   char current_ime[NAME_MAX_LENGTH];
+   char controller_ime[NAME_MAX_LENGTH];
    bool input_alive;
-   int16_t analog_state[DEFAULT_MAX_PADS][MAX_AXIS];
    int8_t hat_state[DEFAULT_MAX_PADS][2];
    jmethodID getIntent;
    jmethodID onRetroArchExit;
    jmethodID getStringExtra;
+   jmethodID getLaunchPaths;
    jmethodID clearPendingIntent;
    jmethodID hasPendingIntent;
    jmethodID getPendingIntentConfigPath;
@@ -322,31 +323,50 @@ struct android_app
    jmethodID isAndroidTV;
    jmethodID getRefreshRate;
    jmethodID getHdrMaxLuminance;
-   jmethodID getDisplayModes;
-   jmethodID getCurrentDisplayModeId;
+   jmethodID getDisplayModeSnapshot;
+   jmethodID getCurrentDisplayInfo;
    jmethodID setDisplayModeId;
-   jmethodID getPowerstate;
-   jmethodID getBatteryLevel;
+   jmethodID getVersionCodeExtra;
+   jmethodID getInstalledVersionCode;
+   jmethodID isInputDevicePresent;
+   jmethodID lookupInputDevice;
+   jmethodID getInputDeviceName;
+   jmethodID lookupInputDeviceName;
+   jmethodID keyboardIdsDiffer;
+   jmethodID getInputDeviceHardwareIds;
+   jmethodID readClipboardText;
+   jmethodID readClipboardFile;
+   jmethodID readClipboardFiles;
+   jmethodID writeClipboardText;
+   jmethodID readClipboardImage;
+   jmethodID getControllerIme;
+   jmethodID getAudioDefaults;
+   jmethodID getAudioOutputs;
+   jmethodID getAudioInputs;
+   jmethodID ensureMicrophonePermission;
+   jmethodID getAudioOutputInfo;
+   jmethodID getAudioOutputName;
+   jmethodID getAudioDeviceCaps;
+   jmethodID getBatteryStatus;
    jmethodID setSustainedPerformanceMode;
    jmethodID setNetplayWifiLock;
    jmethodID getInternetState;
    jmethodID setWindowSettings;
    jmethodID setScreenOrientation;
    jmethodID getUserLanguageString;
+   jmethodID isAlphabeticKeyboard;
    jmethodID doVibrate;
    jmethodID doVibrateJoypad;
-   jmethodID doVibrateUSB;
    jmethodID doHapticFeedback;
 
    jmethodID isPlayStoreBuild;
    jmethodID isMetaQuestBuild;
    jmethodID getAvailableCores;
-   jmethodID getInstalledCores;
+   jmethodID isCoreInstalled;
    jmethodID downloadCore;
    jmethodID deleteCore;
 
-   jmethodID getVolumeCount;
-   jmethodID getVolumePath;
+   jmethodID getVolumePaths;
    jmethodID inputGrabMouse;
 
    jmethodID isScreenReaderEnabled;
@@ -355,6 +375,12 @@ struct android_app
    jmethodID showKeyboard;
    jmethodID hideKeyboard;
    jmethodID setSecondDisplay;
+   jmethodID renewSecondSurface;
+   jmethodID moveToDisplay;
+   jmethodID setBlankDisplays;
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+   jmethodID addSafeStartShortcut;
+#endif
 
    /* Written by the Android UI thread in onContentRectChanged(), read by
     * the video thread in the context drivers, with no lock on either
@@ -497,14 +523,7 @@ enum
     * surface or the display list changed, so the screens' windows get
     * another try.
     */
-   APP_CMD_SECOND_WINDOW_CHANGED,
-
-   /**
-    * Commands from the second display's controller, no ticket: its
-    * window gained focus, or lost it or went.
-    */
-   APP_CMD_SECOND_GAINED_FOCUS,
-   APP_CMD_SECOND_LOST_FOCUS
+   APP_CMD_SECOND_WINDOW_CHANGED
 };
 
 /* The JNI exception guard and call wrappers live in
@@ -571,6 +590,24 @@ extern struct android_app *g_android;
  * they arrive. */
 void android_second_display_request(unsigned ordinal, bool given_up);
 
+/* Any native thread, never waits: asks Java to replace the second
+ * display's surface of generation @generation with a new one, which
+ * comes as any other. False where Java could not be asked. */
+bool android_second_surface_renew(int generation);
+
+/* App thread, never waits: asks Java to cover the displays whose ids
+ * are the @count in @ids with black, and no others. */
+void android_blank_displays_request(const int *ids, unsigned count);
+
+/* App thread: asks Java to move RetroArch's Activity onto the display
+ * whose id is @display_id; @move numbers the move. One-way: posts and
+ * returns. */
+void android_activity_move_request(int display_id, unsigned move);
+
+/* App thread: once, the number of the last move Java could not start;
+ * 0 for none. */
+unsigned android_activity_move_failed(void);
+
 /* Releases a surface's window and frees it. Any thread that owns it. */
 void android_second_surface_free(struct android_second_surface *node);
 
@@ -581,6 +618,15 @@ void frontend_android_get_manufacturer_model(char *s, size_t len);
 void frontend_android_get_version(int32_t *major, int32_t *minor, int32_t *rel);
 
 void frontend_android_get_version_sdk(int32_t *sdk);
+
+/* Resolves @path, symlinks included, into @s; true only when the
+ * result lies in one of the app's own core folders.  Open @s, not
+ * @path: the checked path is then the opened one. */
+bool android_core_path_resolve(const char *path, char *s, size_t len);
+
+/* ApplicationInfo.dataDir's cores folder, which no intent extra moves;
+ * NULL when it couldn't be read */
+const char *android_app_cores_dir(void);
 
 bool is_screen_reader_enabled(void);
 

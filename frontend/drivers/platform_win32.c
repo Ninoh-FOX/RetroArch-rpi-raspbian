@@ -16,11 +16,18 @@
  */
 
 #include <stdint.h>
+#include <limits.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include <retro_miscellaneous.h>
 #include <windows.h>
+#if !defined(_XBOX) && !defined(__WINRT__)
+#include <shellapi.h>
+#include <shlobj.h>
+#endif
 #if defined(_WIN32) && !defined(_XBOX)
 #include <process.h>
 #endif
@@ -33,8 +40,11 @@
 #include <boolean.h>
 #include <compat/strl.h>
 #include <dynamic/dylib.h>
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #include <file/file_path.h>
+#ifdef HAVE_COMPRESSION
+#include <file/archive_file.h>
+#endif
 #include <string/stdstring.h>
 #include <encodings/utf.h>
 #include <features/features_cpu.h>
@@ -48,6 +58,10 @@
 #endif
 
 #include "../frontend_driver.h"
+#include "../clipboard.h"
+#ifdef HAVE_CLIPBOARD_IMAGE_WRITE
+#include <formats/image.h>
+#endif
 #include "../../configuration.h"
 #include "../../defaults.h"
 #include "../../paths.h"
@@ -78,6 +92,364 @@
 
 #ifndef SM_SERVERR2
 #define SM_SERVERR2 89
+#endif
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+/* Windows 95 has the ANSI code page converters, but may lack CP_UTF8. */
+static char *clipboard_wide_to_utf8(const wchar_t *wide, size_t units)
+{
+   size_t bytes;
+   char *utf8;
+   if (units > SIZE_MAX / 4 ||
+         !utf16_conv_utf8(NULL, &bytes, (const uint16_t*)wide, units))
+      return NULL;
+   if (!(utf8 = (char*)malloc(bytes + 1)))
+      return NULL;
+   utf16_conv_utf8((uint8_t*)utf8, &bytes, (const uint16_t*)wide, units);
+   utf8[bytes] = 0;
+   return utf8;
+}
+
+static char *clipboard_ansi_to_utf8(const char *ansi, int length)
+{
+   int units = MultiByteToWideChar(CP_ACP, 0, ansi, length, NULL, 0);
+   wchar_t *wide;
+   char *utf8 = NULL;
+   if (units <= 0 || !(wide = (wchar_t*)calloc(units, sizeof(*wide))))
+      return NULL;
+   if (MultiByteToWideChar(CP_ACP, 0, ansi, length, wide, units))
+      utf8 = clipboard_wide_to_utf8(wide, units - 1);
+   free(wide);
+   return utf8;
+}
+
+/* Read the packed DROPFILES list in place. Windows 9x can publish the
+ * ANSI form and does not need the wide Shell query entry points. */
+static char *win32_clipboard_drop_paths(const DROPFILES *drop, size_t size,
+      bool multiple)
+{
+   const char *names;
+   const wchar_t *wide = NULL;
+   size_t i, units, separators = 0;
+   char *result;
+   if (size < sizeof(*drop) || drop->pFiles < sizeof(*drop) ||
+         drop->pFiles >= size)
+      return NULL;
+   names = (const char*)drop + drop->pFiles;
+   units = size - drop->pFiles;
+   if (drop->fWide)
+   {
+      if (drop->pFiles % sizeof(wchar_t))
+         return NULL;
+      wide = (const wchar_t*)names;
+      units /= sizeof(*wide);
+   }
+   /* Require the final double NUL inside the locked allocation. Convert
+    * the whole list once, preserving its embedded NULs until after decoding. */
+   for (i = 0; i + 1 < units; i++)
+   {
+      unsigned ch = wide ? wide[i] : (unsigned char)names[i];
+      if (ch == '\r' || ch == '\n')
+         return NULL;
+      if (ch)
+         continue;
+      if (!i)
+         return NULL;
+      if (wide ? !wide[i + 1] : !names[i + 1])
+         break;
+      if (!multiple)
+         return NULL;
+      separators++;
+   }
+   if (i + 1 >= units || (!wide && i >= INT_MAX))
+      return NULL;
+   result = wide ? clipboard_wide_to_utf8(wide, i)
+                 : clipboard_ansi_to_utf8(names, (int)i + 1);
+   if (result)
+   {
+      char *p = result;
+      while (separators)
+      {
+         p += strlen(p);
+         *p++ = '\n';
+         separators--;
+      }
+   }
+   return result;
+}
+
+static char *win32_clipboard_read_drop(bool multiple)
+{
+   HANDLE handle;
+   DROPFILES *drop;
+   char *result = NULL;
+   if (!IsClipboardFormatAvailable(CF_HDROP) || !OpenClipboard(NULL))
+      return NULL;
+   handle = GetClipboardData(CF_HDROP);
+   drop = handle ? (DROPFILES*)GlobalLock(handle) : NULL;
+   if (drop)
+   {
+      result = win32_clipboard_drop_paths(drop, GlobalSize(handle), multiple);
+      GlobalUnlock(handle);
+   }
+   CloseClipboard();
+   return result;
+}
+
+#include <vfs/vfs_mtp.h>
+
+char *frontend_clipboard_get_file(void)
+{
+   char *file = win32_clipboard_read_drop(false);
+#ifdef VFS_HAVE_MTP
+   if (!file && vfs_mtp_available())
+   {
+      UINT format = RegisterClipboardFormatA("Shell IDList Array");
+      if (format && IsClipboardFormatAvailable(format) && OpenClipboard(NULL))
+      {
+         /* Resolving an Explorer folder can call into a device driver.
+          * Release the clipboard before making any Shell calls. */
+         HANDLE data = GetClipboardData(format);
+         HGLOBAL copy = data ? (HGLOBAL)OleDuplicateData(data, format, 0) : NULL;
+         CloseClipboard();
+         if (copy)
+         {
+            file = vfs_mtp_shell_folder(copy);
+            GlobalFree(copy);
+         }
+      }
+   }
+#endif
+   return file;
+}
+
+char *frontend_clipboard_get_files(void)
+{
+   return win32_clipboard_read_drop(true);
+}
+
+static HWND win32_clipboard_owner(void)
+{
+   HWND owner = GetActiveWindow();
+   if (!owner)
+   {
+      DWORD pid = 0;
+      owner = GetForegroundWindow();
+      if (!owner || !GetWindowThreadProcessId(owner, &pid) || pid != GetCurrentProcessId())
+         return NULL;
+   }
+   return owner;
+}
+
+#ifdef HAVE_CLIPBOARD_IMAGE_WRITE
+bool frontend_clipboard_set_image(const struct texture_image *image)
+{
+   HWND owner = win32_clipboard_owner();
+   size_t pixels, i;
+   HGLOBAL block;
+   BITMAPINFOHEADER *header;
+   uint32_t *dst;
+   if (!owner || !image->pixels || !image->width || !image->height
+         || image->width > CLIPBOARD_MAX_PIXELS / image->height
+         || image->pix10 || image->fp16)
+      return false;
+   pixels = (size_t)image->width * image->height;
+   block = GlobalAlloc(GHND, sizeof(*header) + pixels * sizeof(*dst));
+   if (!block)
+      return false;
+   header = (BITMAPINFOHEADER*)GlobalLock(block);
+   if (header)
+   {
+      header->biSize = sizeof(*header);
+      header->biWidth = image->width;
+      header->biHeight = -(LONG)image->height;
+      header->biPlanes = 1;
+      header->biBitCount = 32;
+      header->biCompression = BI_RGB;
+      dst = (uint32_t*)(header + 1);
+      if (!image->supports_rgba)
+         memcpy(dst, image->pixels, pixels * sizeof(*dst));
+      else
+         for (i = 0; i < pixels; i++)
+         {
+            uint32_t v = image->pixels[i];
+            dst[i] = (v & 0xff00ff00u) | ((v & 0xff) << 16) | ((v >> 16) & 0xff);
+         }
+      GlobalUnlock(block);
+      /* The foreground window may be on the video thread. EmptyClipboard
+       * synchronously notifies the old owner, so making that window the
+       * owner can make a later copy wait for a busy renderer. Publish
+       * eagerly from a hidden window belonging to this thread instead.
+       * Windows keeps the DIB after the temporary owner is destroyed. */
+      owner = CreateWindowExA(0, "STATIC", NULL, WS_POPUP,
+            0, 0, 0, 0, NULL, NULL, GetModuleHandle(NULL), NULL);
+      if (owner)
+      {
+         bool ok = false;
+         if (OpenClipboard(owner))
+         {
+            ok = EmptyClipboard() && SetClipboardData(CF_DIB, block);
+            CloseClipboard();
+         }
+         DestroyWindow(owner);
+         if (ok)
+            return true;
+      }
+   }
+   GlobalFree(block);
+   return false;
+}
+#endif
+
+bool frontend_clipboard_get_image(struct clipboard_image *image)
+{
+   BITMAP bitmap;
+   BITMAPINFO info;
+   HBITMAP handle;
+   HDC dc;
+   bool ok = false;
+#ifdef HAVE_RPNG
+   UINT png = RegisterClipboardFormatA("PNG");
+   if (png && IsClipboardFormatAvailable(png) && OpenClipboard(NULL))
+   {
+      HANDLE h = GetClipboardData(png);
+      char *bytes = h ? (char*)GlobalLock(h) : NULL;
+      if (bytes)
+      {
+         ok = frontend_clipboard_decode_png(bytes, GlobalSize(h), image);
+         GlobalUnlock(h);
+      }
+      CloseClipboard();
+      if (ok)
+         return true;
+   }
+#endif
+   if (!IsClipboardFormatAvailable(CF_BITMAP) || !OpenClipboard(NULL))
+      return false;
+   handle = (HBITMAP)GetClipboardData(CF_BITMAP);
+   if (handle && GetObject(handle, sizeof(bitmap), &bitmap) &&
+         bitmap.bmWidth > 0 && bitmap.bmHeight > 0 &&
+         (unsigned)bitmap.bmWidth <= CLIPBOARD_MAX_PIXELS / (unsigned)bitmap.bmHeight &&
+         (dc = GetDC(NULL)) != NULL)
+   {
+      memset(&info, 0, sizeof(info));
+      info.bmiHeader.biSize = sizeof(info.bmiHeader);
+      info.bmiHeader.biWidth = bitmap.bmWidth;
+      info.bmiHeader.biHeight = -bitmap.bmHeight;
+      info.bmiHeader.biPlanes = 1;
+      info.bmiHeader.biBitCount = 32;
+      image->pixels = (uint32_t*)malloc((size_t)bitmap.bmWidth * bitmap.bmHeight * 4);
+      if (image->pixels && GetDIBits(dc, handle, 0, bitmap.bmHeight,
+               image->pixels, &info, DIB_RGB_COLORS) == bitmap.bmHeight)
+      {
+         image->width = bitmap.bmWidth;
+         image->height = bitmap.bmHeight;
+         ok = true;
+      }
+      else
+      {
+         free(image->pixels);
+         image->pixels = NULL;
+      }
+      ReleaseDC(NULL, dc);
+   }
+   CloseClipboard();
+   return ok;
+}
+
+char *frontend_clipboard_get_text(void)
+{
+   UINT format = IsClipboardFormatAvailable(CF_UNICODETEXT)
+      ? CF_UNICODETEXT : CF_TEXT;
+   HANDLE handle;
+   void *data;
+   char *result = NULL;
+   if (!OpenClipboard(NULL))
+      return NULL;
+   handle = GetClipboardData(format);
+   if (handle && (data = GlobalLock(handle)) != NULL)
+   {
+      size_t size = GlobalSize(handle);
+      if (format == CF_UNICODETEXT)
+      {
+         size_t i;
+         const wchar_t *wide = (const wchar_t*)data;
+         for (i = 0; i < size / sizeof(*wide); i++)
+            if (!wide[i])
+            {
+               result = clipboard_wide_to_utf8(wide, i);
+               break;
+            }
+      }
+      else if (memchr(data, 0, size))
+         result = clipboard_ansi_to_utf8((const char*)data, -1);
+      GlobalUnlock(handle);
+   }
+   CloseClipboard();
+   return result;
+}
+
+bool frontend_clipboard_set_text(const char *text)
+{
+   HWND owner = win32_clipboard_owner();
+   UINT format = (GetVersion() & 0x80000000UL) ? CF_TEXT : CF_UNICODETEXT;
+   wchar_t *wide;
+   size_t units, bytes;
+   HGLOBAL handle = NULL;
+   wchar_t *temporary = NULL;
+   bool ok = false;
+
+   if (!owner || !text || (bytes = strlen(text)) >= SIZE_MAX / sizeof(*wide))
+      return false;
+   if (format == CF_UNICODETEXT)
+   {
+      /* The UTF-8 byte count bounds the number of UTF-16 units. Zero the
+       * unused tail because clipboard storage is visible to other apps. */
+      handle = GlobalAlloc(GHND, (bytes + 1) * sizeof(*wide));
+      wide = handle ? (wchar_t*)GlobalLock(handle) : NULL;
+   }
+   else
+      wide = temporary = (wchar_t*)malloc((bytes + 1) * sizeof(*wide));
+   if (wide)
+   {
+      units = utf8_conv_utf16((uint16_t*)wide, bytes + 1, text, bytes + 1);
+      ok = units && !wide[units - 1];
+      if (format == CF_UNICODETEXT)
+         GlobalUnlock(handle);
+      else if (ok)
+      {
+         int count = WideCharToMultiByte(CP_ACP, 0, wide, -1, NULL, 0, NULL, NULL);
+         char *ansi;
+         handle = count ? GlobalAlloc(GHND, count) : NULL;
+         ansi = handle ? (char*)GlobalLock(handle) : NULL;
+         ok = ansi && WideCharToMultiByte(CP_ACP, 0, wide, -1, ansi, count, NULL, NULL);
+         if (ansi)
+            GlobalUnlock(handle);
+      }
+   }
+   free(temporary);
+   if (ok && OpenClipboard(owner))
+   {
+      ok = EmptyClipboard() && SetClipboardData(format, handle);
+      CloseClipboard();
+   }
+   else
+      ok = false;
+   if (handle && !ok)
+      GlobalFree(handle);
+   return ok;
+}
+#endif
+
+#if defined(HAVE_COMPRESSION) && !defined(_XBOX) && !defined(__WINRT__) && !defined(LEGACY_WIN32)
+typedef struct frontend_win32_process_string
+{
+   USHORT length;
+   USHORT capacity;
+   WCHAR *text;
+} frontend_win32_process_string_t;
+typedef LONG (WINAPI *frontend_win32_process_query_t)(HANDLE, ULONG,
+      void *, ULONG, ULONG *);
 #endif
 
 enum platform_win32_flags
@@ -146,6 +518,7 @@ const struct win32_lang_pair win32_lang_pairs[] =
    {0x12,   RETRO_LANGUAGE_KOREAN},
    {0x11,   RETRO_LANGUAGE_JAPANESE},
    {0x10,   RETRO_LANGUAGE_ITALIAN},
+   {0xd,    RETRO_LANGUAGE_HEBREW},
    {0xc,    RETRO_LANGUAGE_FRENCH},
    {0xa,    RETRO_LANGUAGE_SPANISH},
    {0x9,    RETRO_LANGUAGE_ENGLISH},
@@ -1212,7 +1585,7 @@ enum frontend_architecture frontend_win32_get_arch(void)
 static int frontend_win32_parse_drive_list(void *data, bool load_content)
 {
 #ifdef HAVE_MENU
-   file_list_t *list = (file_list_t*)data;
+   menu_rows_t *list = (menu_rows_t*)data;
    enum msg_hash_enums enum_idx = load_content ?
          MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR :
          MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -1485,7 +1858,10 @@ static void frontend_win32_detach_console(void)
 
 static const char* frontend_win32_get_cpu_model_name(void)
 {
-   cpu_features_get_model_name(win32_cpu_model_name, sizeof(win32_cpu_model_name));
+   /* The CPU does not change: read once, then lent to every caller */
+   if (!win32_cpu_model_name[0])
+      cpu_features_get_model_name(win32_cpu_model_name,
+            sizeof(win32_cpu_model_name));
    return win32_cpu_model_name;
 }
 
@@ -1682,12 +2058,12 @@ static bool create_win32_process(char* cmd, const char * input)
       DWORD dummy;
       HANDLE wr;
       size_t input_len = strlen(input);
-      if (!CreatePipe(&rd, &wr, NULL, input_len))
+      if (!CreatePipe(&rd, &wr, NULL, (DWORD)input_len))
          return false;
 
       SetHandleInformation(rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
-      WriteFile(wr, input, input_len, &dummy, NULL);
+      WriteFile(wr, input, (DWORD)input_len, &dummy, NULL);
       CloseHandle(wr);
 
       si.dwFlags    |= STARTF_USESTDHANDLES;
@@ -1789,7 +2165,8 @@ static bool accessibility_speak_windows(int speed,
 #ifdef HAVE_NVDA
    else if (g_plat_win32_flags & PLAT_WIN32_FLAG_USE_NVDA)
    {
-      wchar_t        *wc = utf8_to_utf16_string_alloc(speak_text);
+      wchar_t speech_buf[256];
+      wchar_t *wc = utf8_to_utf16_string_buf_or_alloc(speak_text, speech_buf, ARRAY_SIZE(speech_buf));
 
       if (!wc || nvda_controller_test_if_running() != 0)
       {
@@ -1797,7 +2174,7 @@ static bool accessibility_speak_windows(int speed,
          /* Fallback on powershell immediately and retry */
          g_plat_win32_flags &= ~PLAT_WIN32_FLAG_USE_NVDA;
          g_plat_win32_flags |= PLAT_WIN32_FLAG_USE_POWERSHELL;
-         if (wc)
+         if (wc != speech_buf)
             free(wc);
          return accessibility_speak_windows(speed, speak_text, priority);
       }
@@ -1808,7 +2185,8 @@ static bool accessibility_speak_windows(int speed,
          nvda_controller_braille_message(wc);
       else
          nvda_controller_speak_text(wc);
-      free(wc);
+      if (wc != speech_buf)
+         free(wc);
    }
 #endif
 #ifdef HAVE_SAPI
@@ -1832,11 +2210,13 @@ static bool accessibility_speak_windows(int speed,
 
       if (SUCCEEDED(hr))
       {
-         wchar_t *wc = utf8_to_utf16_string_alloc(speak_text);
+         wchar_t speech_buf[256];
+         wchar_t *wc = utf8_to_utf16_string_buf_or_alloc(speak_text, speech_buf, ARRAY_SIZE(speech_buf));
          if (!wc)
             return false;
          hr = ISpVoice_Speak(voice_ptr, wc, SPF_ASYNC /*SVSFlagsAsync*/, NULL);
-         free(wc);
+         if (wc != speech_buf)
+            free(wc);
       }
    }
 #endif
@@ -1849,6 +2229,13 @@ static enum rarch_display_type frontend_win32_get_display_type(void)
 {
    return RARCH_DISPLAY_WIN32;
 }
+
+#ifdef HAVE_DYNAMIC
+static const char *frontend_win32_core_name(bool salamander)
+{
+   return salamander ? NULL : "dll";
+}
+#endif
 
 frontend_ctx_driver_t frontend_ctx_win32 = {
    frontend_win32_env_get,         /* env_get   */
@@ -1901,11 +2288,244 @@ frontend_ctx_driver_t frontend_ctx_win32 = {
    NULL,                            /* get_video_driver    */
    NULL,                            /* root_in_drive_list  */
 #if defined(_WIN32) && !defined(_XBOX)
-   frontend_win32_set_power_plan    /* set_power_plan      */
+   frontend_win32_set_power_plan,    /* set_power_plan      */
 #else
-   NULL                             /* set_power_plan      */
+   NULL,                             /* set_power_plan      */
+#endif
+#ifdef HAVE_DYNAMIC
+   frontend_win32_core_name
 #endif
 };
+
+#if !defined(_XBOX) && !defined(__WINRT__)
+#if defined(HAVE_COMPRESSION) && !defined(LEGACY_WIN32)
+/* The returned string borrows query_buffer until the next process query. */
+static WCHAR *frontend_win32_process_text(frontend_win32_process_query_t query,
+      HANDLE process, ULONG kind, void *query_buffer, ULONG capacity)
+{
+   frontend_win32_process_string_t *value =
+      (frontend_win32_process_string_t*)query_buffer;
+   uintptr_t start = (uintptr_t)query_buffer;
+   uintptr_t end = start + capacity;
+   uintptr_t text;
+   if (query(process, kind, query_buffer, capacity, NULL) < 0)
+      return NULL;
+   text = (uintptr_t)value->text;
+   if (text < start + sizeof(*value) || text > end - sizeof(WCHAR)
+         || value->length % sizeof(WCHAR)
+         || value->length > end - text - sizeof(WCHAR))
+      return NULL;
+   value->text[value->length / sizeof(WCHAR)] = 0;
+   return value->text;
+}
+
+struct winrar_member_query
+{
+   const char *archive;
+   const char *basename;
+   size_t archive_len;
+   char *result;
+   bool matched;
+};
+
+static void frontend_win32_match_member(const char *name, void *ctx)
+{
+   struct winrar_member_query *query = (struct winrar_member_query*)ctx;
+   size_t len;
+   if (!string_is_equal(path_basename(name), query->basename))
+      return;
+   if (query->matched)
+   {
+      free(query->result);
+      query->result = NULL;
+      return;
+   }
+   query->matched = true;
+   len = strlen(name);
+   if (len <= PATH_MAX_LENGTH - 2 - query->archive_len)
+   {
+      size_t size = query->archive_len + len + 2;
+      if ((query->result = (char*)malloc(size)))
+         fill_pathname_join_delim(query->result, query->archive, name, '#', size);
+   }
+}
+
+static char *frontend_win32_winrar_member(const char *archive, const char *image)
+{
+   struct winrar_member_query query = {0};
+   query.archive_len = strlen(archive);
+   if (query.archive_len > PATH_MAX_LENGTH - 2)
+      return NULL;
+   query.archive = archive;
+   query.basename = path_basename(image);
+   if (file_archive_visit_names(archive, frontend_win32_match_member, &query))
+      return query.result;
+   free(query.result);
+   return NULL;
+}
+
+/* WinRAR passes one extracted file. Its temporary directory identifies the
+ * source process; recover the archive only during argument conversion at startup. */
+static char *frontend_win32_winrar_image(const char *image)
+{
+   const char *component;
+   char *tail;
+   unsigned long pid;
+   HANDLE process;
+   HMODULE ntdll;
+   frontend_win32_process_query_t query;
+   void *query_buffer;
+   WCHAR *value;
+   LPWSTR *arguments = NULL;
+   char *result = NULL;
+   int count = 0;
+   int i;
+   if (path_is_media_type(image) != RARCH_CONTENT_IMAGE)
+      return NULL;
+   component = strstr(image, "Rar$DIa");
+   if (!component || component == image
+         || (component[-1] != '\\' && component[-1] != '/'))
+      return NULL;
+   if (component[7] < '1' || component[7] > '9')
+      return NULL;
+   pid = strtoul(component + 7, &tail, 10);
+   if (!pid || tail == component + 7 || *tail++ != '.')
+      return NULL;
+   if (*tail < '0' || *tail > '9')
+      return NULL;
+   while (*tail >= '0' && *tail <= '9')
+      tail++;
+   if (strncmp(tail, ".rartemp", 8)
+         || (tail[8] != '\\' && tail[8] != '/'))
+      return NULL;
+   ntdll = GetModuleHandleA("ntdll.dll");
+   query = ntdll ? (frontend_win32_process_query_t)
+      GetProcAddress(ntdll, "NtQueryInformationProcess") : NULL;
+   if (!query)
+      return NULL;
+   process = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, (DWORD)pid);
+   if (!process)
+      return NULL;
+   query_buffer = malloc(65536 + sizeof(frontend_win32_process_string_t));
+   if (!query_buffer)
+   {
+      CloseHandle(process);
+      return NULL;
+   }
+   value = frontend_win32_process_text(query, process, 27, query_buffer, 65536);
+   if (value)
+   {
+      WCHAR *name = wcsrchr(value, L'\\');
+      if (name && !lstrcmpiW(name + 1, L"WinRAR.exe"))
+      {
+         value = frontend_win32_process_text(query, process, 60, query_buffer, 65536);
+         if (value)
+            arguments = CommandLineToArgvW(value, &count);
+      }
+   }
+   CloseHandle(process);
+   free(query_buffer);
+   for (i = 1; arguments && i < count; i++)
+   {
+      char buf[MAX_PATH];
+      char *archive = utf16_to_utf8_string_buf_or_alloc(arguments[i], buf, sizeof(buf));
+      const char *ext = archive ? path_get_extension(archive) : NULL;
+      if (ext && (string_is_equal_noncase(ext, "zip")
+               || (string_is_equal_noncase(ext, "rar")
+                  && file_archive_get_rar_file_backend()))
+            && path_is_valid(archive))
+         result = frontend_win32_winrar_member(archive, image);
+      if (archive != buf)
+         free(archive);
+      if (result)
+         break;
+   }
+   if (arguments)
+      LocalFree(arguments);
+   return result;
+}
+#endif
+
+int frontend_win32_main(int argc, char *argv[],
+      int (*entry)(int, char *[], void *))
+{
+   char scratch[2048];
+   char *next = scratch;
+   size_t remaining = sizeof(scratch);
+   char **utf8_argv;
+   int i;
+   int result = 1;
+#if !defined(LEGACY_WIN32)
+   LPWSTR *wide_argv = NULL;
+#ifdef LEGACY_WIN32_RUNTIME
+   if (!win32_needs_local_encoding())
+#endif
+   {
+      wide_argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+      if (!wide_argv)
+         return 1;
+   }
+#endif
+   utf8_argv = (char**)calloc((size_t)argc + 1, 2 * sizeof(*utf8_argv));
+   if (utf8_argv)
+   {
+      /* entry may reorder argv. Keep ownership separate from its pointers. */
+      char **owned = utf8_argv + (size_t)argc + 1;
+      for (i = 0; i < argc; i++)
+      {
+         char *arg;
+#if !defined(LEGACY_WIN32)
+         if (wide_argv && *wide_argv[i])
+            arg = utf16_to_utf8_string_buf_or_alloc(wide_argv[i], next, remaining);
+         else if (!wide_argv && *argv[i])
+#else
+         if (*argv[i])
+#endif
+            arg = local_to_utf8_string_buf_or_alloc(argv[i], next, remaining);
+         else if (remaining)
+         {
+            arg  = next;
+            *arg = '\0';
+         }
+         else
+            arg = (char*)calloc(1, 1);
+         if (!arg)
+            break;
+         if (arg == next)
+         {
+            size_t used = strlen(arg) + 1;
+            next      += used;
+            remaining -= used;
+         }
+         else
+            owned[i] = arg;
+         utf8_argv[i] = arg;
+#if defined(HAVE_COMPRESSION) && !defined(LEGACY_WIN32)
+         if (i > 0)
+         {
+            char *member = frontend_win32_winrar_image(utf8_argv[i]);
+            if (member)
+            {
+               free(owned[i]);
+               owned[i] = member;
+               utf8_argv[i] = member;
+            }
+         }
+#endif
+      }
+      if (i == argc)
+         result = entry(argc, utf8_argv, NULL);
+      for (i = 0; i < argc; i++)
+         free(owned[i]);
+      free(utf8_argv);
+   }
+#if !defined(LEGACY_WIN32)
+   if (wide_argv)
+      LocalFree(wide_argv);
+#endif
+   return result;
+}
+#endif
 
 /* Windows GUI-subsystem entry point.
  *

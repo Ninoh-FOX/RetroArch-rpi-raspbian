@@ -95,6 +95,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -204,6 +205,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -506,6 +508,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 0
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -556,6 +559,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -607,6 +611,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 1
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -656,6 +661,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -768,6 +774,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -877,6 +884,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -1179,6 +1187,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 0
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -1229,6 +1238,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -1280,6 +1290,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 1
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -1329,6 +1340,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -1441,6 +1453,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -1550,6 +1563,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -1852,6 +1866,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 0
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -1902,6 +1917,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -1953,6 +1969,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 1
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -2002,6 +2019,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -2114,6 +2132,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -2223,6 +2242,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -2525,6 +2545,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 0
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -2575,6 +2596,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0
@@ -2626,6 +2648,7 @@
  WM_MOUSEHWHEEL w=0x780000
   -> 0
  WM_POINTERUPDATE w=0x0
+  winraw_handle_message msg=0x0245 wparam=0x0 -> 1
   -> 0
  WM_NCLBUTTONDBLCLK w=0x0
   -> 0
@@ -2675,6 +2698,7 @@
  WM_SYSCOMMAND monitorpower w=0xf170
   -> 0
  WM_IME_ENDCOMPOSITION w=0x0
+  keyboard_event down=1 code=1 char=0x80000000 device=3
   -> 0
  WM_IME_COMPOSITION w=0x0
   -> 0

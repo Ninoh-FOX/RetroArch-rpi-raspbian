@@ -17,6 +17,7 @@
 #define _WAYLAND_COMMON_H
 
 #include <stdint.h>
+#include "../../frontend/clipboard.h"
 #include <time.h>
 #include <boolean.h>
 #include <retro_inline.h>
@@ -135,6 +136,7 @@ static INLINE void wayland_seat_release(struct wl_seat *s)
 #include "../../gfx/common/wayland/content-type-v1.h"
 #include "../../gfx/common/wayland/cursor-shape-v1.h"
 #include "../../gfx/common/wayland/fractional-scale-v1.h"
+#include "../../gfx/common/wayland/xdg-output-unstable-v1.h"
 #include "../../gfx/common/wayland/idle-inhibit-unstable-v1.h"
 #include "../../gfx/common/wayland/pointer-constraints-unstable-v1.h"
 #include "../../gfx/common/wayland/relative-pointer-unstable-v1.h"
@@ -144,7 +146,6 @@ static INLINE void wayland_seat_release(struct wl_seat *s)
 #include "../../gfx/common/wayland_color.h"
 #include "../../gfx/common/wayland_present.h"
 
-struct string_list;
 #include "../../gfx/common/wayland/viewporter.h"
 #include "../../gfx/common/wayland/xdg-decoration-unstable-v1.h"
 #include "../../gfx/common/wayland/xdg-shell.h"
@@ -175,18 +176,16 @@ struct string_list;
 #include <libdecor.h>
 #endif
 
-typedef struct
-{
-   int16_t x;
-   int16_t y;
-   bool active;
-} wayland_touch_data_t;
-
 typedef struct touch_pos
 {
+   /* The surface it went down on: a screen's own window's, or NULL */
+   struct wl_surface *surface;
    int32_t id;
    unsigned x;
    unsigned y;
+   /* The screen's own window it is in; 0 for the main window */
+   unsigned window;
+   unsigned generation;
    bool active;
 } touch_pos_t;
 
@@ -197,9 +196,21 @@ typedef struct output_info
    uint32_t global_id;
    /* The mode the output is running, packed. */
    unsigned dims;
+   /* Logical size from xdg_output, packed; 0 if unavailable. */
+   unsigned logical_dims;
+   struct zxdg_output_v1 *xdg_output;
    unsigned scale;
+   /* Turned 90 or 270: the mode's width is the logical height */
+   bool rotated;
+   /* wl_output v4's name, as gfx_ctx_wl_connector_code() has it */
+   unsigned connector;
    char *make;
    char *model;
+#ifdef HAVE_VIDEO_WINDOWS
+   struct gfx_ctx_wayland_data *wl;
+   /* wl_output v4's, e.g. "DP-2"; NULL below it */
+   char *name;
+#endif
 } output_info_t;
 
 typedef struct display_output
@@ -235,16 +246,25 @@ typedef struct input_ctx_wayland_data
 
    int fd;
 
-   wayland_touch_data_t touches[MAX_TOUCHES]; /* int16_t alignment */
    /* Wayland uses Linux keysyms. */
    uint8_t key_state[UDEV_MAX_KEYS];
 
    struct
    {
       struct wl_surface *surface;
+      /* The screen's own window it is in; 0 for the main window */
+      unsigned window;
+      unsigned generation;
       uint32_t last_pos;   /* VIDEO_POS_PACK */
       uint32_t pos;        /* VIDEO_POS_PACK */
       uint32_t delta;      /* VIDEO_POS_PACK */
+      /* Raw motion not yet a whole pixel, in 1/256 of one, as
+       * wl_fixed_t keeps it (VIDEO_POS_PACK; each half under 256) */
+      uint32_t delta_rem;
+      /* What is left over of a buffer pixel from locked motion, in
+       * 1/(256 * FRACTIONAL_SCALE_V1_DEN) of one (VIDEO_POS_PACK;
+       * each half stays under 30720) */
+      uint32_t locked_rem;
       /* Scroll of the current wl_pointer frame (seat v5+) */
       int axis_120[2];
       int axis_ticks[2];
@@ -253,6 +273,9 @@ typedef struct input_ctx_wayland_data
       bool axis_discrete;
       bool last_valid;
       bool focus;
+      /* Its place and wheel not taken, decided at enter: what is in
+       * flight for a window that has gone stays out */
+      bool gated;
       bool left, right, middle, side, extra;
       bool wu, wd, wl, wr;
    } mouse;
@@ -265,7 +288,13 @@ typedef struct data_offer_ctx
 {
   struct wl_data_offer *offer;
   struct wl_data_device *data_device;
+  struct wl_surface *surface;
+  wl_fixed_t x, y;
+  const char *text_mime;  /* Preferred plain text format offered by the source. */
+  const char *accepted_mime;
   bool is_file_mime_type;
+  const char *image_mime;
+  bool is_gnome_files;
   bool dropped;
   enum wl_data_device_manager_dnd_action supported_actions;
 } data_offer_ctx;
@@ -303,6 +332,8 @@ typedef struct gfx_ctx_wayland_data
    struct wl_compositor *compositor;
    struct wp_viewporter *viewporter;
    struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
+   struct zxdg_output_manager_v1 *xdg_output_manager;
+   uint32_t xdg_output_manager_id;
    struct wl_surface *surface;
    struct xdg_surface *xdg_surface;
    struct wp_viewport *viewport;
@@ -318,7 +349,7 @@ typedef struct gfx_ctx_wayland_data
    wl_present_t present;
    wl_frame_t frame;
    /* The GPUs the GL GPU index chooses from, as published to the menu */
-   struct string_list *gl_gpu_list;
+   struct gfx_gpu_names *gl_gpu_list;
    struct wl_keyboard *wl_keyboard;
    struct wl_pointer  *wl_pointer;
    struct zwp_relative_pointer_v1 *wl_relative_pointer;
@@ -340,6 +371,12 @@ typedef struct gfx_ctx_wayland_data
 #endif
 #endif
    data_offer_ctx *current_drag_offer;
+   data_offer_ctx *clipboard_offer;
+   struct wl_data_source *clipboard_source;
+   const char *clipboard_text;
+   void *clipboard_owner;
+   frontend_clipboard_release_t clipboard_release;
+   uint32_t clipboard_serial;
 #ifdef HAVE_LIBDECOR_H
    struct libdecor *libdecor_context;
    struct libdecor_frame *libdecor_frame;
@@ -412,6 +449,8 @@ typedef struct gfx_ctx_wayland_data
    bool configured;
    bool suspended;
    bool ignore_configuration;
+   /* See wl_configure_names_splash() */
+   bool splash_recorded;
    driver_configure_handler_t driver_configure_handler;
    /* State from xdg_toplevel.configure, held until the compositor's
     * xdg_surface.configure marks it current (xdg-shell latching). */
@@ -430,6 +469,12 @@ typedef struct gfx_ctx_wayland_data
    } cfg_pending;
    bool activated;
    bool reported_display_size;
+#ifdef HAVE_VIDEO_WINDOWS
+   /* The outputs to publish again: one changed, or the main window
+    * went to another */
+   bool video_monitors_dirty;
+   bool video_monitors_own_dirty;
+#endif
 } gfx_ctx_wayland_data_t;
 
 #ifdef HAVE_XKBCOMMON
@@ -449,6 +494,30 @@ void gfx_ctx_wl_cursor_load(gfx_ctx_wayland_data_t *wl);
 
 void flush_wayland_fd(void *data);
 
+#ifdef HAVE_VIDEO_WINDOWS
+/* A keyboard enter or leave: one of a secondary screen's surfaces goes
+ * to its window (gfx/common/wayland_common.c), on the thread that runs
+ * the context. Called on whichever thread handles the seat's events. */
+void wl_video_window_keyboard(gfx_ctx_wayland_data_t *wl,
+      struct wl_surface *surface, bool focused);
+/* Whether a secondary screen's window is open and the surface is not
+ * the main window's: a screen's, or a decoration's. Any thread. */
+bool wl_video_windows_not_main(gfx_ctx_wayland_data_t *wl,
+      struct wl_surface *surface);
+/* The screen whose window @surface is, with its generation, and the
+ * place @sx,@sy on it as one in the window; 0 for none. Any thread. */
+unsigned wl_video_window_point(gfx_ctx_wayland_data_t *wl,
+      struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy,
+      unsigned *generation, uint32_t *pos);
+/* An output's properties changed: secondary screens' windows on it
+ * take its scale again. On the thread that runs the context. */
+void wl_video_windows_rescale(void);
+/* An output changed or went away: what the compositor does to secondary
+ * screens' windows then is not the user's. On the thread that runs the
+ * context. */
+void wl_video_windows_unsettled(void);
+#endif
+
 extern const struct wl_keyboard_listener keyboard_listener;
 
 extern const struct wl_pointer_listener pointer_listener;
@@ -463,6 +532,17 @@ extern const struct wl_seat_listener seat_listener;
 
 extern const struct wp_fractional_scale_v1_listener wp_fractional_scale_v1_listener;
 
+/* A connector's name as compositors give it for a wl_output ("DP-2",
+ * "HDMI-A-1", Mutter's "HDMI-1"), as the kind and number DRM has for
+ * it (DRM_VBLANK_CONNECTOR_CODE); 0 for a name that is not one. */
+unsigned gfx_ctx_wl_connector_code(const char *name);
+
+/* The connector of the output the window is on, 0 for none or one
+ * with no name, for the display server's vblank clock, which keeps
+ * it. Set by the thread that runs the surface's events, read by any. */
+void gfx_ctx_wl_window_connector_set(unsigned code);
+unsigned gfx_ctx_wl_window_connector(void);
+
 extern const struct wl_surface_listener wl_surface_listener;
 
 extern const struct xdg_wm_base_listener xdg_shell_listener;
@@ -474,6 +554,7 @@ extern const struct wl_registry_listener registry_listener;
 
 extern const struct wl_buffer_listener shm_buffer_listener;
 
+void wayland_clipboard_destroy(gfx_ctx_wayland_data_t *wl);
 extern const struct wl_data_device_listener data_device_listener;
 
 extern const struct wl_data_offer_listener data_offer_listener;

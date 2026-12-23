@@ -28,6 +28,7 @@
 #include "../tasks/tasks_internal.h"
 #include "../file_path_special.h"
 #include "../msg_hash.h"
+#include "../core_session.h"
 
 #include "cheevos.h"
 
@@ -381,6 +382,15 @@ static void rcheevos_menu_append_warnings(rcheevos_locals_t* rcheevos_locals, co
          MENU_ENUM_SUBLABEL_ACHIEVEMENT_SERVER_UNREACHABLE,
          MENU_INFO_ACHIEVEMENTS_SERVER_UNREACHABLE);
    }
+
+   if (core_session_pending())
+   {
+      rcheevos_menu_append_action(rcheevos_locals,
+         MSG_CHEEVOS_SESSION_CONSOLE1_NOTICE,
+         MSG_CHEEVOS_SESSION_CONSOLE1_NOTICE,
+         MSG_CHEEVOS_SESSION_CONSOLE1_NOTICE,
+         (enum menu_settings_type)FILE_TYPE_NONE);
+   }
 }
 
 /* The badge an entry shows and whether in its locked (grey) rendition:
@@ -492,6 +502,7 @@ size_t rcheevos_menu_get_badge_path(unsigned menu_offset, char *s, size_t len)
 {
    const rcheevos_locals_t* rcheevos_locals = get_rcheevos_locals();
    char badge_name_buffer[32];
+   char badge_file[48];
    const char *badge_name = NULL;
    bool grayscale         = false;
 
@@ -502,8 +513,10 @@ size_t rcheevos_menu_get_badge_path(unsigned menu_offset, char *s, size_t len)
                badge_name_buffer, sizeof(badge_name_buffer),
                &badge_name, &grayscale))
       return 0;
-   rcheevos_get_local_badge_path(s, len, badge_name, grayscale);
-   return strlen(s);
+   rcheevos_get_local_badge_filename(badge_file, sizeof(badge_file),
+         badge_name, grayscale);
+   rcheevos_get_local_badge_dir(s, len, badge_name, false);
+   return fill_pathname_join(s, s, badge_file, len);
 }
 
 uintptr_t rcheevos_menu_get_badge_texture(unsigned menu_offset)
@@ -885,7 +898,7 @@ void rcheevos_menu_populate(void* data, bool cheevos_enable,
       rcheevos_menu_append_subsets(rcheevos_locals);
 
       /* If hardcore is not completed disabled, add a pause hardcore toggle. */
-      if (cheevos_enable && cheevos_hardcore_mode_enable)
+      if (cheevos_enable && cheevos_hardcore_mode_enable && !core_session_pending())
          rcheevos_menu_append_pause_hardcore(rcheevos_locals);
    }
 

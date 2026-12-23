@@ -112,6 +112,19 @@ struct record_audio_data
    size_t frames;
 };
 
+/* Fill a recorder-owned span with interleaved native int16 samples.
+ * The source and fill callback are borrowed for this push only. */
+typedef void (*record_audio_fill_t)(int16_t *dst, const void *source,
+      size_t first_frame, size_t frames);
+
+enum record_audio_convert_result
+{
+   RECORD_CONVERT_FAILED,
+   RECORD_CONVERT_HANDLED,
+   /* No samples consumed or accounted. Retry this chunk through push_audio. */
+   RECORD_CONVERT_FALLBACK
+};
+
 typedef struct record_driver
 {
    void *(*init)(const struct record_params *params);
@@ -122,6 +135,8 @@ typedef struct record_driver
          const struct record_audio_data *audio_data);
    bool  (*finalize)(void *data);
    const char *ident;
+   enum record_audio_convert_result (*push_audio_convert)(void *data, size_t frames, unsigned channels,
+         record_audio_fill_t fill, const void *source);
 } record_driver_t;
 
 
@@ -207,8 +222,19 @@ extern const record_driver_t *record_drivers[];
 /* Common native GPU controller hooks. Keep one call at frame/runloop sites;
  * platform backends own their worker and snapshot retirement. */
 RETRO_BEGIN_DECLS
+/* Cold registry/capability queries; descriptors are process-lifetime borrows. */
+const record_driver_t *recording_driver_find(const char *ident);
+bool recording_driver_can_stream(const char *ident);
+bool recording_driver_streaming_mode_supported(const char *ident, unsigned mode);
+
 extern const record_driver_t record_nvenc;
 extern const record_driver_t record_metal;
+#ifdef HAVE_PYROWAVE
+extern const record_driver_t record_pyrowave;
+#endif
+#ifdef HAVE_RECORD_VULKAN
+extern const record_driver_t record_vulkan;
+#endif
 #if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_MEDIACODEC_TEST)
 extern const record_driver_t record_mediacodec;
 #endif
@@ -223,11 +249,20 @@ bool recording_gpu_reset_pending(void);
  * GPU poll applies the reinit once, or drops it during content/quit teardown. */
 bool recording_gpu_defer_reinit(int flags);
 void recording_gpu_reinit_poll(void);
+bool recording_gpu_reinit_pending(void);
 bool recording_gpu_defer_start(const record_driver_t *driver);
 bool recording_gpu_cancel_start(void);
 RETRO_END_DECLS
 static INLINE bool recording_is_native_gpu(const record_driver_t *driver)
 {
+#ifdef HAVE_PYROWAVE
+   if (driver == &record_pyrowave)
+      return true;
+#endif
+#ifdef HAVE_RECORD_VULKAN
+   if (driver == &record_vulkan)
+      return true;
+#endif
 #if defined(HAVE_RECORD_MEDIACODEC) || defined(RECORD_MEDIACODEC_TEST)
    if (driver == &record_mediacodec)
       return true;

@@ -26,6 +26,7 @@
 #include <file/config_file.h>
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
+#include <formats/image.h>
 #include <rthreads/rthreads.h>
 #include <retro_dirent.h>
 
@@ -42,11 +43,9 @@
 #include "../runloop.h"
 #include "../verbosity.h"
 #include "../gfx/gfx_thumbnail.h"
+#include "../tasks/tasks_internal.h"
 #include "menu_entries.h"
 #include "menu_driver.h"
-#ifdef HAVE_GFX_WIDGETS
-#include "../gfx/gfx_widgets.h"
-#endif
 #ifdef HAVE_CHEEVOS
 #include "../cheevos/cheevos_menu.h"
 #endif
@@ -66,10 +65,12 @@ static struct
    /* The menu asks for entry values every frame it draws: answer from
     * memory. -2 = not read yet, -1 = nothing saved. */
    int      saved[2];        /* [0] core, [1] game */
+   uint32_t save_count;      /* saves made from the slot list */
+   int      capture_slot;    /* save waiting for its capture, -1 none */
    uint16_t slot_known;      /* bit per slot whose value is cached */
    char     slot_val[POCKET_STATE_SLOT_COUNT][24];
 } pocket_st = { false, true, POCKET_SENSE_DEFAULT, POCKET_PERF_BALANCED, false,
-   -1, 0, { -2, -2 }, 0 };
+   -1, 0, { -2, -2 }, 0, -1, 0 };
 
 static void pocket_cache_reset(void)
 {
@@ -84,10 +85,10 @@ static void pocket_cache_reset(void)
 
 static void pocket_cfg_path(char *s, size_t len)
 {
-   char dir[PATH_MAX_LENGTH];
-   fill_pathname_application_special(dir, sizeof(dir),
+   fill_pathname_application_special(s, len,
          APPLICATION_SPECIAL_DIRECTORY_CONFIG);
-   fill_pathname_join_special(s, dir, POCKET_CFG_FILE, len);
+   fill_pathname_slash(s, len);
+   strlcat(s, POCKET_CFG_FILE, len);
 }
 
 static void pocket_cfg_load(void)
@@ -146,7 +147,7 @@ bool pocket_menu_active(void)
 unsigned pocket_menu_joypad_sense(void)
 {
    pocket_cfg_load();
-   return pocket_st.sense;
+   return pocket_st.enable ? pocket_st.sense : 0;
 }
 
 void pocket_menu_joypad_sense_set(unsigned frames)
@@ -173,26 +174,16 @@ const char *pocket_menu_joypad_sense_label(unsigned frames)
 /* Performance profile                                               */
 /* ---------------------------------------------------------------- */
 
-/* CPUs of the slowest cluster, read once from cpufreq (world-readable,
- * no root). 0 when the part is homogeneous or the files are missing,
- * in which case Power Saving only drops sustained performance. */
-static uint64_t pocket_slow_cores_mask(void)
-{
-   static bool     probed = false;
-   static uint64_t mask   = 0;
 #if defined(__linux__)
-   unsigned long freq[64];
+/* CPUs whose sysfs @leaf holds the lowest value; 0 when all agree. */
+static uint64_t pocket_lowest_cores(const char *leaf)
+{
+   unsigned long val[64];
    unsigned long lo = 0, hi = 0;
-   long n;
+   uint64_t mask    = 0;
+   long n           = sysconf(_SC_NPROCESSORS_CONF);
    int  i;
 
-   if (probed)
-      return mask;
-   probed = true;
-
-   n = sysconf(_SC_NPROCESSORS_CONF);
-   if (n <= 1)
-      return 0;
    if (n > 64)
       n = 64;
 
@@ -202,33 +193,65 @@ static uint64_t pocket_slow_cores_mask(void)
       char buf[32] = {0};
       RFILE *f;
 
-      freq[i] = 0;
-      snprintf(path, sizeof(path),
-            "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+      val[i] = 0;
+      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s",
+            i, leaf);
       if ((f = filestream_open(path, RETRO_VFS_FILE_ACCESS_READ,
                   RETRO_VFS_FILE_ACCESS_HINT_NONE)))
       {
          if (filestream_gets(f, buf, sizeof(buf)))
-            freq[i] = strtoul(buf, NULL, 10);
+            val[i] = strtoul(buf, NULL, 10);
          filestream_close(f);
       }
-      if (!freq[i])
+      if (!val[i])
          return 0;
-      if (!lo || freq[i] < lo)
-         lo = freq[i];
-      if (freq[i] > hi)
-         hi = freq[i];
+      if (!lo || val[i] < lo)
+         lo = val[i];
+      if (val[i] > hi)
+         hi = val[i];
    }
 
-   if (lo == hi)
-      return 0;
-   for (i = 0; i < n; i++)
-      if (freq[i] == lo)
-         mask |= (uint64_t)1 << i;
-#else
-   probed = true;
+   if (lo != hi)
+      for (i = 0; i < n; i++)
+         if (val[i] == lo)
+            mask |= (uint64_t)1 << i;
+   return mask;
+}
+#endif
+
+/* CPUs of the slowest cluster, read once; 0 when unknown. Capacity
+ * first: both clusters of some parts (T618) share a maximum clock. */
+static uint64_t pocket_slow_cores_mask(void)
+{
+   static uint64_t mask = 0;
+#if defined(__linux__)
+   static bool probed   = false;
+   if (!probed)
+   {
+      probed = true;
+      if (!(mask = pocket_lowest_cores("cpu_capacity")))
+         mask = pocket_lowest_cores("cpufreq/cpuinfo_max_freq");
+   }
 #endif
    return mask;
+}
+
+static bool pocket_thread_affinity(uint64_t mask)
+{
+#ifdef HAVE_THREADS
+   return sthread_set_current_affinity(mask);
+#else
+   return false;
+#endif
+}
+
+static bool pocket_thread_fast(void)
+{
+#ifdef HAVE_THREADS
+   return sthread_prefer_fast_cores();
+#else
+   return false;
+#endif
 }
 
 #if defined(__linux__)
@@ -337,9 +360,7 @@ static void pocket_perf_apply(unsigned profile)
 {
    settings_t *settings = config_get_ptr();
    bool sustained       = settings ? settings->bools.sustained_performance_mode : false;
-#ifdef HAVE_THREADS
    bool prefer_fast     = settings ? settings->bools.thread_prefer_fast_cores : false;
-#endif
 
 #if defined(__linux__)
    if (profile != POCKET_PERF_SAVER)
@@ -354,23 +375,21 @@ static void pocket_perf_apply(unsigned profile)
 #if defined(__linux__)
             if (!slow || !pocket_process_affinity(slow))
 #else
-            if (!slow || !sthread_set_current_affinity(slow))
+            if (!slow || !pocket_thread_affinity(slow))
 #endif
-               sthread_set_current_affinity(0);
+               pocket_thread_affinity(0);
             sustained = false;
          }
          break;
       case POCKET_PERF_MAX:
-         if (!sthread_prefer_fast_cores())
-            sthread_set_current_affinity(0);
+         if (!pocket_thread_fast())
+            pocket_thread_affinity(0);
          sustained = true;
          break;
       default:
          /* RetroArch's own choice, as if no profile were set */
-#ifdef HAVE_THREADS
-         if (!(prefer_fast && sthread_prefer_fast_cores()))
-#endif
-            sthread_set_current_affinity(0);
+         if (!(prefer_fast && pocket_thread_fast()))
+            pocket_thread_affinity(0);
          break;
    }
 
@@ -411,8 +430,6 @@ void pocket_menu_perf_set(unsigned profile)
  * for the game: the layout core and game overrides use. */
 static bool pocket_perf_path(bool rom, char *s, size_t len, bool create)
 {
-   char dir[PATH_MAX_LENGTH];
-   char core_dir[PATH_MAX_LENGTH];
    rarch_system_info_t *sys = &runloop_state_get_ptr()->system;
    const char *core_name    = sys ? sys->info.library_name : NULL;
    const char *name         = core_name;
@@ -429,14 +446,15 @@ static bool pocket_perf_path(bool rom, char *s, size_t len, bool create)
          return false;
    }
 
-   fill_pathname_application_special(dir, sizeof(dir),
+   fill_pathname_application_special(s, len,
          APPLICATION_SPECIAL_DIRECTORY_CONFIG);
-   fill_pathname_join_special(core_dir, dir, core_name, sizeof(core_dir));
-   fill_pathname_join_special_ext(s, dir, core_name, name,
-         POCKET_PERF_EXT, len);
-   if (create && !path_is_directory(core_dir))
-      path_mkdir(core_dir);
-   return true;
+   fill_pathname_slash(s, len);
+   strlcat(s, core_name, len);
+   if (create && !path_is_directory(s))
+      path_mkdir(s);
+   fill_pathname_slash(s, len);
+   strlcat(s, name, len);
+   return strlcat(s, POCKET_PERF_EXT, len) < len;
 }
 
 static int pocket_perf_read(bool rom)
@@ -554,6 +572,7 @@ void pocket_menu_frame(void)
 void pocket_menu_content_unloaded(void)
 {
    pocket_cache_reset();
+   pocket_st.capture_slot = -1;
    pocket_st.perf_pending = -1;
    if (pocket_st.perf_applied)
       pocket_perf_apply(POCKET_PERF_BALANCED);
@@ -602,6 +621,19 @@ void pocket_menu_slot_value(int slot, char *s, size_t len)
    strlcpy(s, val, len);
 }
 
+uint32_t pocket_menu_save_count(void)
+{
+   return pocket_st.save_count;
+}
+
+bool pocket_menu_take_capture(int slot)
+{
+   if (slot < 0 || pocket_st.capture_slot != slot)
+      return false;
+   pocket_st.capture_slot = -1;
+   return true;
+}
+
 int pocket_menu_slot_run(bool save, int slot)
 {
    settings_t *settings = config_get_ptr();
@@ -618,21 +650,9 @@ int pocket_menu_slot_run(bool save, int slot)
 
    if (save)
    {
-      runloop_state_t *runloop_st = runloop_state_get_ptr();
-      bool old_thumbnail          = settings->bools.savestate_thumbnail_enable;
-      char png[PATH_MAX_LENGTH];
-
-      /* Menu drivers cache a slot's thumbnail by path: drop the old one
-       * so the list shows the new capture. The state itself is left for
-       * the core to overwrite, which keeps Undo Save State working. */
-      gfx_savestate_thumbnail_get_path(png, sizeof(png),
-            runloop_st->name.savestate, slot);
-      if (path_is_valid(png))
-         filestream_delete(png);
-
-      settings->bools.savestate_thumbnail_enable = true;
-      ok = command_event(CMD_EVENT_SAVE_STATE, NULL);
-      settings->bools.savestate_thumbnail_enable = old_thumbnail;
+      pocket_st.capture_slot = slot;
+      if (!(ok = command_event(CMD_EVENT_SAVE_STATE, NULL)))
+         pocket_st.capture_slot = -1;
    }
    else
       ok = command_event(CMD_EVENT_LOAD_STATE, NULL);
@@ -643,18 +663,8 @@ int pocket_menu_slot_run(bool save, int slot)
    if (!ok)
       return -1;
 
-#if defined(HAVE_GFX_WIDGETS) && defined(HAVE_SCREENSHOTS)
-   if (save && dispwidget_get_ptr()->active)
-   {
-      runloop_state_t *runloop_st = runloop_state_get_ptr();
-      char png[PATH_MAX_LENGTH];
-      char name[8];
-      gfx_savestate_thumbnail_get_path(png, sizeof(png),
-            runloop_st->name.savestate, slot);
-      snprintf(name, sizeof(name), "%d", slot);
-      gfx_widget_state_slot_show(dispwidget_get_ptr(), name, png);
-   }
-#endif
+   if (save)
+      pocket_st.save_count++;
 
    /* One press: back to the game, as Resume does */
    command_event(CMD_EVENT_RESUME, NULL);
@@ -694,7 +704,7 @@ bool pocket_menu_slot_list_is_save(void)
 bool pocket_menu_in_context(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *stack         = menu_st && menu_st->entries.list
+   menu_rows_t *stack         = menu_st && menu_st->entries.list
          ? MENU_LIST_GET(menu_st->entries.list, 0) : NULL;
    size_t i;
 
@@ -736,6 +746,26 @@ static struct
    bool     visible;
 } pocket_badge;
 
+/* Large badge size and its margin, on a display of @video_dims */
+static unsigned pocket_badge_size(unsigned video_dims, float *margin)
+{
+   unsigned w    = VIDEO_SCALE_W(video_dims);
+   unsigned h    = VIDEO_SCALE_H(video_dims);
+   unsigned size = ((w < h ? w : h) * 3) / 10;
+   *margin       = (float)size / 12.0f;
+   return size;
+}
+
+unsigned pocket_menu_badge_list_space(unsigned video_dims)
+{
+   float margin;
+   unsigned size;
+   if (!pocket_menu_badge_list_open())
+      return 0;
+   size = pocket_badge_size(video_dims, &margin);
+   return size + (unsigned)(margin * 2.0f);
+}
+
 void pocket_menu_badge_preview_reset(void)
 {
    pocket_badge.visible = false;
@@ -747,7 +777,7 @@ void pocket_menu_badge_preview_update(void)
 {
 #ifdef HAVE_CHEEVOS
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *list          = menu_st->entries.list
+   menu_rows_t *list          = menu_st->entries.list
          ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
    size_t selection           = menu_st->selection_ptr;
    unsigned type;
@@ -780,12 +810,14 @@ void pocket_menu_badge_preview_update(void)
    }
    pocket_badge.visible = true;
 
-   if (     pocket_badge.thumb.status == GFX_THUMBNAIL_STATUS_MISSING
+   if (     retro_atomic_load_acquire_int(&pocket_badge.thumb.status)
+               == GFX_THUMBNAIL_STATUS_MISSING
          && pocket_badge.tries < POCKET_BADGE_TRIES
          && !(pocket_badge.wait && --pocket_badge.wait))
       gfx_thumbnail_reset(&pocket_badge.thumb);
 
-   if (pocket_badge.thumb.status == GFX_THUMBNAIL_STATUS_UNKNOWN)
+   if (retro_atomic_load_acquire_int(&pocket_badge.thumb.status)
+         == GFX_THUMBNAIL_STATUS_UNKNOWN)
    {
       char path[PATH_MAX_LENGTH];
       settings_t *settings = config_get_ptr();
@@ -804,10 +836,8 @@ void pocket_menu_badge_preview_draw(void *userdata, unsigned video_dims,
       float right, float bottom)
 {
    gfx_thumbnail_shadow_t shadow;
-   unsigned w    = VIDEO_SCALE_W(video_dims);
-   unsigned h    = VIDEO_SCALE_H(video_dims);
-   unsigned size = ((w < h ? w : h) * 3) / 10;
-   float margin  = (float)size / 12.0f;
+   float margin;
+   unsigned size = pocket_badge_size(video_dims, &margin);
 
    if (!pocket_badge.visible || !size)
       return;
@@ -824,3 +854,257 @@ void pocket_menu_badge_preview_draw(void *userdata, unsigned video_dims,
          VIDEO_SCALE_PACK(size, size), GFX_THUMBNAIL_ALIGN_CENTRE,
          1.0f, 1.0f, &shadow);
 }
+
+#ifdef HAVE_CHEEVOS
+/* ---------------------------------------------------------------- */
+/* List badges for the software drivers                              */
+/* ---------------------------------------------------------------- */
+
+#define POCKET_ICON_SLOTS    24
+/* A badge not on disk yet is looked for again this often, for this long
+ * after the list opened: the list fetches the game's set as it opens. */
+#define POCKET_ICON_RETRY_US 500000
+#define POCKET_ICON_WAIT_US  30000000
+
+static struct
+{
+   pocket_badge_icon_t *slots;  /* allocated on use */
+   uint16_t (*conv)(uint32_t argb);
+   retro_time_t opened;         /* when the list was populated */
+   retro_time_t retry_at;       /* next look for a missing one, 0 none */
+   unsigned next;               /* round-robin victim */
+   unsigned serial;             /* last load started */
+   bool arrived;
+} pocket_icons;
+
+/* A load's own record: its slot may be reused or freed before it ends */
+typedef struct
+{
+   unsigned slot;
+   unsigned serial;
+   unsigned size;
+} pocket_icon_load_t;
+
+static void pocket_icons_clear(void)
+{
+   unsigned i;
+   if (!pocket_icons.slots)
+      return;
+   for (i = 0; i < POCKET_ICON_SLOTS; i++)
+   {
+      pocket_icons.slots[i].offset  = -1;
+      pocket_icons.slots[i].size    = 0;
+      pocket_icons.slots[i].pending = false;
+      pocket_icons.slots[i].serial  = 0;
+   }
+}
+
+void pocket_menu_badge_icons_reset(void)
+{
+   pocket_icons.opened   = menu_driver_get_current_time();
+   pocket_icons.retry_at = 0;
+   pocket_icons_clear();
+}
+
+void pocket_menu_badge_icons_free(void)
+{
+   free(pocket_icons.slots);
+   pocket_icons.slots    = NULL;
+   pocket_icons.retry_at = 0;
+   pocket_icons.arrived  = false;
+}
+
+bool pocket_menu_badge_icons_due(void)
+{
+   bool due             = pocket_icons.arrived;
+   pocket_icons.arrived = false;
+   if (     pocket_icons.retry_at
+         && menu_driver_get_current_time() >= pocket_icons.retry_at)
+   {
+      pocket_icons.retry_at = 0;
+      due                   = true;
+   }
+   return due;
+}
+
+bool pocket_menu_row_has_badge(unsigned type)
+{
+   char path[PATH_MAX_LENGTH];
+   return type >= MENU_SETTINGS_CHEEVOS_START
+       && type <  MENU_SETTINGS_NETPLAY_ROOMS_START
+       && rcheevos_menu_get_badge_path(type - MENU_SETTINGS_CHEEVOS_START,
+             path, sizeof(path)) > 0;
+}
+
+static void pocket_icon_scale(pocket_badge_icon_t *b,
+      const struct texture_image *img, unsigned size)
+{
+   unsigned x, y, ox, oy;
+   /* fit, keeping the aspect */
+   unsigned w = size;
+   unsigned h = size;
+
+   if (img->width > img->height)
+      h = (size * img->height) / img->width;
+   else if (img->height > img->width)
+      w = (size * img->width) / img->height;
+   if (!w) w = 1;
+   if (!h) h = 1;
+   ox = (size - w) >> 1;
+   oy = (size - h) >> 1;
+
+   memset(b->opaque, 0, sizeof(b->opaque));
+   for (y = 0; y < h; y++)
+   {
+      unsigned y0 = (y * img->height) / h;
+      unsigned y1 = ((y + 1) * img->height) / h;
+      if (y1 <= y0)
+         y1 = y0 + 1;
+      for (x = 0; x < w; x++)
+      {
+         unsigned i, j, n;
+         uint32_t a  = 0, r = 0, g = 0, bl = 0;
+         unsigned d  = (oy + y) * size + ox + x;
+         unsigned x0 = (x * img->width) / w;
+         unsigned x1 = ((x + 1) * img->width) / w;
+         if (x1 <= x0)
+            x1 = x0 + 1;
+         for (j = y0; j < y1; j++)
+            for (i = x0; i < x1; i++)
+            {
+               uint32_t p = img->pixels[j * img->width + i];
+               a  += p >> 24;
+               r  += (p >> 16) & 0xFF;
+               g  += (p >>  8) & 0xFF;
+               bl +=  p        & 0xFF;
+            }
+         n = (y1 - y0) * (x1 - x0);
+         if (a / n < 0x80)
+            continue;
+         b->px[d]     = pocket_icons.conv(0xFF000000 | ((r / n) << 16)
+               | ((g / n) << 8) | (bl / n));
+         b->opaque[d] = 1;
+      }
+   }
+   b->size = (uint8_t)size;
+}
+
+static void pocket_icon_retry(retro_time_t tried)
+{
+   retro_time_t at = tried + POCKET_ICON_RETRY_US;
+   if (!pocket_icons.retry_at || at < pocket_icons.retry_at)
+      pocket_icons.retry_at = at;
+}
+
+/* Main thread, at the end of the image task */
+static void pocket_icon_loaded(retro_task_t *task, void *task_data,
+      void *user_data, const char *err)
+{
+   struct texture_image *img = (struct texture_image*)task_data;
+   pocket_icon_load_t *load  = (pocket_icon_load_t*)user_data;
+   pocket_badge_icon_t *b    = pocket_icons.slots
+         ? &pocket_icons.slots[load->slot] : NULL;
+
+   if (b && b->pending && b->serial == load->serial)
+   {
+      b->pending = false;
+      if (!err && img && img->pixels && img->width && img->height)
+      {
+         pocket_icon_scale(b, img, load->size);
+         pocket_icons.arrived = true;
+      }
+      else if (b->tried - pocket_icons.opened <= POCKET_ICON_WAIT_US)
+         pocket_icon_retry(b->tried);
+   }
+   if (img)
+   {
+      image_texture_free(img);
+      free(img);
+   }
+   free(load);
+}
+
+const pocket_badge_icon_t *pocket_menu_badge_icon(unsigned type,
+      unsigned size, uint16_t (*conv)(uint32_t argb))
+{
+   char path[PATH_MAX_LENGTH];
+   pocket_badge_icon_t *b = NULL;
+   pocket_icon_load_t *load;
+   int offset             = (int)(type - MENU_SETTINGS_CHEEVOS_START);
+   retro_time_t now;
+   unsigned i;
+
+   if (size > POCKET_BADGE_MAX_PX)
+      size = POCKET_BADGE_MAX_PX;
+   if (!pocket_icons.slots)
+   {
+      if (!(pocket_icons.slots = (pocket_badge_icon_t*)malloc(
+                  POCKET_ICON_SLOTS * sizeof(*pocket_icons.slots))))
+         return NULL;
+      pocket_icons.conv = NULL;
+   }
+   if (pocket_icons.conv != conv)
+   {
+      pocket_icons.conv = conv;
+      pocket_icons_clear();
+   }
+
+   for (i = 0; i < POCKET_ICON_SLOTS; i++)
+      if (pocket_icons.slots[i].offset == offset)
+      {
+         b = &pocket_icons.slots[i];
+         break;
+      }
+
+   if (b)
+   {
+      if (b->pending)
+         return NULL;
+      if (b->size == size)
+         return b;
+   }
+
+   now = menu_driver_get_current_time();
+   if (b && !b->size)
+   {
+      /* not on disk when last looked for */
+      if (now - pocket_icons.opened > POCKET_ICON_WAIT_US)
+         return NULL;
+      if (now - b->tried < POCKET_ICON_RETRY_US)
+      {
+         pocket_icon_retry(b->tried);
+         return NULL;
+      }
+   }
+
+   if (!rcheevos_menu_get_badge_path((unsigned)offset, path, sizeof(path)))
+      return NULL;
+   if (!(load = (pocket_icon_load_t*)malloc(sizeof(*load))))
+      return NULL;
+
+   if (!b)
+   {
+      b                 = &pocket_icons.slots[pocket_icons.next];
+      pocket_icons.next = (pocket_icons.next + 1) % POCKET_ICON_SLOTS;
+      b->offset         = offset;
+   }
+   if (!++pocket_icons.serial)
+      pocket_icons.serial = 1;
+   b->size      = 0;
+   b->tried     = now;
+   b->serial    = pocket_icons.serial;
+   b->pending   = true;
+   load->slot   = (unsigned)(b - pocket_icons.slots);
+   load->serial = b->serial;
+   load->size   = size;
+   if (!task_push_image_load_ex(path, 0, 0, 0, pocket_icon_loaded, load))
+   {
+      b->pending = false;
+      free(load);
+      pocket_icon_retry(now);
+      return NULL;
+   }
+   /* without threads the task may have ended already */
+   return (!b->pending && b->size == size) ? b : NULL;
+}
+#endif

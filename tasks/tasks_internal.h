@@ -21,7 +21,6 @@
 #include <boolean.h>
 #include <retro_common_api.h>
 #include <retro_miscellaneous.h>
-#include <lists/string_list.h>
 /* task_image_detach_video_stream takes enum image_type_enum: the enum
  * must be a complete type here or a TU that includes this header first
  * (griffin concatenates via runloop.h) declares it with prototype
@@ -116,6 +115,12 @@ typedef struct
 void *task_push_http_transfer(const char *url, bool mute, const char *type,
       retro_task_callback_t cb, void *userdata);
 
+/* Like task_push_http_transfer, with request body and extra headers;
+ * a 3xx reply is returned to @cb as-is rather than followed. */
+void *task_push_http_transfer_no_redirect(const char *url,
+      const char *method, const char *data, const char *headers, bool mute,
+      retro_task_callback_t cb, void *userdata);
+
 void *task_push_http_transfer_with_user_agent(const char *url, bool mute, const char *type,
       const char *user_agent, retro_task_callback_t cb, void *userdata);
 
@@ -133,6 +138,16 @@ void *task_push_http_post_transfer_with_headers(const char *url, const char *pos
 
 void *task_push_http_transfer_with_content(const char *url, const char *method,
    const void *content, size_t content_len, const char *content_type, bool mute,
+   bool headers_accept_err, const char *headers,
+   retro_task_callback_t cb, void *user_data);
+
+/* The same with a body of @len bytes pulled from @source as the socket
+ * takes them, so the body is never held whole in memory. @rewind
+ * restarts it for a replay on a fresh connection; NULL means the
+ * request is never replayed. */
+void *task_push_http_transfer_with_source(const char *url, const char *method,
+   net_http_source_t source, net_http_source_rewind_t rewind,
+   void *source_data, size_t len, const char *content_type, bool mute,
    bool headers_accept_err, const char *headers,
    retro_task_callback_t cb, void *user_data);
 
@@ -251,14 +266,36 @@ void *task_push_core_backup_install(
       const char *dir_core_assets, bool mute,
       retro_task_callback_t cb, void *user_data);
 
+struct core_check;
+
 /* NOTE: If 'core_loaded' is true, menu stack should be
- * flushed if task_push_core_restore() returns true */
+ * flushed if task_push_core_restore() returns true.
+ * own_backup: from RetroArch's own backup list, so it may be an older
+ * build. warned: Install and Trust's check, which the core installed
+ * must still match; NULL otherwise. */
 bool task_push_core_restore(const char *backup_path,
       const char *dir_libretro,
-      bool *core_loaded);
+      bool *core_loaded, bool own_backup,
+      const struct core_check *warned);
 
 bool task_push_pl_manager_reset_cores(const playlist_config_t *playlist_config);
 bool task_push_pl_manager_clean_playlist(const playlist_config_t *playlist_config);
+
+/* Matches the playlist's entries to the thumbnails on disk, once a
+ * session, through <playlist>.lpl.thumbs. Main thread. @playlist is the
+ * caller's loaded copy, or NULL; history and favourites read core info
+ * from it for entries without a db_name. Nothing of it is kept. */
+bool task_push_pl_thumbnail_match(const playlist_config_t *playlist_config,
+      playlist_t *playlist, const char *dir_thumbnails,
+      const char *dir_database, bool allow_non_png, bool other_regions);
+/* An on-demand download saved under another name than the label:
+ * shown for the entry only if it matches it under @other_regions,
+ * while the store still matches under that rule. Main thread. */
+/* @types is a bit per artwork folder. Returns true if any was noted. */
+bool task_pl_thumbnail_match_note_downloads(const char *playlist_path,
+      const char *content_path, const char *label, const char *system,
+      unsigned types, const char *file_name, bool allow_non_png,
+      bool other_regions);
 
 /* downscale_cap: if non-zero, the decoded image is capped to this many
  * pixels on its longest side before upload, preserving aspect ratio.
@@ -281,7 +318,10 @@ enum task_image_load_flags
     * wherever the driver offers IMAGE_PIXFMT_FP16. Such a still
     * is never resampled: upscale_threshold and downscale_cap pass it
     * by. Without the flag no load returns half floats. */
-   TASK_IMAGE_LOAD_HDR  = (1 << 1)
+   TASK_IMAGE_LOAD_HDR  = (1 << 1),
+   /* Keep each string valid until its completion callback.
+    * For sets the array may go away as soon as the push returns. */
+   TASK_IMAGE_LOAD_BORROW_PATHS = (1 << 2)
 };
 
 /* task_push_image_load with its options as TASK_IMAGE_LOAD_* bits. */
@@ -301,6 +341,7 @@ bool task_push_image_load_ex(const char *fullpath, unsigned load_flags,
  * order.  Returns false (and takes nothing) for non-image tasks,
  * non-video images, or when no stream is held. */
 struct data_transfer;
+size_t task_image_source_size(retro_task_t *task);
 bool task_image_detach_video_stream(retro_task_t *task,
       void **stream, enum image_type_enum *type,
       struct data_transfer **xfer_owner, void **buf, size_t *len);
@@ -354,6 +395,11 @@ typedef struct
  * settings.  @cb gets @user_data.  False while a chain runs. */
 bool task_push_dbscan(const char *fullpath, retro_task_callback_t cb,
       void *user_data);
+
+/* As task_push_dbscan(), for a @fullpath known to be a folder
+ * (@is_dir) or a file. */
+bool task_push_dbscan_known(const char *fullpath, bool is_dir,
+      retro_task_callback_t cb, void *user_data);
 #endif
 
 struct manual_content_scan_overrides;
@@ -381,7 +427,8 @@ enum task_dbscan_outcome
 
 typedef struct
 {
-   unsigned ran;     /* scans that ran and did not fail */
+   /* Each --scan and each playlist; a group counts all its members. */
+   unsigned ran;     /* ran and did not fail */
    unsigned added;   /* of those, the ones that added an entry */
    unsigned failed;
    unsigned skipped;
@@ -421,11 +468,26 @@ bool task_push_manual_content_scan(
       bool do_menu_refresh,
       retro_task_callback_t user_cb, void *user_data);
 
+#ifdef HAVE_LIBRETRODB
+/* One scan of the manual scan settings' folder for the playlists named
+ * in @group, each named after an installed database: only those
+ * databases are matched, each match goes to its database's playlist,
+ * and every member is cleared when overwriting, validated and given
+ * the settings, new entries or not.  False unless the settings are a
+ * strict database scan.  @group is copied; @cli_name labels the --scan
+ * lines, NULL for the folder.  @user_cb gets the whole group's counts.
+ * Main thread only. */
+struct scan_paths;
+bool task_push_manual_content_scan_group(const struct scan_paths *group,
+      const char *cli_name, retro_task_callback_t user_cb, void *user_data);
+#endif
+
 #ifdef HAVE_OVERLAY
+/* flags: OVERLAY_LOADER_IS_OSK, OVERLAY_LOADER_NO_ANIM */
 bool task_push_overlay_load_default(
       retro_task_callback_t cb,
       const char *overlay_path,
-      bool is_osk,
+      unsigned flags,
       void *user_data);
 #endif
 
@@ -470,6 +532,43 @@ void *task_push_decompress(
       void *user_data,
       void *frontend_userdata,
       bool mute);
+
+/* As task_push_decompress(), and members whose file is unchanged since
+ * the last extraction of this archive into @target_dir are not rewritten.
+ * Only for a .zip or .apk: any other source is extracted in full. */
+void *task_push_decompress_skip_unchanged(
+      const char *source_file,
+      const char *target_dir,
+      const char *target_file,
+      const char *subdir,
+      const char *valid_ext,
+      retro_task_callback_t cb,
+      void *user_data,
+      void *frontend_userdata,
+      bool mute);
+
+typedef struct decompress_manifest decompress_manifest_t;
+
+/* Only builds the path "<target_dir>/.<basename of archive_path>.crc": no I/O.
+ * NULL on an empty argument or no memory. */
+decompress_manifest_t *decompress_manifest_new(const char *target_dir,
+      const char *archive_path);
+/* NULL is fine; writes nothing */
+void decompress_manifest_free(decompress_manifest_t *m);
+
+/* True when a line has @name, @size and @crc and path_get_mtime(@path)
+ * now returns the line's mtime, or a value 1 second either side of it. */
+bool decompress_manifest_unchanged(decompress_manifest_t *m, const char *name,
+      const char *path, uint64_t size, uint32_t crc);
+/* The member now being written to @path; it has no line yet. */
+void decompress_manifest_begin(decompress_manifest_t *m, const char *name,
+      const char *path, uint64_t size, uint32_t crc);
+/* The walk stopped on a member that failed after it started: that
+ * member gets no line, and a later save is not clean. */
+void decompress_manifest_abort(decompress_manifest_t *m);
+/* @clean: the walk reached its end without an error.  False only when
+ * a write was needed and failed. */
+bool decompress_manifest_save(decompress_manifest_t *m, bool clean);
 
 void task_file_load_handler(retro_task_t *task);
 
@@ -517,11 +616,9 @@ bool event_load_save_files(bool is_sram_load_disabled);
 bool content_savefile_is_live(const char *path);
 
 bool event_save_files(bool sram_used, bool compress_files,
-      const char *path_cheat_database);
+      const char *path_cheat_database, const char *path_cheat_user);
 
 void path_init_savefile_rtc(const char *savefile_path);
-
-void *savefile_ptr_get(void);
 
 void path_init_savefile_new(void);
 
@@ -542,7 +639,14 @@ enum autoconfig_handle_flags
     *
     * This is used in the SDL3 driver, for instance, where mappings are provided directly.
     */
-   AUTOCONF_FLAG_HAS_STANDARD_MAPPING = (1 << 3)
+   AUTOCONF_FLAG_HAS_STANDARD_MAPPING = (1 << 3),
+   /**
+    * Device reported again while it stays connected: it keeps the Plays As
+    * entry it holds, or none, and takes no other.
+    *
+    * @see input_autoconfigure_reconnect()
+    */
+   AUTOCONF_FLAG_RECONNECT = (1 << 4)
 };
 
 void input_autoconfigure_blissbox_override_handler(
@@ -567,9 +671,30 @@ bool input_autoconfigure_connect_ex(
       unsigned vid,
       unsigned pid,
       uint8_t flags);
+/* As input_autoconfigure_connect(), from a driver that tells apart
+ * controllers of one model: @uniq is the controller's own serial or
+ * Bluetooth address, "" when it has none and @phys, where it is
+ * plugged in, tells it apart instead. */
+bool input_autoconfigure_connect_uniq(
+      const char *name,
+      const char *display_name,
+      const char *phys,
+      const char *uniq,
+      const char *driver,
+      unsigned port,
+      unsigned vid,
+      unsigned pid);
 bool input_autoconfigure_disconnect(
       unsigned port, const char *name);
 bool input_autoconfigure_reconnect(unsigned port);
+/* The controller in @slot placed again as its connect placed it, with
+ * any it pushes off a port; @slot MAX_USERS: those a change of Max
+ * Users moves. No driver restarted. Main thread. */
+void input_autoconfigure_reallocate_ports(unsigned slot);
+/* An override was loaded or unloaded from the menu: the controllers
+ * the reload moved are placed again at once, @before from
+ * input_config_plays_as_players() taken before it. Main thread. */
+void input_autoconfigure_plays_as_reread(const uint8_t *before);
 #if defined(HAVE_TEST_DRIVERS) || defined(HAVE_OPENXR)
 bool input_autoconfigure_pending(void);
 #endif
@@ -596,7 +721,14 @@ void menu_dbinfo_cancel_task(void);
 bool task_push_dbinfo_load(const char *path, const char *query);
 #endif
 
-extern const char* const input_builtin_autoconfs[];
+struct input_builtin_autoconf
+{
+   const char *text;
+   const char *name;
+   size_t size; /* includes the terminator */
+   uint16_t vid, pid;
+};
+extern const struct input_builtin_autoconf input_builtin_autoconfs[];
 
 /* cloud sync tasks */
 void task_push_cloud_sync_update_driver(void);

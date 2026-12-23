@@ -73,6 +73,7 @@ bool cloud_sync_free(const char *path, cloud_sync_complete_handler_t cb,
       void *user_data)
 { (void)path; (void)cb; (void)user_data; return false; }
 void cloud_sync_poll(cloud_sync_poll_budget_t within, void *budget) { (void)within; (void)budget; }
+void cloud_sync_wake_set(uint32_t ident) { (void)ident; }
 void task_nbio_slice_open(nbio_budget_t *b) { b->floor = 1; }
 void task_nbio_slice_close(nbio_budget_t *b) { (void)b; }
 bool task_nbio_slice_within_budget(void *ud, size_t avail, size_t len)
@@ -120,22 +121,22 @@ static void adder(void *arg)
 
 /* Every entry of the manifest carries the hash made from its key, and
  * no key appears twice. */
-static int manifest_sound(file_list_t *list)
+static int manifest_sound(cloud_manifest_t *list)
 {
    size_t i;
-   file_list_sort_on_alt(list);
+   cloud_manifest_sort(list);
    for (i = 0; i < list->size; i++)
    {
       unsigned k = 0, n = 0;
       char hash[64];
-      const char *key = list->list[i].alt;
+      const char *key = list->list[i].key;
       if (!key || sscanf(key, "saves/t%u/file%u.srm", &k, &n) != 2)
          return 0;
       snprintf(hash, sizeof(hash), "hash-of-t%u-%05u", k, n);
-      if (     !list->list[i].userdata
-            || strcmp((const char*)list->list[i].userdata, hash))
+      if (     !list->list[i].hash
+            || strcmp((const char*)list->list[i].hash, hash))
          return 0;
-      if (i && !strcmp(key, list->list[i - 1].alt))
+      if (i && !strcmp(key, list->list[i - 1].key))
          return 0;
    }
    return 1;
@@ -154,8 +155,8 @@ int main(void)
    state = (task_cloud_sync_state_t*)calloc(1, sizeof(*state));
    if (!state)
       return 1;
-   state->updated_server_manifest = (file_list_t*)calloc(1, sizeof(file_list_t));
-   state->updated_local_manifest  = (file_list_t*)calloc(1, sizeof(file_list_t));
+   state->updated_server_manifest = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
+   state->updated_local_manifest  = (cloud_manifest_t*)calloc(1, sizeof(cloud_manifest_t));
    if (!state->updated_server_manifest || !state->updated_local_manifest)
       return 1;
 
@@ -187,8 +188,8 @@ int main(void)
     * still goes into them, and is freed with them. */
    add_entries(0);
    task_cloud_sync_fold_manifest_adds(state);
-   file_list_free(state->updated_server_manifest);
-   file_list_free(state->updated_local_manifest);
+   cloud_manifest_free(state->updated_server_manifest);
+   cloud_manifest_free(state->updated_local_manifest);
    free(state);
 
    if (fails)

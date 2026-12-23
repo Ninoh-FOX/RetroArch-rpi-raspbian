@@ -23,10 +23,10 @@
 #include <string.h>
 #include <string/stdstring.h>
 #include <file/file_path.h>
-#include <lists/string_list.h>
 
 #include "../menu_driver.h"
 #include "../menu_cbs.h"
+#include "../menu_displaylist.h"
 #include "../../input/input_remapping.h"
 
 #include "../../retroarch.h"
@@ -38,6 +38,10 @@
 #endif
 #include "../../audio/audio_driver.h"
 #include "../../core_info.h"
+#include "../../core_session.h"
+#ifdef HAVE_CORE_SIGNATURES
+#include "../../core_signature.h"
+#endif
 #include "../../verbosity.h"
 #ifdef HAVE_BLUETOOTH
 #include "../../bluetooth/bluetooth_driver.h"
@@ -63,19 +67,22 @@
 #include "../../msg_hash_lbl_str.h"
 #include "../../playlist.h"
 #include "../../runtime_file.h"
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+#include "../../gfx/common/vulkan_custom_driver.h"
+#endif
 
 #ifndef BIND_ACTION_SUBLABEL
 #define BIND_ACTION_SUBLABEL(cbs, name) (cbs)->action_sublabel = (name)
 #endif
 
 #define DEFAULT_SUBLABEL_MACRO(func_name, lbl) \
-  static int (func_name)(file_list_t *list, unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len) \
+  static int (func_name)(menu_rows_t *list, unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len) \
 { \
    strlcpy(s, msg_hash_to_str(lbl), len); \
    return 1; \
 }
 
-static int menu_action_sublabel_file_browser_core(file_list_t *list, unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len)
+static int menu_action_sublabel_file_browser_core(menu_rows_t *list, unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len)
 {
    core_info_t *core_info = NULL;
    /* strlcpy() reports the length of its source, so ask for the length
@@ -96,16 +103,16 @@ static int menu_action_sublabel_file_browser_core(file_list_t *list, unsigned ty
    /* Search for specified core */
    if (
          core_info_find(path, &core_info)
-      && core_info->licenses_list)
-      string_list_join_concat_special(s + _len, len - _len,
-            core_info->licenses_list, ", ");
+      && core_info->licenses)
+      core_info_format_list(s + _len, len - _len,
+            core_info->licenses);
    else /* No license found - set to N/A */
       strlcpy(s + _len, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len - _len);
 
    return 1;
 }
 
-static int menu_action_sublabel_contentless_core(file_list_t *list,
+static int menu_action_sublabel_contentless_core(menu_rows_t *list,
       unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len)
 {
    char tmp[64];
@@ -353,6 +360,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_grab_mouse_toggle,     ME
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_game_focus_toggle,     MENU_ENUM_SUBLABEL_INPUT_META_GAME_FOCUS_TOGGLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_fullscreen_toggle_key, MENU_ENUM_SUBLABEL_INPUT_META_FULLSCREEN_TOGGLE_KEY)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_ui_companion_toggle,   MENU_ENUM_SUBLABEL_INPUT_META_UI_COMPANION_TOGGLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_blank_unused_toggle,   MENU_ENUM_SUBLABEL_INPUT_META_BLANK_UNUSED_TOGGLE)
 
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_vrr_runloop_toggle,    MENU_ENUM_SUBLABEL_INPUT_META_VRR_RUNLOOP_TOGGLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_meta_runahead_toggle,       MENU_ENUM_SUBLABEL_INPUT_META_RUNAHEAD_TOGGLE)
@@ -391,6 +399,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_bind_defaults,              ME
 #ifdef HAVE_MATERIALUI
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_icons_enable,        MENU_ENUM_SUBLABEL_MATERIALUI_ICONS_ENABLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_switch_icons,        MENU_ENUM_SUBLABEL_MATERIALUI_SWITCH_ICONS)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_custom_icons,        MENU_ENUM_SUBLABEL_MATERIALUI_CUSTOM_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_playlist_icons_enable, MENU_ENUM_SUBLABEL_MATERIALUI_PLAYLIST_ICONS_ENABLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_landscape_layout_optimization, MENU_ENUM_SUBLABEL_MATERIALUI_LANDSCAPE_LAYOUT_OPTIMIZATION)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_show_nav_bar,        MENU_ENUM_SUBLABEL_MATERIALUI_SHOW_NAV_BAR)
@@ -450,7 +459,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_quit_retroarch,                MENU_
 #else
 
 /*DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_quit_retroarch,                MENU_ENUM_SUBLABEL_QUIT_RETROARCH)*/
-static int action_bind_sublabel_quit_retroarch(file_list_t* list,
+static int action_bind_sublabel_quit_retroarch(menu_rows_t* list,
       unsigned type, unsigned i, const char* label, const char* path, char* s, size_t len)
 {
    settings_t *settings = config_get_ptr();
@@ -479,7 +488,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_overlay_hide_when_gamepad_conn
 #else
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_input_overlay_hide_when_gamepad_connected, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_HIDE_WHEN_GAMEPAD_CONNECTED)
 #endif
-#if defined(ANDROID)
+#if defined(VIDEO_WINDOWS_PLACED)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_video_windows_enable_android, MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE_ANDROID)
 #else
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_video_windows_enable, MENU_ENUM_SUBLABEL_VIDEO_WINDOWS_ENABLE)
@@ -575,6 +584,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_padding_factor,               
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_header_icon,                       MENU_ENUM_SUBLABEL_OZONE_HEADER_ICON)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_header_separator,                  MENU_ENUM_SUBLABEL_OZONE_HEADER_SEPARATOR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_collapse_sidebar,                  MENU_ENUM_SUBLABEL_OZONE_COLLAPSE_SIDEBAR)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_custom_icons,                      MENU_ENUM_SUBLABEL_OZONE_CUSTOM_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_show_sidebar,                      MENU_ENUM_SUBLABEL_OZONE_SHOW_SIDEBAR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_scroll_content_metadata,           MENU_ENUM_SUBLABEL_OZONE_SCROLL_CONTENT_METADATA)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_thumbnail_scale_factor,            MENU_ENUM_SUBLABEL_OZONE_THUMBNAIL_SCALE_FACTOR)
@@ -592,18 +602,26 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_truncate_playlist_name,       
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_ozone_sort_after_truncate_playlist_name, MENU_ENUM_SUBLABEL_OZONE_SORT_AFTER_TRUNCATE_PLAYLIST_NAME)
 #endif
 #ifdef HAVE_XMB
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_controls_auto, MENU_ENUM_SUBLABEL_XMB_CONTROLS_AUTO)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_controls, MENU_ENUM_SUBLABEL_XMB_CONTROLS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_layout,                            MENU_ENUM_SUBLABEL_XMB_LAYOUT)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_menu_color_theme,                  MENU_ENUM_SUBLABEL_XMB_MENU_COLOR_THEME)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_icon_theme,                        MENU_ENUM_SUBLABEL_XMB_THEME)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_ribbon_enable,                    MENU_ENUM_SUBLABEL_XMB_RIBBON_ENABLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_ribbon_opacity,                    MENU_ENUM_SUBLABEL_XMB_RIBBON_OPACITY)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_current_menu_icon,                 MENU_ENUM_SUBLABEL_XMB_CURRENT_MENU_ICON)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_title_icons,                       MENU_ENUM_SUBLABEL_XMB_TITLE_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_entry_icons,                       MENU_ENUM_SUBLABEL_XMB_ENTRY_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_switch_icons,                      MENU_ENUM_SUBLABEL_XMB_SWITCH_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_shadows_enable,                    MENU_ENUM_SUBLABEL_XMB_SHADOWS_ENABLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_plastic_effect_enable,             MENU_ENUM_SUBLABEL_XMB_PLASTIC_EFFECT_ENABLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_ribbon_bloom_enable,               MENU_ENUM_SUBLABEL_XMB_RIBBON_BLOOM_ENABLE)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_ribbon_particles_enable,           MENU_ENUM_SUBLABEL_XMB_RIBBON_PARTICLES_ENABLE)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_vertical_thumbnails,               MENU_ENUM_SUBLABEL_XMB_VERTICAL_THUMBNAILS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_alpha_factor,                 MENU_ENUM_SUBLABEL_XMB_ALPHA_FACTOR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_vertical_fade_factor,         MENU_ENUM_SUBLABEL_MENU_XMB_VERTICAL_FADE_FACTOR)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_show_horizontal_list,         MENU_ENUM_SUBLABEL_MENU_XMB_SHOW_HORIZONTAL_LIST)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_xmb_submenu_background_icons,          MENU_ENUM_SUBLABEL_XMB_SUBMENU_BACKGROUND_ICONS)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_show_title_header,            MENU_ENUM_SUBLABEL_MENU_XMB_SHOW_TITLE_HEADER)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_title_margin,                 MENU_ENUM_SUBLABEL_MENU_XMB_TITLE_MARGIN)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_title_margin_horizontal_offset, MENU_ENUM_SUBLABEL_MENU_XMB_TITLE_MARGIN_HORIZONTAL_OFFSET)
@@ -615,6 +633,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_menu_xmb_animation_opening_main_menu
 #endif
 #ifdef HAVE_MATERIALUI
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_menu_color_theme,              MENU_ENUM_SUBLABEL_MATERIALUI_MENU_COLOR_THEME)
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_cutie_highlight,              MENU_ENUM_SUBLABEL_MATERIALUI_CUTIE_HIGHLIGHT)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_menu_transition_animation,     MENU_ENUM_SUBLABEL_MATERIALUI_MENU_TRANSITION_ANIMATION)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_menu_thumbnail_view_portrait,  MENU_ENUM_SUBLABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_PORTRAIT)
 DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_materialui_menu_thumbnail_view_landscape, MENU_ENUM_SUBLABEL_MATERIALUI_MENU_THUMBNAIL_VIEW_LANDSCAPE)
@@ -720,7 +739,7 @@ DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_nfs_client_browse,                  
 
 /* The row's port is in its entry_idx. */
 static int action_bind_sublabel_systeminfo_controller_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -743,12 +762,74 @@ static int action_bind_sublabel_systeminfo_controller_entry(
    return 0;
 }
 
+/* As action_bind_sublabel_systeminfo_controller_entry(), with the tag after a
+ * name another connected controller shows too: bound only while one does */
+static int action_bind_sublabel_systeminfo_controller_entry_tagged(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   char name_buf[NAME_MAX_LENGTH];
+   const char *display_name, *config_name;
+   unsigned port;
+   if (!list || i >= list->size || list->list[i].entry_idx >= MAX_USERS)
+      return 0;
+   port         = (unsigned)list->list[i].entry_idx;
+   display_name = input_config_get_device_display_name(port);
+   config_name  = input_config_get_device_config_name(port);
+   if (display_name)
+   {
+      size_t _len = strlcpy(name_buf, display_name, sizeof(name_buf));
+      if (_len < sizeof(name_buf))
+         input_config_get_device_tag(port, true, name_buf + _len,
+               sizeof(name_buf) - _len);
+      display_name = name_buf;
+   }
+   snprintf(s, len,
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_PORT_DEVICE_INFO),
+         display_name ? display_name
+         : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE),
+         config_name  ? config_name
+         : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE),
+         input_config_get_device_vid(port),
+         input_config_get_device_pid(port));
+   return 0;
+}
+
+#ifdef HAVE_CORE_SIGNATURES
+static int action_bind_sublabel_core_trust(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   enum msg_hash_enums sublabel = MENU_ENUM_SUBLABEL_CORE_TRUST;
+   if (list && i < list->size)
+   {
+      switch (list->list[i].entry_idx)
+      {
+         case CORE_TRUST_STATE_TRUSTED:
+            sublabel = MENU_ENUM_SUBLABEL_CORE_TRUST_TRUSTED;
+            break;
+         case CORE_TRUST_STATE_SIGNED:
+            sublabel = MENU_ENUM_SUBLABEL_CORE_TRUST_SIGNED;
+            break;
+         default:
+            break;
+      }
+   }
+   strlcpy(s, msg_hash_to_str(sublabel), len);
+   return 1;
+}
+#endif
+
 /* A keyboard's entry in Input Information: its own ids, where the
  * input driver knows them, and nothing where it does not. (It used to
  * be given the controller entry's label, and showed the names and ids
  * of the controller on the first port.) */
 static int action_bind_sublabel_systeminfo_keyboard_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -774,7 +855,7 @@ static int action_bind_sublabel_systeminfo_keyboard_entry(
 /* A mouse's entry in Input Information: its own ids, where the input
  * driver knows them. */
 static int action_bind_sublabel_systeminfo_mouse_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -797,7 +878,7 @@ static int action_bind_sublabel_systeminfo_mouse_entry(
 }
 
 static int action_bind_sublabel_core_info_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -816,7 +897,7 @@ static int action_bind_sublabel_core_info_entry(
 
 #ifdef HAVE_BLUETOOTH
 static int action_bind_sublabel_bluetooth_list(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -827,7 +908,7 @@ static int action_bind_sublabel_bluetooth_list(
 
 /* Why none were found, where the driver can tell */
 static int action_bind_sublabel_bluetooth_none(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -840,7 +921,7 @@ static int action_bind_sublabel_bluetooth_none(
 
 #ifdef HAVE_LAKKA
 static int action_bind_sublabel_cpu_policy_entry_list(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -859,7 +940,7 @@ static int action_bind_sublabel_cpu_policy_entry_list(
    return -1;
 }
 static int action_bind_sublabel_cpu_perf_mode(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -874,7 +955,7 @@ static int action_bind_sublabel_cpu_perf_mode(
 
 #ifdef HAVE_CHEEVOS
 static int action_bind_sublabel_cheevos_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -885,7 +966,7 @@ static int action_bind_sublabel_cheevos_entry(
 #endif
 
 static int action_bind_sublabel_subsystem_add(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -915,7 +996,7 @@ static int action_bind_sublabel_subsystem_add(
 }
 
 static int action_bind_sublabel_subsystem_load(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -949,9 +1030,79 @@ static int action_bind_sublabel_subsystem_load(
    return 0;
 }
 
+static int action_bind_sublabel_session_add_rom(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   unsigned slot   = (type >= MENU_SETTINGS_SESSION_SLOT_BASE
+         && type <= MENU_SETTINGS_SESSION_SLOT_LAST)
+      ? (type - MENU_SETTINGS_SESSION_SLOT_BASE) : 0;
+   const char *rom = menu_session_setup_get_rom(slot);
+
+   if (rom && *rom)
+      strlcpy(s, rom, len);
+   else
+      strlcpy(s, msg_hash_to_str(slot < 2
+               ? MENU_ENUM_SUBLABEL_SESSION_SLOT_REQUIRED
+               : MENU_ENUM_SUBLABEL_SESSION_ADD_ROM), len);
+
+   return 0;
+}
+
+static int action_bind_sublabel_session_start(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   const char *core_path = menu_session_setup_get_core_path();
+   const char *packed_roms[CORE_SESSION_MAX];
+   unsigned count, j;
+   size_t _len = 0;
+
+   if (!core_path || !*core_path)
+   {
+      strlcpy(s, msg_hash_to_str(MENU_ENUM_SUBLABEL_SESSION_START_NO_CORE), len);
+      return 0;
+   }
+
+   count = menu_session_setup_pack_roms(packed_roms, CORE_SESSION_MAX);
+   if (!count)
+   {
+      strlcpy(s, msg_hash_to_str(MENU_ENUM_SUBLABEL_SESSION_START), len);
+      return 0;
+   }
+
+   if (len)
+      s[0] = '\0';
+   for (j = 0; j < count; j++)
+   {
+      const char *name = menu_session_setup_rom_basename(packed_roms[j]);
+      size_t nlen      = strlen(name);
+
+      if (_len + nlen >= len)
+      {
+         strlcpy(s + _len, name, len - _len);
+         break;
+      }
+
+      _len += strlcpy(s + _len, name, len - _len);
+
+      if (j != count - 1)
+      {
+         if (_len + 1 >= len)
+            break;
+         _len += strlcpy_lit(s + _len, "\n", len - _len);
+      }
+   }
+   return 0;
+}
+
 #ifdef HAVE_AUDIOMIXER
 static int action_bind_sublabel_audio_mixer_stream(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1001,58 +1152,75 @@ static int action_bind_sublabel_audio_mixer_stream(
 }
 #endif
 
+/* Preserve the bounded label and strtoul semantics for other spellings. */
+static VIDEO_NOINLINE bool menu_sublabel_remap_port_parse(const char *digits,
+      unsigned *display_port)
+{
+   char suffix[MENU_LABEL_MAX_LENGTH - STRLEN_CONST("input_remap_port_p")];
+   char *end;
+   strlcpy(suffix, digits, sizeof(suffix));
+   *display_port = (unsigned)strtoul(suffix, &end, 10);
+   return end != suffix && *display_port <= MAX_USERS;
+}
+
+/* Read the same active selection row as menu_entry_get(), borrowing its
+ * label only while decoding the frontend port. */
+static bool menu_sublabel_remap_port(unsigned i, unsigned *display_port)
+{
+   static const char prefix[] = "input_remap_port_p";
+   struct menu_state *menu_st = menu_state_get_ptr();
+   const menu_rows_t *list = MENU_ENTRIES_GET_SELECTION_BUF_PTR_INTERNAL(menu_st, 0);
+   const char *label, *digits;
+   unsigned port;
+   if (!list || i >= list->size || !(label = list->list[i].label)
+         || !string_starts_with_size(label, prefix, STRLEN_CONST(prefix)))
+      return false;
+   digits = label + STRLEN_CONST(prefix);
+   if (*digits < '0' || *digits > '9')
+      return menu_sublabel_remap_port_parse(digits, display_port);
+   port = (unsigned)(*digits++ - '0');
+   if (*digits >= '0' && *digits <= '9')
+      port = port * 10 + (unsigned)(*digits++ - '0');
+   if (*digits)
+      return menu_sublabel_remap_port_parse(label + STRLEN_CONST(prefix), display_port);
+   *display_port = port;
+   return port <= MAX_USERS;
+}
+
 static int action_bind_sublabel_input_remap_port(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
 {
    size_t _len;
+   unsigned with, core;
    unsigned user_idx     = 0;
    unsigned display_port = 0;
-   menu_entry_t entry;
 
-   MENU_ENTRY_INITIALIZE(entry);
-   entry.flags |= MENU_ENTRY_FLAG_LABEL_ENABLED;
-   menu_entry_get(&entry, 0, i, NULL, false);
+   if (!menu_sublabel_remap_port(i, &display_port))
+      return 0;
 
-   /* We need the actual frontend port index.
-    * This is difficult to obtain here - the only
-    * way to get it is to parse the entry label
-    * (input_remap_port_p<port_index+1>).
-    *
-    * The label format string is "input_remap_port_p%u"
-    * (MENU_ENUM_LABEL_INPUT_REMAP_PORT_STR). Match the literal
-    * prefix and then parse the trailing %u with strtoul to avoid
-    * the per-call strlen()/malloc() overhead some libcs incur on
-    * sscanf. */
+   if (display_port)
+      user_idx = display_port - 1;
+
+   /* playing as another user's player, it feeds that user's core
+    * port, whatever its own Mapped Port holds; the join can change
+    * while this is shown, so it is not kept */
+   if (     (with = input_remapping_join_user(user_idx)) < MAX_USERS
+         && (core = input_remapping_user_port(user_idx)) < MAX_USERS)
    {
-      static const char prefix[] = "input_remap_port_p";
-      const char       *p;
-      char             *endp;
-      unsigned long     v;
-
-      if (   !*entry.label
-          || !string_starts_with_size(entry.label, prefix,
-                STRLEN_CONST(prefix)))
-         return 0;
-      p = entry.label + STRLEN_CONST(prefix);
-      v = strtoul(p, &endp, 10);
-      if (endp == p)
-         return 0;
-      display_port = (unsigned)v;
-      if (display_port >= MAX_USERS + 1)
-         return 0;
+      snprintf(s, len,
+            msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_REMAP_PORT_SHARING),
+            with + 1, core + 1);
+      return 0;
    }
 
    _len = snprintf(s, len,
          msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_REMAP_PORT),
          display_port);
 
-   if (display_port)
-      user_idx = display_port - 1;
-
-   /* Remove trailing dot */
+   /* Remove trailing dot and append device display name after port id */
    snprintf(s + _len - 1, len - _len - 1, ": %s",
            input_config_get_device_display_name(user_idx)
          ? input_config_get_device_display_name(user_idx)
@@ -1066,9 +1234,60 @@ static int action_bind_sublabel_input_remap_port(
    return 1;
 }
 
+/* As action_bind_sublabel_input_remap_port(), with the tag after a
+ * name another connected controller shows too: bound only while one does */
+static int action_bind_sublabel_input_remap_port_tagged(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   size_t _len;
+   unsigned with, core;
+   unsigned user_idx     = 0;
+   unsigned display_port = 0;
+
+   if (!menu_sublabel_remap_port(i, &display_port))
+      return 0;
+
+   if (display_port)
+      user_idx = display_port - 1;
+
+   /* playing as another user's player, it feeds that user's core
+    * port, whatever its own Mapped Port holds; the join can change
+    * while this is shown, so it is not kept */
+   if (     (with = input_remapping_join_user(user_idx)) < MAX_USERS
+         && (core = input_remapping_user_port(user_idx)) < MAX_USERS)
+   {
+      snprintf(s, len,
+            msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_REMAP_PORT_SHARING),
+            with + 1, core + 1);
+      return 0;
+   }
+
+   _len = snprintf(s, len,
+         msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_REMAP_PORT),
+         display_port);
+
+   /* Remove trailing dot */
+   _len += snprintf(s + _len - 1, len - _len - 1, ": %s",
+           input_config_get_device_display_name(user_idx)
+         ? input_config_get_device_display_name(user_idx)
+         : (input_config_get_device_name(user_idx)
+         ? input_config_get_device_name(user_idx)
+         : msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE))) - 1;
+   if (_len < len)
+      input_config_get_device_tag(user_idx, false, s + _len, len - _len);
+
+   /* We can safely cache the sublabel here, since
+    * frontend port index cannot change while the
+    * current menu is displayed */
+   return 1;
+}
+
 #ifdef HAVE_CHEATS
 static int action_bind_sublabel_cheat_desc(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1097,7 +1316,7 @@ static int action_bind_sublabel_cheat_desc(
 #endif
 
 #ifdef HAVE_NETWORKING
-static int action_bind_sublabel_netplay_room(file_list_t *list,
+static int action_bind_sublabel_netplay_room(menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1151,7 +1370,7 @@ static int action_bind_sublabel_netplay_room(file_list_t *list,
    return 0;
 }
 
-static int action_bind_sublabel_netplay_kick_client(file_list_t *list,
+static int action_bind_sublabel_netplay_kick_client(menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1276,7 +1495,7 @@ static int action_bind_sublabel_netplay_kick_client(file_list_t *list,
 #endif
 
 static int action_bind_sublabel_playlist_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1400,7 +1619,7 @@ static int action_bind_sublabel_playlist_entry(
 }
 
 static int action_bind_sublabel_core_options(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1435,7 +1654,7 @@ static int action_bind_sublabel_core_options(
 }
 
 static int action_bind_sublabel_core_option(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1453,33 +1672,49 @@ static int action_bind_sublabel_core_option(
 
 #ifdef HAVE_NETWORKING
 static int action_bind_sublabel_core_updater_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
 {
    core_updater_list_t *core_list         = core_updater_list_get_cached();
    const core_updater_list_entry_t *entry = NULL;
-   size_t _len =
-      strlcpy(s,
-            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_LICENSES), len);
-   s[  _len]   = ':';
-   s[++_len]   = ' ';
-   s[++_len]   = '\0';
+   size_t _len                            = 0;
 
    /* Search for specified core */
-   if (   core_list
-       && core_updater_list_get_filename(core_list, path, &entry)
-       && entry->licenses_list)
+   if (   !core_list
+       || !core_updater_list_get_filename(core_list, path, &entry))
+      entry = NULL;
+
+   /* The system the core runs, above its licence */
+   if (entry && entry->system_name)
    {
-      unsigned i;
-      /* Add license text */
-      for (i = 0; i < entry->licenses_list->size; i++)
+      _len  = strlcpy(s,
+            msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_SYSTEM_NAME), len);
+      _len += strlcpy_lit(s + _len, ": ", len - _len);
+      _len += strlcpy(s + _len, entry->system_name, len - _len);
+      _len += strlcpy_lit(s + _len, "\n", len - _len);
+   }
+
+   _len += strlcpy(s + _len,
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_INFO_LICENSES), len - _len);
+   _len += strlcpy_lit(s + _len, ": ", len - _len);
+
+   if (entry && entry->licenses)
+   {
+      /* Add license text, the info file's '|' shown as ", " */
+      const char *l = entry->licenses;
+      for (; *l && _len + 2 < len; l++)
       {
-         _len += strlcpy(s + _len, entry->licenses_list->elems[i].data, len - _len);
-         if ((i + 1) < entry->licenses_list->size)
-            _len += strlcpy_lit(s + _len, ", ", len - _len);
+         if (*l == '|')
+         {
+            s[_len++] = ',';
+            s[_len++] = ' ';
+         }
+         else
+            s[_len++] = *l;
       }
+      s[_len] = '\0';
    }
    else /* No license found - set to N/A */
       strlcpy(s + _len, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NOT_AVAILABLE), len - _len);
@@ -1489,7 +1724,7 @@ static int action_bind_sublabel_core_updater_entry(
 #endif
 
 static int action_bind_sublabel_core_backup_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -1509,23 +1744,110 @@ static int action_bind_sublabel_core_backup_entry(
    return 1;
 }
 
-static int action_bind_sublabel_generic(
-      file_list_t *list,
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+#ifdef ANDROID
+#define VULKAN_DRIVER_PATH_SUBLABEL MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH
+DEFAULT_SUBLABEL_MACRO(action_bind_sublabel_video_vulkan_driver_path, MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH)
+#else
+#ifdef _WIN32
+#define VULKAN_DRIVER_PATH_SUBLABEL MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_ICD_WINDOWS
+#elif defined(__APPLE__)
+#define VULKAN_DRIVER_PATH_SUBLABEL MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_ICD_MACOS
+#else
+#define VULKAN_DRIVER_PATH_SUBLABEL MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_ICD
+#endif
+
+/* The folder: the system's .json can have the same name. */
+static int action_bind_sublabel_video_vulkan_driver_path(
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
 {
-   return 0;
+   size_t _len       = 0;
+   const char *saved = config_get_ptr()->paths.path_vulkan_driver;
+   if (!string_is_empty(saved))
+   {
+      char folder[NAME_MAX_LENGTH];
+      vulkan_custom_driver_icd_folder(saved, folder, sizeof(folder));
+      snprintf(s, len, msg_hash_to_str(
+               MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_FROM), folder);
+      _len = strlen(s);
+      strlcpy_append(s, len, &_len, "\n");
+   }
+   strlcpy_append(s, len, &_len, msg_hash_to_str(
+            VULKAN_DRIVER_PATH_SUBLABEL));
+   return 1;
+}
+#endif
+
+static int action_bind_sublabel_video_vulkan_driver_path_crashed(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   size_t _len = 0;
+   strlcpy_append(s, len, &_len, msg_hash_to_str(
+            MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_CRASHED));
+   strlcpy_append(s, len, &_len, "\n");
+   strlcpy_append(s, len, &_len, msg_hash_to_str(
+            VULKAN_DRIVER_PATH_SUBLABEL));
+   return 1;
 }
 
+static int action_bind_sublabel_video_vulkan_driver_path_not_used(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   char why[VULKAN_CUSTOM_DRIVER_WHY_MAX];
+   size_t _len = 0;
+   if (vulkan_custom_driver_why(config_get_ptr()->paths.path_vulkan_driver,
+            why, sizeof(why)))
+   {
+      snprintf(s, len, msg_hash_to_str(
+               MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_NOT_USED), why);
+      _len = strlen(s);
+      strlcpy_append(s, len, &_len, "\n");
+   }
+   strlcpy_append(s, len, &_len, msg_hash_to_str(
+            VULKAN_DRIVER_PATH_SUBLABEL));
+   return 1;
+}
+
+static int action_bind_sublabel_video_vulkan_driver_path_safe_mode(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   size_t _len       = 0;
+   const char *saved = config_get_ptr()->paths.path_vulkan_driver;
+   if (!string_is_empty(saved))
+   {
+      char name[NAME_MAX_LENGTH];
+      fill_pathname(name, path_basename(saved), "", sizeof(name));
+      snprintf(s, len, msg_hash_to_str(
+               MENU_ENUM_SUBLABEL_VIDEO_VULKAN_DRIVER_PATH_SAFE_MODE), name);
+      _len = strlen(s);
+      strlcpy_append(s, len, &_len, "\n");
+   }
+   strlcpy_append(s, len, &_len, msg_hash_to_str(
+            VULKAN_DRIVER_PATH_SUBLABEL));
+   return 1;
+}
+#endif
+
 static int action_bind_sublabel_from_enum(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
 {
    const menu_file_list_cbs_t *cbs =
-      (const menu_file_list_cbs_t *)file_list_get_actiondata_at_offset(list, i);
+      (const menu_file_list_cbs_t *)menu_rows_get_actiondata_at_offset(list, i);
    if (cbs && cbs->sublabel_enum != MSG_UNKNOWN)
       strlcpy(s, msg_hash_to_str(cbs->sublabel_enum), len);
    return 1;
@@ -1541,7 +1863,7 @@ size_t menu_cbs_sublabel_for_enum(enum msg_hash_enums enum_idx,
    memset(&cbs, 0, sizeof(cbs));
    cbs.enum_idx      = enum_idx;
    cbs.sublabel_enum = MSG_UNKNOWN;
-   menu_cbs_init_bind_sublabel(&cbs, NULL, NULL, 0, type, size);
+   menu_cbs_init_bind_sublabel(&cbs, NULL, NULL, type, size);
    /* Table-driven: the bound callback reads sublabel_enum back out of
     * the list's action data, which a caller without a list cannot
     * supply, so read it here. This is what went missing for the
@@ -1553,9 +1875,160 @@ size_t menu_cbs_sublabel_for_enum(enum msg_hash_enums enum_idx,
    return strlen(s);
 }
 
+/* While two connected controllers show one name, a second line says a
+ * press finds one: bound only then, and never for Ozone, which says it
+ * in its footer (menu_cbs_init_bind_sublabel_pad_find()). A row made
+ * before the names parted is made again, but says nothing meanwhile. */
+static void menu_cbs_sublabel_pad_find(char *s, size_t len)
+{
+   size_t _len;
+   if (!INPUT_DEVICES_SHARE_NAME())
+      return;
+   _len = strlen(s);
+   if (_len + 1 < len)
+      snprintf(s + _len, len - _len, "\n%s",
+            msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PAD_FIND));
+}
+
+/* Settings > Input > Controllers and Port N Controls > Controllers:
+ * the player it plays as, and where. */
+static int action_bind_sublabel_input_plays_as(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   unsigned player, port;
+   unsigned row  = type - MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN;
+   /* Port N Controls > Controllers' rows carry N */
+   size_t page   = (list && i < list->size) ? list->list[i].entry_idx : 0;
+   enum input_plays_as_where where = input_config_plays_as_where(row,
+         &player, &port);
+
+   if (page && port)
+   {
+      if (port == page)
+         strlcpy(s, msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_THIS_PORT),
+               len);
+      else
+         snprintf(s, len,
+               msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_SHARED_BINDS),
+               port);
+      return 0;
+   }
+   switch (where)
+   {
+      case INPUT_PLAYS_AS_NO_PORT:
+         strlcpy(s, msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_NO_PORT),
+               len);
+         break;
+      case INPUT_PLAYS_AS_ABOVE_MAX_USERS:
+         snprintf(s, len,
+               msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_ABOVE_MAX_USERS),
+               player);
+         break;
+      case INPUT_PLAYS_AS_SHARING:
+         snprintf(s, len,
+               msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_SHARING),
+               player, port);
+         break;
+      case INPUT_PLAYS_AS_OWN_PORT:
+         snprintf(s, len,
+               msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_PLAYER),
+               player);
+         break;
+      default:
+         strlcpy(s, msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_GONE),
+               len);
+         break;
+   }
+   return 0;
+}
+
+/* As action_bind_sublabel_input_plays_as(), and a press finds it */
+static int action_bind_sublabel_input_plays_as_find(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   unsigned player, port;
+   action_bind_sublabel_input_plays_as(list, type, i, label, path, s, len);
+   /* a press cannot find a controller that is gone */
+   if (input_config_plays_as_where(type - MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN,
+            &player, &port) != INPUT_PLAYS_AS_GONE)
+      menu_cbs_sublabel_pad_find(s, len);
+   return 0;
+}
+
+/* Port N Controls' Device Index, and a press finds its controller */
+static int action_bind_sublabel_input_device_index_find(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   strlcpy(s, msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_DEVICE_INDEX), len);
+   menu_cbs_sublabel_pad_find(s, len);
+   return 0;
+}
+
+/* While two connected controllers show one name, the rows that name a
+ * controller add its tag, and those a press finds it from a second
+ * line (not for Ozone, which says that in its footer). Looked at only
+ * then, as the list is made. */
+static bool menu_cbs_init_bind_sublabel_pad_find(menu_file_list_cbs_t *cbs,
+      unsigned type)
+{
+   if (type == MENU_SETTINGS_INPUT_INPUT_REMAP_PORT)
+   {
+      BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_remap_port_tagged);
+      return true;
+   }
+   if (cbs->enum_idx == MENU_ENUM_LABEL_SYSTEM_INFO_CONTROLLER_ENTRY)
+   {
+      BIND_ACTION_SUBLABEL(cbs,
+            action_bind_sublabel_systeminfo_controller_entry_tagged);
+      return true;
+   }
+#ifdef HAVE_OZONE
+   if (string_is_equal(menu_driver_ident(), "ozone"))
+      return false;
+#endif
+   if (     type >= MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN
+         && type <= MENU_SETTINGS_INPUT_PLAYS_AS_END)
+   {
+      BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_plays_as_find);
+      return true;
+   }
+   /* Device Index: its rows have their setting's enum */
+   if (     cbs->setting
+         && cbs->setting->enum_idx >= MENU_ENUM_LABEL_INPUT_DEVICE_INDEX
+         && cbs->setting->enum_idx <= MENU_ENUM_LABEL_INPUT_DEVICE_INDEX_LAST)
+   {
+      BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_device_index_find);
+      return true;
+   }
+   return false;
+}
+
+/* Add Controller: its player's user is in its entry_idx. */
+static int action_bind_sublabel_input_plays_as_add(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   if (!list || i >= list->size || list->list[i].entry_idx >= MAX_USERS)
+      return 0;
+   snprintf(s, len, msg_hash_to_str(MENU_ENUM_SUBLABEL_INPUT_PLAYS_AS_ADD),
+         (unsigned)list->list[i].entry_idx + 1);
+   return 0;
+}
+
 int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       const char *path,
-      const char *label, size_t lbl_len,
+      const char *label,
       unsigned type, size_t idx)
 {
    unsigned i;
@@ -1563,7 +2036,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
    {
       unsigned min;
       unsigned max;
-      int (*cb)(file_list_t *list,
+      int (*cb)(menu_rows_t *list,
             unsigned type, unsigned i,
             const char *label, const char *path,
             char *s, size_t len);
@@ -1624,20 +2097,34 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          MENU_SETTINGS_REMAPPING_PORT_END,
          action_bind_sublabel_user_remap_settings
       },
+      {
+         MENU_SETTINGS_INPUT_PLAYS_AS_BEGIN,
+         MENU_SETTINGS_INPUT_PLAYS_AS_END,
+         action_bind_sublabel_input_plays_as
+      },
 
    };
 
    if (!cbs)
       return -1;
 
-   BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_generic);
+   if (     INPUT_DEVICES_SHARE_NAME()
+         && menu_cbs_init_bind_sublabel_pad_find(cbs, type))
+      return 0;
 
-   for (i = 0; i < ARRAY_SIZE(info_list); i++)
+   /* Leave unbound rows distinguishable from dynamic sublabels. */
+   cbs->action_sublabel = NULL;
+
+   /* Skip the range table for ordinary file and setting types. */
+   if (type >= MENU_SETTINGS_AUDIO_MIXER_STREAM_BEGIN)
    {
-      if (type >= info_list[i].min && type <= info_list[i].max)
+      for (i = 0; i < ARRAY_SIZE(info_list); i++)
       {
-         BIND_ACTION_SUBLABEL(cbs, info_list[i].cb);
-         return 0;
+         if (type >= info_list[i].min && type <= info_list[i].max)
+         {
+            BIND_ACTION_SUBLABEL(cbs, info_list[i].cb);
+            return 0;
+         }
       }
    }
 
@@ -1830,6 +2317,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             case RARCH_UI_COMPANION_TOGGLE:
                BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_ui_companion_toggle);
                return 0;
+            case RARCH_BLANK_UNUSED_TOGGLE:
+               BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_blank_unused_toggle);
+               return 0;
 
             case RARCH_VRR_RUNLOOP_TOGGLE:
                BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_input_meta_vrr_runloop_toggle);
@@ -1901,7 +2391,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
    typedef struct sublabel_func_map
    {
       uint32_t label;
-      int (*cb)(file_list_t *list,
+      int (*cb)(menu_rows_t *list,
             unsigned type, unsigned i,
             const char *label, const char *path,
             char *s, size_t len);
@@ -1922,6 +2412,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_USE_PREFERRED_SYSTEM_COLOR_THEME, MENU_ENUM_SUBLABEL_MENU_USE_PREFERRED_SYSTEM_COLOR_THEME },
       { MENU_ENUM_LABEL_INPUT_HOTKEY_BINDS, MENU_ENUM_SUBLABEL_INPUT_HOTKEY_BINDS },
       { MENU_ENUM_LABEL_INPUT_RETROPAD_BINDS, MENU_ENUM_SUBLABEL_INPUT_RETROPAD_BINDS },
+      { MENU_ENUM_LABEL_INPUT_PORT_CONTROLLERS, MENU_ENUM_SUBLABEL_INPUT_PORT_CONTROLLERS },
+      { MENU_ENUM_LABEL_INPUT_CONTROLLERS, MENU_ENUM_SUBLABEL_INPUT_CONTROLLERS },
+      { MENU_ENUM_LABEL_INPUT_HEADSET_CONTROLS, MENU_ENUM_SUBLABEL_INPUT_HEADSET_CONTROLS },
       { MENU_ENUM_LABEL_INPUT_TURBO_FIRE_SETTINGS, MENU_ENUM_SUBLABEL_INPUT_TURBO_FIRE_SETTINGS },
       { MENU_ENUM_LABEL_INPUT_TURBO_ENABLE, MENU_ENUM_SUBLABEL_INPUT_TURBO_ENABLE },
       { MENU_ENUM_LABEL_INPUT_TURBO_MODE, MENU_ENUM_SUBLABEL_INPUT_TURBO_MODE },
@@ -2007,7 +2500,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_SHOW_INPUTS },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_SHOW_INPUTS_PORT },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_SHOW_MOUSE_CURSOR, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_SHOW_MOUSE_CURSOR },
+      { MENU_ENUM_LABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_AUTO_ROTATE },
+      { MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_TOUCH_SCREEN },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_SCALE, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_AUTO_SCALE },
       { MENU_ENUM_LABEL_INPUT_OSK_OVERLAY_AUTO_SCALE, MENU_ENUM_SUBLABEL_INPUT_OSK_OVERLAY_AUTO_SCALE },
       { MENU_ENUM_LABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY, MENU_ENUM_SUBLABEL_INPUT_OVERLAY_DPAD_DIAGONAL_SENSITIVITY },
@@ -2062,7 +2557,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_D3D9EX_PRESENT, MENU_ENUM_SUBLABEL_VIDEO_D3D9EX_PRESENT },
       { MENU_ENUM_LABEL_VIDEO_THREADED_PRESENT_REPEAT, MENU_ENUM_SUBLABEL_VIDEO_THREADED_PRESENT_REPEAT },
       { MENU_ENUM_LABEL_VIDEO_THREADED_DISPLAY_PACING, MENU_ENUM_SUBLABEL_VIDEO_THREADED_DISPLAY_PACING },
+      { MENU_ENUM_LABEL_VIDEO_THREADED_PACING_VBLANK, MENU_ENUM_SUBLABEL_VIDEO_THREADED_PACING_VBLANK },
       { MENU_ENUM_LABEL_VIDEO_PRESENT_TIMING_FROM_DISPLAY, MENU_ENUM_SUBLABEL_VIDEO_PRESENT_TIMING_FROM_DISPLAY },
+      { MENU_ENUM_LABEL_VIDEO_SKIP_DUPE_FRAMES, MENU_ENUM_SUBLABEL_VIDEO_SKIP_DUPE_FRAMES },
       { MENU_ENUM_LABEL_VIDEO_MAX_FRAME_LATENCY, MENU_ENUM_SUBLABEL_VIDEO_MAX_FRAME_LATENCY },
       { MENU_ENUM_LABEL_VIDEO_HARD_SYNC, MENU_ENUM_SUBLABEL_VIDEO_HARD_SYNC },
       { MENU_ENUM_LABEL_VIDEO_HARD_SYNC_FRAMES, MENU_ENUM_SUBLABEL_VIDEO_HARD_SYNC_FRAMES },
@@ -2098,7 +2595,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_WINDOW_HEIGHT, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_HEIGHT },
       { MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_AUTO_WIDTH_MAX },
       { MENU_ENUM_LABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_AUTO_HEIGHT_MAX },
+      { MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_DISPLAY, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_FIT_DISPLAY },
+      { MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_FIT_ASPECT_RATIO_INDEX },
+      { MENU_ENUM_LABEL_VIDEO_WINDOW_FIT_MARGIN, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_FIT_MARGIN },
       { MENU_ENUM_LABEL_VIDEO_WINDOW_OPACITY, MENU_ENUM_SUBLABEL_VIDEO_WINDOW_OPACITY },
+      { MENU_ENUM_LABEL_VIDEO_WINDOWED_VRR_WORKAROUND, MENU_ENUM_SUBLABEL_VIDEO_WINDOWED_VRR_WORKAROUND },
       { MENU_ENUM_LABEL_VIDEO_FORCE_RESOLUTION, MENU_ENUM_SUBLABEL_VIDEO_FORCE_RESOLUTION },
       { MENU_ENUM_LABEL_VIDEO_FORCE_SRGB_DISABLE, MENU_ENUM_SUBLABEL_VIDEO_FORCE_SRGB_DISABLE },
       { MENU_ENUM_LABEL_VIDEO_ROTATION, MENU_ENUM_SUBLABEL_VIDEO_ROTATION },
@@ -2120,6 +2621,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_AUTO, MENU_ENUM_SUBLABEL_VIDEO_REFRESH_RATE_AUTO },
       { MENU_ENUM_LABEL_VIDEO_REFRESH_RATE_POLLED, MENU_ENUM_SUBLABEL_VIDEO_REFRESH_RATE_POLLED },
       { MENU_ENUM_LABEL_VIDEO_HDR_ENABLE, MENU_ENUM_SUBLABEL_VIDEO_HDR_ENABLE },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_MODE },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MENU_NITS, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_MENU_NITS },
       { MENU_ENUM_LABEL_VIDEO_SWAPCHAIN_BIT_DEPTH, MENU_ENUM_SUBLABEL_VIDEO_SWAPCHAIN_BIT_DEPTH },
       { MENU_ENUM_LABEL_MENU_HDR_BRIGHTNESS_NITS, MENU_ENUM_SUBLABEL_MENU_HDR_BRIGHTNESS_NITS },
       { MENU_ENUM_LABEL_VIDEO_HDR_PAPER_WHITE_NITS, MENU_ENUM_SUBLABEL_VIDEO_HDR_PAPER_WHITE_NITS },
@@ -2148,7 +2652,15 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_STEREO_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_STEREO_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_STEREO_MODE, MENU_ENUM_SUBLABEL_VIDEO_STEREO_MODE },
       { MENU_ENUM_LABEL_VIDEO_STEREO_SWAP_EYES, MENU_ENUM_SUBLABEL_VIDEO_STEREO_SWAP_EYES },
+      { MENU_ENUM_LABEL_VIDEO_GAME_SCREENS_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_GAME_SCREENS_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_LAYOUT, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_LAYOUT },
+      { MENU_ENUM_LABEL_VIDEO_SPLIT_SCREENS, MENU_ENUM_SUBLABEL_VIDEO_SPLIT_SCREENS },
+      { MENU_ENUM_LABEL_VIDEO_SPLIT_GAP, MENU_ENUM_SUBLABEL_VIDEO_SPLIT_GAP },
+      { MENU_ENUM_LABEL_VIDEO_MENU_FOLLOWS, MENU_ENUM_SUBLABEL_VIDEO_MENU_FOLLOWS },
+      { MENU_ENUM_LABEL_VIDEO_NOTIFICATIONS_WINDOW, MENU_ENUM_SUBLABEL_VIDEO_NOTIFICATIONS_WINDOW },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOWS_RESTORE, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOWS_RESTORE },
+      { MENU_ENUM_LABEL_VIDEO_BLANK_UNUSED_SCREENS, MENU_ENUM_SUBLABEL_VIDEO_BLANK_UNUSED_SCREENS },
+      { MENU_ENUM_LABEL_VIDEO_HEADSET_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_HEADSET_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_OPENXR_ENABLE, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_ENABLE },
       { MENU_ENUM_LABEL_VIDEO_OPENXR_REFRESH_RATE, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_REFRESH_RATE },
       { MENU_ENUM_LABEL_VIDEO_OPENXR_DISTANCE, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_DISTANCE },
@@ -2164,6 +2676,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_OPENXR_EDIT_SNAP_ANGLES, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_EDIT_SNAP_ANGLES },
       { MENU_ENUM_LABEL_VIDEO_OPENXR_EDIT_HINGE_GAP, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_EDIT_HINGE_GAP },
       { MENU_ENUM_LABEL_VIDEO_OPENXR_EDIT_SMOOTHING, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_EDIT_SMOOTHING },
+      { MENU_ENUM_LABEL_VIDEO_OPENXR_TOUCH_HANDS, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_TOUCH_HANDS },
+      { MENU_ENUM_LABEL_VIDEO_OPENXR_TOUCH_BUTTON, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_TOUCH_BUTTON },
+      { MENU_ENUM_LABEL_VIDEO_OPENXR_TOUCH_PASSTHROUGH, MENU_ENUM_SUBLABEL_VIDEO_OPENXR_TOUCH_PASSTHROUGH },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_SELECTED, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SELECTED },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_X, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_X },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_Y, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_Y },
@@ -2176,8 +2691,20 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_RESET, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_RESET },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_RESET_ALL, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_RESET_ALL },
       { MENU_ENUM_LABEL_VIDEO_SCREEN_XR_EDIT, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_XR_EDIT },
-      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_MODE },
-      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_MONITOR },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SETTINGS },
+      { MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_HDR_DISPLAY_SETTINGS },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_CORNER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SIZE, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SIZE },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_OPACITY, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_OPACITY },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SHADER, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_SHADER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_FILTER, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_FILTER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_INTEGER, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_INTEGER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_X },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_Y },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_WIDTH },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT, MENU_ENUM_SUBLABEL_VIDEO_SCREEN_WINDOW_HEIGHT },
+      { MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY, MENU_ENUM_SUBLABEL_VIDEO_MENU_DISPLAY },
       { MENU_ENUM_LABEL_FILE_BROWSER_OPEN_UWP_PERMISSIONS, MENU_ENUM_SUBLABEL_FILE_BROWSER_OPEN_UWP_PERMISSIONS },
       { MENU_ENUM_LABEL_FILE_BROWSER_OPEN_PICKER, MENU_ENUM_SUBLABEL_FILE_BROWSER_OPEN_PICKER },
       { MENU_ENUM_LABEL_MENU_SHOW_LOAD_CORE, MENU_ENUM_SUBLABEL_MENU_SHOW_LOAD_CORE },
@@ -2194,6 +2721,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_SHOW_SHUTDOWN, MENU_ENUM_SUBLABEL_MENU_SHOW_SHUTDOWN },
       { MENU_ENUM_LABEL_MENU_SHOW_ONLINE_UPDATER, MENU_ENUM_SUBLABEL_MENU_SHOW_ONLINE_UPDATER },
       { MENU_ENUM_LABEL_MENU_SHOW_CORE_UPDATER, MENU_ENUM_SUBLABEL_MENU_SHOW_CORE_UPDATER },
+      { MENU_ENUM_LABEL_MENU_SCROLL_QUICK, MENU_ENUM_SUBLABEL_MENU_SCROLL_QUICK },
       { MENU_ENUM_LABEL_MENU_SCROLL_FAST, MENU_ENUM_SUBLABEL_MENU_SCROLL_FAST },
       { MENU_ENUM_LABEL_MENU_SCROLL_DELAY, MENU_ENUM_SUBLABEL_MENU_SCROLL_DELAY },
       { MENU_ENUM_LABEL_MENU_KIOSK_MODE_PASSWORD, MENU_ENUM_SUBLABEL_MENU_KIOSK_MODE_PASSWORD },
@@ -2208,6 +2736,14 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_RGUI_FULL_WIDTH_LAYOUT, MENU_ENUM_SUBLABEL_MENU_RGUI_FULL_WIDTH_LAYOUT },
       { MENU_ENUM_LABEL_MENU_RGUI_ASPECT_RATIO, MENU_ENUM_SUBLABEL_MENU_RGUI_ASPECT_RATIO },
       { MENU_ENUM_LABEL_MENU_RGUI_ASPECT_RATIO_LOCK, MENU_ENUM_SUBLABEL_MENU_RGUI_ASPECT_RATIO_LOCK },
+      { MENU_ENUM_LABEL_MENU_PIX16_WIDESCREEN, MENU_ENUM_SUBLABEL_MENU_PIX16_WIDESCREEN },
+      { MENU_ENUM_LABEL_MENU_PIX16_BOOT_SCREEN, MENU_ENUM_SUBLABEL_MENU_PIX16_BOOT_SCREEN },
+      { MENU_ENUM_LABEL_MENU_PIX16_START_SCREEN, MENU_ENUM_SUBLABEL_MENU_PIX16_START_SCREEN },
+      { MENU_ENUM_LABEL_MENU_PIX16_BUTTON_STYLE, MENU_ENUM_SUBLABEL_MENU_PIX16_BUTTON_STYLE },
+      { MENU_ENUM_LABEL_MENU_PIX16_TRANSITION, MENU_ENUM_SUBLABEL_MENU_PIX16_TRANSITION },
+      { MENU_ENUM_LABEL_MENU_PIX16_BACKGROUND, MENU_ENUM_SUBLABEL_MENU_PIX16_BACKGROUND },
+      { MENU_ENUM_LABEL_MENU_PIX16_PALETTE, MENU_ENUM_SUBLABEL_MENU_PIX16_PALETTE },
+      { MENU_ENUM_LABEL_MENU_PIX16_REDUCED_MOTION, MENU_ENUM_SUBLABEL_MENU_PIX16_REDUCED_MOTION },
       { MENU_ENUM_LABEL_MENU_RGUI_TRANSPARENCY, MENU_ENUM_SUBLABEL_MENU_RGUI_TRANSPARENCY },
       { MENU_ENUM_LABEL_MENU_RGUI_SHADOWS, MENU_ENUM_SUBLABEL_MENU_RGUI_SHADOWS },
       { MENU_ENUM_LABEL_MENU_RGUI_PARTICLE_EFFECT, MENU_ENUM_SUBLABEL_MENU_RGUI_PARTICLE_EFFECT },
@@ -2250,8 +2786,6 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DOWNSCALER, MENU_ENUM_SUBLABEL_MENU_RGUI_THUMBNAIL_DOWNSCALER },
       { MENU_ENUM_LABEL_MENU_RGUI_THUMBNAIL_DELAY, MENU_ENUM_SUBLABEL_MENU_RGUI_THUMBNAIL_DELAY },
       { MENU_ENUM_LABEL_TIMEDATE_ENABLE, MENU_ENUM_SUBLABEL_TIMEDATE_ENABLE },
-      { MENU_ENUM_LABEL_TIMEDATE_STYLE, MENU_ENUM_SUBLABEL_TIMEDATE_STYLE },
-      { MENU_ENUM_LABEL_TIMEDATE_DATE_SEPARATOR, MENU_ENUM_SUBLABEL_TIMEDATE_DATE_SEPARATOR },
       { MENU_ENUM_LABEL_BATTERY_LEVEL_ENABLE, MENU_ENUM_SUBLABEL_BATTERY_LEVEL_ENABLE },
       { MENU_ENUM_LABEL_CORE_ENABLE, MENU_ENUM_SUBLABEL_CORE_ENABLE },
       { MENU_ENUM_LABEL_MENU_SHOW_SUBLABELS, MENU_ENUM_SUBLABEL_MENU_SHOW_SUBLABELS },
@@ -2273,18 +2807,21 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_SETTINGS_SHOW_FILE_BROWSER, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_FILE_BROWSER },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_FRAME_THROTTLE, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_FRAME_THROTTLE },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_RECORDING, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_RECORDING },
+      { MENU_ENUM_LABEL_SETTINGS_SHOW_CAMERA, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_CAMERA },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_ONSCREEN_DISPLAY, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_ONSCREEN_DISPLAY },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_USER_INTERFACE, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_USER_INTERFACE },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_AI_SERVICE, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_AI_SERVICE },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_ACCESSIBILITY, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_ACCESSIBILITY },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_POWER_MANAGEMENT, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_POWER_MANAGEMENT },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_ACHIEVEMENTS, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_ACHIEVEMENTS },
+      { MENU_ENUM_LABEL_SETTINGS_SHOW_BLUETOOTH, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_BLUETOOTH },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_NETWORK, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_NETWORK },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_PLAYLISTS, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_PLAYLISTS },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_USER, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_USER },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_DIRECTORY, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_DIRECTORY },
       { MENU_ENUM_LABEL_SETTINGS_SHOW_STEAM, MENU_ENUM_SUBLABEL_SETTINGS_SHOW_STEAM },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_TAKE_SCREENSHOT },
+      { MENU_ENUM_LABEL_QUICK_MENU_SHOW_PYROWAVE_DEVICES, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_PYROWAVE_DEVICES },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVESTATE_SUBMENU, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SAVESTATE_SUBMENU },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_LOAD_STATE, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SAVE_LOAD_STATE },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_REPLAY, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_REPLAY },
@@ -2301,6 +2838,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_OPTIONS, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_OPTIONS },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_CORE_OPTIONS_FLUSH, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_CORE_OPTIONS_FLUSH },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_CONTROLS, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_CONTROLS },
+      { MENU_ENUM_LABEL_QUICK_MENU_SHOW_GAME_SCREENS, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_GAME_SCREENS },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SHADERS, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SHADERS },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_CORE_OVERRIDES, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SAVE_CORE_OVERRIDES },
       { MENU_ENUM_LABEL_QUICK_MENU_SHOW_SAVE_CONTENT_DIR_OVERRIDES, MENU_ENUM_SUBLABEL_QUICK_MENU_SHOW_SAVE_CONTENT_DIR_OVERRIDES },
@@ -2319,6 +2857,14 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MOUSE_ENABLE, MENU_ENUM_SUBLABEL_MOUSE_ENABLE },
       { MENU_ENUM_LABEL_POINTER_ENABLE, MENU_ENUM_SUBLABEL_POINTER_ENABLE },
       { MENU_ENUM_LABEL_UI_MENUBAR_ENABLE, MENU_ENUM_SUBLABEL_UI_MENUBAR_ENABLE },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_VIEW, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_VIEW },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_SORT, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_SORT },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_DESCENDING, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_DESCENDING },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_REMOTE_VIDEO, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_REMOTE_VIDEO },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_TILE_DENSITY, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_TILE_DENSITY },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_FOLDER_PREVIEWS, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_FOLDER_PREVIEWS },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_LIST_AUTOPLAY, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_LIST_AUTOPLAY },
+      { MENU_ENUM_LABEL_MENU_FILE_BROWSER_TILE_AUTOPLAY, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_TILE_AUTOPLAY },
       { MENU_ENUM_LABEL_MENU_FILE_BROWSER_EXTENSION_DISPLAY, MENU_ENUM_SUBLABEL_MENU_FILE_BROWSER_EXTENSION_DISPLAY },
       { MENU_ENUM_LABEL_NAVIGATION_BROWSER_FILTER_SUPPORTED_EXTENSIONS_ENABLE, MENU_ENUM_SUBLABEL_NAVIGATION_BROWSER_FILTER_SUPPORTED_EXTENSIONS_ENABLE },
       { MENU_ENUM_LABEL_FILTER_BY_CURRENT_CORE, MENU_ENUM_SUBLABEL_FILTER_BY_CURRENT_CORE },
@@ -2349,13 +2895,17 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_PL_THUMBNAILS_UPDATER_LIST, MENU_ENUM_SUBLABEL_PL_THUMBNAILS_UPDATER_LIST },
       { MENU_ENUM_LABEL_WIFI_SETTINGS, MENU_ENUM_SUBLABEL_WIFI_SETTINGS },
       { MENU_ENUM_LABEL_MIDI_SETTINGS, MENU_ENUM_SUBLABEL_MIDI_SETTINGS },
+      { MENU_ENUM_LABEL_CAMERA_SETTINGS, MENU_ENUM_SUBLABEL_CAMERA_SETTINGS },
+      { MENU_ENUM_LABEL_CAMERA_PREVIEW, MENU_ENUM_SUBLABEL_CAMERA_PREVIEW },
       { MENU_ENUM_LABEL_SUBSYSTEM_SETTINGS, MENU_ENUM_SUBLABEL_SUBSYSTEM_SETTINGS },
+      { MENU_ENUM_LABEL_SESSION_SETUP, MENU_ENUM_SUBLABEL_SESSION_SETUP },
       { MENU_ENUM_LABEL_NETWORK_SETTINGS, MENU_ENUM_SUBLABEL_NETWORK_SETTINGS },
       { MENU_ENUM_LABEL_PLAYLIST_SETTINGS, MENU_ENUM_SUBLABEL_PLAYLIST_SETTINGS },
       { MENU_ENUM_LABEL_USER_SETTINGS, MENU_ENUM_SUBLABEL_USER_SETTINGS },
       { MENU_ENUM_LABEL_DIRECTORY_SETTINGS, MENU_ENUM_SUBLABEL_DIRECTORY_SETTINGS },
       { MENU_ENUM_LABEL_PRIVACY_SETTINGS, MENU_ENUM_SUBLABEL_PRIVACY_SETTINGS },
       { MENU_ENUM_LABEL_AUDIO_OUTPUT_SETTINGS, MENU_ENUM_SUBLABEL_AUDIO_OUTPUT_SETTINGS },
+      { MENU_ENUM_LABEL_AUDIO_THREADING_SETTINGS, MENU_ENUM_SUBLABEL_AUDIO_THREADING_SETTINGS },
       { MENU_ENUM_LABEL_AUDIO_SYNCHRONIZATION_SETTINGS, MENU_ENUM_SUBLABEL_AUDIO_SYNCHRONIZATION_SETTINGS },
       { MENU_ENUM_LABEL_MENU_FRAME_RATE, MENU_ENUM_SUBLABEL_MENU_FRAME_RATE },
       { MENU_ENUM_LABEL_STATE_SLOT, MENU_ENUM_SUBLABEL_STATE_SLOT },
@@ -2399,9 +2949,15 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_TEXTURE_MIPMAPPING, MENU_ENUM_SUBLABEL_MENU_TEXTURE_MIPMAPPING },
       { MENU_ENUM_LABEL_PAUSE_LIBRETRO, MENU_ENUM_SUBLABEL_PAUSE_LIBRETRO },
       { MENU_ENUM_LABEL_MENU_SAVESTATE_RESUME, MENU_ENUM_SUBLABEL_MENU_SAVESTATE_RESUME },
+      { MENU_ENUM_LABEL_MENU_AUTO_INSERT_DISK, MENU_ENUM_SUBLABEL_MENU_AUTO_INSERT_DISK },
       { MENU_ENUM_LABEL_MENU_INSERT_DISK_RESUME, MENU_ENUM_SUBLABEL_MENU_INSERT_DISK_RESUME },
       { MENU_ENUM_LABEL_QUIT_ON_CLOSE_CONTENT, MENU_ENUM_SUBLABEL_QUIT_ON_CLOSE_CONTENT },
       { MENU_ENUM_LABEL_MENU_SCREENSAVER_TIMEOUT, MENU_ENUM_SUBLABEL_MENU_SCREENSAVER_TIMEOUT },
+      { MENU_ENUM_LABEL_TIMEDATE_MODE, MENU_ENUM_SUBLABEL_TIMEDATE_MODE },
+      { MENU_ENUM_LABEL_TIMEDATE_12HOUR, MENU_ENUM_SUBLABEL_TIMEDATE_12HOUR },
+      { MENU_ENUM_LABEL_TIMEDATE_STYLE, MENU_ENUM_SUBLABEL_TIMEDATE_STYLE },
+      { MENU_ENUM_LABEL_TIMEDATE_DATE_SEPARATOR, MENU_ENUM_SUBLABEL_TIMEDATE_DATE_SEPARATOR },
+      { MENU_ENUM_LABEL_MENU_BACKDROP_BLUR, MENU_ENUM_SUBLABEL_MENU_BACKDROP_BLUR },
       { MENU_ENUM_LABEL_SAVESTATE_LIST, MENU_ENUM_SUBLABEL_SAVESTATE_LIST },
       { MENU_ENUM_LABEL_STATE_SLOT_RUN, MENU_ENUM_SUBLABEL_LOAD_STATE },
       { MENU_ENUM_LABEL_SHADER_OPTIONS, MENU_ENUM_SUBLABEL_SHADER_OPTIONS },
@@ -2456,6 +3012,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_SHOW_LOAD_CONTENT_ANIMATION, MENU_ENUM_SUBLABEL_MENU_SHOW_LOAD_CONTENT_ANIMATION },
       { MENU_ENUM_LABEL_NOTIFICATION_SHOW_AUTOCONFIG, MENU_ENUM_SUBLABEL_NOTIFICATION_SHOW_AUTOCONFIG },
       { MENU_ENUM_LABEL_NOTIFICATION_SHOW_AUTOCONFIG_FAILS, MENU_ENUM_SUBLABEL_NOTIFICATION_SHOW_AUTOCONFIG_FAILS },
+#ifdef HAVE_CORE_SIGNING_TEST_KEY
+      { MENU_ENUM_LABEL_NOTIFICATION_SHOW_CORE_SIGNING_TEST_KEY, MENU_ENUM_SUBLABEL_NOTIFICATION_SHOW_CORE_SIGNING_TEST_KEY },
+#endif
       { MENU_ENUM_LABEL_NOTIFICATION_SHOW_REMAP_LOAD, MENU_ENUM_SUBLABEL_NOTIFICATION_SHOW_REMAP_LOAD },
       { MENU_ENUM_LABEL_NOTIFICATION_SHOW_CONFIG_OVERRIDE_LOAD, MENU_ENUM_SUBLABEL_NOTIFICATION_SHOW_CONFIG_OVERRIDE_LOAD },
       { MENU_ENUM_LABEL_NOTIFICATION_SHOW_SET_INITIAL_DISK, MENU_ENUM_SUBLABEL_NOTIFICATION_SHOW_SET_INITIAL_DISK },
@@ -2488,6 +3047,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_REPLAY_MAX_KEEP, MENU_ENUM_SUBLABEL_REPLAY_MAX_KEEP },
       { MENU_ENUM_LABEL_SAVESTATE_AUTO_SAVE, MENU_ENUM_SUBLABEL_SAVESTATE_AUTO_SAVE },
       { MENU_ENUM_LABEL_SAVESTATE_AUTO_LOAD, MENU_ENUM_SUBLABEL_SAVESTATE_AUTO_LOAD },
+      { MENU_ENUM_LABEL_SAVESTATE_SLOT_SIZE, MENU_ENUM_SUBLABEL_SAVESTATE_SLOT_SIZE },
       { MENU_ENUM_LABEL_SAVESTATE_THUMBNAIL_ENABLE, MENU_ENUM_SUBLABEL_SAVESTATE_THUMBNAIL_ENABLE },
       { MENU_ENUM_LABEL_SAVE_FILE_COMPRESSION, MENU_ENUM_SUBLABEL_SAVE_FILE_COMPRESSION },
       { MENU_ENUM_LABEL_SAVESTATE_FILE_COMPRESSION, MENU_ENUM_SUBLABEL_SAVESTATE_FILE_COMPRESSION },
@@ -2585,6 +3145,10 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_PREEMPT_FRAMES, MENU_ENUM_SUBLABEL_PREEMPT_FRAMES },
       { MENU_ENUM_LABEL_INPUT_BLOCK_TIMEOUT, MENU_ENUM_SUBLABEL_INPUT_BLOCK_TIMEOUT },
       { MENU_ENUM_LABEL_CAMERA_ALLOW, MENU_ENUM_SUBLABEL_CAMERA_ALLOW },
+      { MENU_ENUM_LABEL_CAMERA_DEVICE, MENU_ENUM_SUBLABEL_CAMERA_DEVICE },
+      { MENU_ENUM_LABEL_CAMERA_PIP, MENU_ENUM_SUBLABEL_CAMERA_PIP },
+      { MENU_ENUM_LABEL_CAMERA_PIP_CORNER, MENU_ENUM_SUBLABEL_CAMERA_PIP_CORNER },
+      { MENU_ENUM_LABEL_CAMERA_PIP_SIZE, MENU_ENUM_SUBLABEL_CAMERA_PIP_SIZE },
       { MENU_ENUM_LABEL_DISCORD_ALLOW, MENU_ENUM_SUBLABEL_DISCORD_ALLOW },
       { MENU_ENUM_LABEL_LOCATION_ALLOW, MENU_ENUM_SUBLABEL_LOCATION_ALLOW },
       { MENU_ENUM_LABEL_RDB_ENTRY_DETAIL, MENU_ENUM_SUBLABEL_RDB_ENTRY_DETAIL },
@@ -2613,6 +3177,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_CORE_INFO_SAVESTATE_BYPASS, MENU_ENUM_SUBLABEL_CORE_INFO_SAVESTATE_BYPASS },
       { MENU_ENUM_LABEL_CORE_OPTION_CATEGORY_ENABLE, MENU_ENUM_SUBLABEL_CORE_OPTION_CATEGORY_ENABLE },
       { MENU_ENUM_LABEL_CORE_INFO_CACHE_ENABLE, MENU_ENUM_SUBLABEL_CORE_INFO_CACHE_ENABLE },
+      { MENU_ENUM_LABEL_CORE_FIRMWARE_NOTIFICATION_ENABLE, MENU_ENUM_SUBLABEL_CORE_FIRMWARE_NOTIFICATION_ENABLE },
       { MENU_ENUM_LABEL_CORE_UPDATER_LIST, MENU_ENUM_SUBLABEL_DOWNLOAD_CORE },
       { MENU_ENUM_LABEL_CORE_MANAGER_LIST, MENU_ENUM_SUBLABEL_CORE_MANAGER_LIST },
       { MENU_ENUM_LABEL_CORE_UPDATER_AUTO_EXTRACT_ARCHIVE, MENU_ENUM_SUBLABEL_CORE_UPDATER_AUTO_EXTRACT_ARCHIVE },
@@ -2625,6 +3190,9 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_CLOSE_CONTENT, MENU_ENUM_SUBLABEL_CLOSE_CONTENT },
       { MENU_ENUM_LABEL_RESTART_RETROARCH, MENU_ENUM_SUBLABEL_RESTART_RETROARCH },
       { MENU_ENUM_LABEL_DISK_IMAGE_APPEND, MENU_ENUM_SUBLABEL_DISK_IMAGE_APPEND },
+      { MENU_ENUM_LABEL_SESSION_CORE, MENU_ENUM_SUBLABEL_SESSION_CORE },
+      { MENU_ENUM_LABEL_SESSION_CLEAR, MENU_ENUM_SUBLABEL_SESSION_CLEAR },
+      { MENU_ENUM_LABEL_SESSION_START_WITH_CONTENT, MENU_ENUM_SUBLABEL_SESSION_START_WITH_CONTENT },
       { MENU_ENUM_LABEL_CORE_LIST, MENU_ENUM_SUBLABEL_CORE_LIST },
       { MENU_ENUM_LABEL_CORE_LIST_UNLOAD, MENU_ENUM_SUBLABEL_CORE_LIST_UNLOAD },
       { MENU_ENUM_LABEL_SIDELOAD_CORE_LIST, MENU_ENUM_SUBLABEL_SIDELOAD_CORE_LIST },
@@ -2644,6 +3212,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_CORE_INFORMATION, MENU_ENUM_SUBLABEL_CORE_INFORMATION },
       { MENU_ENUM_LABEL_DISC_INFORMATION, MENU_ENUM_SUBLABEL_DISC_INFORMATION },
       { MENU_ENUM_LABEL_CORE_LOCK, MENU_ENUM_SUBLABEL_CORE_LOCK },
+      { MENU_ENUM_LABEL_CORE_SIGNATURE_CHECK, MENU_ENUM_SUBLABEL_CORE_SIGNATURE_CHECK },
       { MENU_ENUM_LABEL_CORE_SET_STANDALONE_EXEMPT, MENU_ENUM_SUBLABEL_CORE_SET_STANDALONE_EXEMPT },
       { MENU_ENUM_LABEL_CORE_DELETE, MENU_ENUM_SUBLABEL_CORE_DELETE },
       { MENU_ENUM_LABEL_UPDATE_INSTALLED_CORES, MENU_ENUM_SUBLABEL_UPDATE_INSTALLED_CORES },
@@ -2654,11 +3223,13 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_DISK_OPTIONS, MENU_ENUM_SUBLABEL_DISK_OPTIONS },
       { MENU_ENUM_LABEL_DISK_TRAY_EJECT, MENU_ENUM_SUBLABEL_DISK_TRAY_EJECT },
       { MENU_ENUM_LABEL_DISK_TRAY_INSERT, MENU_ENUM_SUBLABEL_DISK_TRAY_INSERT },
+      { MENU_ENUM_LABEL_DISK_INSERT_PENDING, MENU_ENUM_SUBLABEL_DISK_INSERT_PENDING },
       { MENU_ENUM_LABEL_CORE_INPUT_REMAPPING_OPTIONS, MENU_ENUM_SUBLABEL_CORE_INPUT_REMAPPING_OPTIONS },
       { MENU_ENUM_LABEL_DATABASE_MANAGER, MENU_ENUM_SUBLABEL_DATABASE_MANAGER },
       { MENU_ENUM_LABEL_CURSOR_MANAGER, MENU_ENUM_SUBLABEL_CURSOR_MANAGER },
       { MENU_ENUM_LABEL_DATABASE_MANAGER_LIST, MENU_ENUM_SUBLABEL_DATABASE_MANAGER },
       { MENU_ENUM_LABEL_CURSOR_MANAGER_LIST, MENU_ENUM_SUBLABEL_CURSOR_MANAGER },
+      { MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_RES_PASS, MENU_ENUM_SUBLABEL_VIDEO_SHADER_SIMULATED_RES_PASS },
       { MENU_ENUM_LABEL_VIDEO_SHADER_NUM_PASSES, MENU_ENUM_SUBLABEL_VIDEO_SHADER_NUM_PASSES },
       { MENU_ENUM_LABEL_VIDEO_SHADER_PARAMETERS, MENU_ENUM_SUBLABEL_VIDEO_SHADER_PARAMETERS },
       { MENU_ENUM_LABEL_VIDEO_SHADER_PRESET_PARAMETERS, MENU_ENUM_SUBLABEL_VIDEO_SHADER_PRESET_PARAMETERS },
@@ -2694,6 +3265,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_LIBRETRO_DIR_PATH, MENU_ENUM_SUBLABEL_LIBRETRO_DIR_PATH },
       { MENU_ENUM_LABEL_LIBRETRO_INFO_PATH, MENU_ENUM_SUBLABEL_LIBRETRO_INFO_PATH },
       { MENU_ENUM_LABEL_CONTENT_DATABASE_DIRECTORY, MENU_ENUM_SUBLABEL_CONTENT_DATABASE_DIRECTORY },
+      { MENU_ENUM_LABEL_CHEAT_USER_PATH, MENU_ENUM_SUBLABEL_CHEAT_USER_PATH },
       { MENU_ENUM_LABEL_VIDEO_FILTER_DIR, MENU_ENUM_SUBLABEL_VIDEO_FILTER_DIR },
       { MENU_ENUM_LABEL_AUDIO_FILTER_DIR, MENU_ENUM_SUBLABEL_AUDIO_FILTER_DIR },
       { MENU_ENUM_LABEL_VIDEO_SHADER_DIR, MENU_ENUM_SUBLABEL_VIDEO_SHADER_DIR },
@@ -2704,6 +3276,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_FULLSCREEN_MODE_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_FULLSCREEN_MODE_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_WINDOWED_MODE_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_WINDOWED_MODE_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_OUTPUT_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_OUTPUT_SETTINGS },
+      { MENU_ENUM_LABEL_VIDEO_THREADING_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_THREADING_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SYNCHRONIZATION_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_SYNCHRONIZATION_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_SCALING_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_SCALING_SETTINGS },
       { MENU_ENUM_LABEL_VIDEO_HDR_SETTINGS, MENU_ENUM_SUBLABEL_VIDEO_HDR_SETTINGS },
@@ -2717,7 +3290,8 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_CLOUD_SYNC_SETTINGS, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SETTINGS },
       { MENU_ENUM_LABEL_CLOUD_SYNC_ENABLE, MENU_ENUM_SUBLABEL_CLOUD_SYNC_ENABLE },
       { MENU_ENUM_LABEL_CLOUD_SYNC_DESTRUCTIVE, MENU_ENUM_SUBLABEL_CLOUD_SYNC_DESTRUCTIVE },
-      { MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SAVES, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SYNC_SAVES },
+      { MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SAVE_FILES, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SYNC_SAVE_FILES },
+      { MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SAVE_STATES, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SYNC_SAVE_STATES },
       { MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_CONFIGS, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SYNC_CONFIGS },
       { MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_THUMBS, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SYNC_THUMBS },
       { MENU_ENUM_LABEL_CLOUD_SYNC_SYNC_SYSTEM, MENU_ENUM_SUBLABEL_CLOUD_SYNC_SYNC_SYSTEM },
@@ -2820,6 +3394,10 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_NETPLAY_NICKNAME, MENU_ENUM_SUBLABEL_NETPLAY_NICKNAME },
       { MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_X, MENU_ENUM_SUBLABEL_VIDEO_VIEWPORT_BIAS_X },
       { MENU_ENUM_LABEL_VIDEO_VIEWPORT_BIAS_Y, MENU_ENUM_SUBLABEL_VIDEO_VIEWPORT_BIAS_Y },
+      { MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_LEFT, MENU_ENUM_SUBLABEL_VIDEO_IOS_MARGIN_LEFT },
+      { MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_RIGHT, MENU_ENUM_SUBLABEL_VIDEO_IOS_MARGIN_RIGHT },
+      { MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_TOP, MENU_ENUM_SUBLABEL_VIDEO_IOS_MARGIN_TOP },
+      { MENU_ENUM_LABEL_VIDEO_IOS_MARGIN_BOTTOM, MENU_ENUM_SUBLABEL_VIDEO_IOS_MARGIN_BOTTOM },
       { MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO_INDEX, MENU_ENUM_SUBLABEL_VIDEO_ASPECT_RATIO_INDEX },
       { MENU_ENUM_LABEL_VIDEO_ASPECT_RATIO, MENU_ENUM_SUBLABEL_VIDEO_ASPECT_RATIO },
       { MENU_ENUM_LABEL_VIDEO_VIEWPORT_CUSTOM_X, MENU_ENUM_SUBLABEL_VIDEO_VIEWPORT_CUSTOM_X },
@@ -2830,6 +3408,12 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_VIDEO_RECORD_GAME_ONLY, MENU_ENUM_SUBLABEL_VIDEO_RECORD_GAME_ONLY },
       { MENU_ENUM_LABEL_VIDEO_RECORD_HW_ENCODER, MENU_ENUM_SUBLABEL_VIDEO_RECORD_HW_ENCODER },
       { MENU_ENUM_LABEL_VIDEO_RECORD_FIFO_FRAMES, MENU_ENUM_SUBLABEL_VIDEO_RECORD_FIFO_FRAMES },
+#ifdef HAVE_PYROWAVE
+      { MENU_ENUM_LABEL_PYROWAVE_DISCOVERY_ENABLE, MENU_ENUM_SUBLABEL_PYROWAVE_DISCOVERY_ENABLE },
+      { MENU_ENUM_LABEL_PYROWAVE_FULL_OUTPUT, MENU_ENUM_SUBLABEL_PYROWAVE_FULL_OUTPUT },
+      { MENU_ENUM_LABEL_PYROWAVE_DEVICE_NAME, MENU_ENUM_SUBLABEL_PYROWAVE_DEVICE_NAME },
+      { MENU_ENUM_LABEL_PYROWAVE_SHADER_DIRECTORY, MENU_ENUM_SUBLABEL_PYROWAVE_SHADER_DIRECTORY },
+#endif
       { MENU_ENUM_LABEL_OVERLAY_AUTOLOAD_PREFERRED, MENU_ENUM_SUBLABEL_OVERLAY_AUTOLOAD_PREFERRED },
       { MENU_ENUM_LABEL_MENU_WIDGETS_ENABLE, MENU_ENUM_SUBLABEL_MENU_WIDGETS_ENABLE },
       { MENU_ENUM_LABEL_MENU_WIDGET_SCALE_AUTO, MENU_ENUM_SUBLABEL_MENU_WIDGET_SCALE_AUTO },
@@ -2860,6 +3444,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_PLAYLIST_PORTABLE_PATHS, MENU_ENUM_SUBLABEL_PLAYLIST_PORTABLE_PATHS },
       { MENU_ENUM_LABEL_PLAYLIST_USE_FILENAME, MENU_ENUM_SUBLABEL_PLAYLIST_USE_FILENAME },
       { MENU_ENUM_LABEL_PLAYLIST_ALLOW_NON_PNG, MENU_ENUM_SUBLABEL_PLAYLIST_ALLOW_NON_PNG },
+      { MENU_ENUM_LABEL_PLAYLIST_THUMBNAIL_OTHER_REGIONS, MENU_ENUM_SUBLABEL_PLAYLIST_THUMBNAIL_OTHER_REGIONS },
       { MENU_ENUM_LABEL_VIDEO_GPU_INDEX, MENU_ENUM_SUBLABEL_VIDEO_GPU_INDEX },
       { MENU_ENUM_LABEL_DELETE_PLAYLIST, MENU_ENUM_SUBLABEL_DELETE_PLAYLIST },
       { MENU_ENUM_LABEL_MANUAL_CONTENT_SCAN_LIST, MENU_ENUM_SUBLABEL_MANUAL_CONTENT_SCAN_LIST },
@@ -2911,6 +3496,8 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_MENU_WIDGET_SCALE_FACTOR, action_bind_sublabel_menu_widget_scale_factor },
       { MENU_ENUM_LABEL_SUBSYSTEM_ADD, action_bind_sublabel_subsystem_add },
       { MENU_ENUM_LABEL_SUBSYSTEM_LOAD, action_bind_sublabel_subsystem_load },
+      { MENU_ENUM_LABEL_SESSION_ADD_ROM, action_bind_sublabel_session_add_rom },
+      { MENU_ENUM_LABEL_SESSION_START, action_bind_sublabel_session_start },
       { MENU_ENUM_LABEL_CORE_OPTIONS, action_bind_sublabel_core_options },
       { MENU_ENUM_LABEL_RUNAHEAD_MODE, action_bind_sublabel_runahead_mode },
       { MENU_ENUM_LABEL_QUIT_RETROARCH, action_bind_sublabel_quit_retroarch },
@@ -2922,6 +3509,10 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       { MENU_ENUM_LABEL_PLAYLIST_ENTRY, action_bind_sublabel_playlist_entry },
       { MENU_ENUM_LABEL_CORE_RESTORE_BACKUP_ENTRY, action_bind_sublabel_core_backup_entry },
       { MENU_ENUM_LABEL_CORE_DELETE_BACKUP_ENTRY, action_bind_sublabel_core_backup_entry },
+      { MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD, action_bind_sublabel_input_plays_as_add },
+#ifdef HAVE_CORE_SIGNATURES
+      { MENU_ENUM_LABEL_CORE_TRUST, action_bind_sublabel_core_trust },
+#endif
    };
    {
       uint32_t key = (uint32_t)cbs->enum_idx;
@@ -2929,12 +3520,51 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       unsigned hi  = (unsigned)ARRAY_SIZE(sublabel_map);
       unsigned m;
       /* A row a screen, each with an enum of its own */
-      if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE
-            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE_LAST)
-         key = MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE;
-      else if (cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR
-            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR_LAST)
-         key = MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR;
+      if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_LAST)
+         key = MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS;
+      else if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_LAST)
+         key = MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS;
+      else if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_LAST)
+      {
+         /* Auto, Over and Off without the screens' windows */
+         cbs->sublabel_enum = MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_SHOWN;
+#ifdef HAVE_VIDEO_WINDOWS
+         if (     video_driver_test_all_flags(GFX_CTX_FLAGS_VIDEO_WINDOWS)
+               && config_get_ptr()->bools.video_windows_enable)
+#ifdef ANDROID
+            cbs->sublabel_enum = MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY;
+#else
+            cbs->sublabel_enum = MENU_ENUM_SUBLABEL_VIDEO_SCREEN_DISPLAY_DESKTOP;
+#endif
+#endif
+         BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_from_enum);
+         return 0;
+      }
+      else if (cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER
+            && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT_LAST)
+      {
+         static const enum msg_hash_enums rows[] = {
+            MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_SIZE,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_OPACITY,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_SHADER,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_FILTER,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_INTEGER,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH,
+            MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT
+         };
+         unsigned i;
+         for (i = 0; i < ARRAY_SIZE(rows); i++)
+            if (     cbs->enum_idx >= rows[i]
+                  && cbs->enum_idx <= rows[i] + RETRO_VIDEO_VIEWS_MAX)
+               key = rows[i];
+      }
       while (lo < hi)
       {
          unsigned mid = lo + ((hi - lo) >> 1);
@@ -2985,6 +3615,30 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_microphone_resampler_quality);
             break;
 #endif
+#ifdef HAVE_VULKAN_CUSTOM_DRIVER
+         /* Chosen here, on the main thread: Ozone draws sublabels
+          * from its frame callback, the video thread when threaded.
+          * _not_used reads the session as it draws: context init
+          * writes it on the drawing thread, and the file browser's
+          * pick while no menu driver draws this list live (Ozone
+          * snapshots the list it leaves). */
+         case MENU_ENUM_LABEL_VIDEO_VULKAN_DRIVER_PATH:
+            if (vulkan_custom_driver_crashed(
+                     config_get_ptr()->paths.path_vulkan_driver))
+               BIND_ACTION_SUBLABEL(cbs,
+                     action_bind_sublabel_video_vulkan_driver_path_crashed);
+            else if (vulkan_custom_driver_why(
+                     config_get_ptr()->paths.path_vulkan_driver, NULL, 0))
+               BIND_ACTION_SUBLABEL(cbs,
+                     action_bind_sublabel_video_vulkan_driver_path_not_used);
+            else if (vulkan_custom_driver_safe_mode())
+               BIND_ACTION_SUBLABEL(cbs,
+                     action_bind_sublabel_video_vulkan_driver_path_safe_mode);
+            else
+               BIND_ACTION_SUBLABEL(cbs,
+                     action_bind_sublabel_video_vulkan_driver_path);
+            break;
+#endif
          case MENU_ENUM_LABEL_MATERIALUI_ICONS_ENABLE:
 #ifdef HAVE_MATERIALUI
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_materialui_icons_enable);
@@ -2993,6 +3647,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_MATERIALUI_SWITCH_ICONS:
 #ifdef HAVE_MATERIALUI
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_materialui_switch_icons);
+#endif
+            break;
+         case MENU_ENUM_LABEL_MATERIALUI_CUSTOM_ICONS:
+#ifdef HAVE_MATERIALUI
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_materialui_custom_icons);
 #endif
             break;
          case MENU_ENUM_LABEL_MATERIALUI_PLAYLIST_ICONS_ENABLE:
@@ -3086,6 +3745,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_ribbon_enable);
 #endif
             break;
+         case MENU_ENUM_LABEL_XMB_RIBBON_OPACITY:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_ribbon_opacity);
+#endif
+            break;
          case MENU_ENUM_LABEL_MENU_XMB_ANIMATION_HORIZONTAL_HIGHLIGHT:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_xmb_animation_horizontal_higlight);
@@ -3119,6 +3783,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_MENU_XMB_SHOW_HORIZONTAL_LIST:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_xmb_show_horizontal_list);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_SUBMENU_BACKGROUND_ICONS:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_submenu_background_icons);
 #endif
             break;
          case MENU_ENUM_LABEL_MENU_XMB_SHOW_TITLE_HEADER:
@@ -3159,6 +3828,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_OZONE_COLLAPSE_SIDEBAR:
 #ifdef HAVE_OZONE
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_ozone_collapse_sidebar);
+#endif
+            break;
+         case MENU_ENUM_LABEL_OZONE_CUSTOM_ICONS:
+#ifdef HAVE_OZONE
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_ozone_custom_icons);
 #endif
             break;
          case MENU_ENUM_LABEL_OZONE_SHOW_SIDEBAR:
@@ -3231,6 +3905,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_materialui_menu_color_theme);
 #endif
             break;
+         case MENU_ENUM_LABEL_MATERIALUI_CUTIE_HIGHLIGHT:
+#ifdef HAVE_MATERIALUI
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_materialui_cutie_highlight);
+#endif
+            break;
          case MENU_ENUM_LABEL_XMB_MENU_COLOR_THEME:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_menu_color_theme);
@@ -3256,6 +3935,21 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_shadows_enable);
 #endif
             break;
+         case MENU_ENUM_LABEL_XMB_PLASTIC_EFFECT_ENABLE:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_plastic_effect_enable);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_RIBBON_BLOOM_ENABLE:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_ribbon_bloom_enable);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_RIBBON_PARTICLES_ENABLE:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_ribbon_particles_enable);
+#endif
+            break;
          case MENU_ENUM_LABEL_XMB_VERTICAL_THUMBNAILS:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_vertical_thumbnails);
@@ -3264,6 +3958,16 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_MENU_XMB_THUMBNAIL_SCALE_FACTOR:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_menu_xmb_thumbnail_scale_factor);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_CONTROLS_AUTO:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_controls_auto);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_CONTROLS:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_controls);
 #endif
             break;
          case MENU_ENUM_LABEL_XMB_LAYOUT:
@@ -3279,6 +3983,11 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          case MENU_ENUM_LABEL_XMB_CURRENT_MENU_ICON:
 #ifdef HAVE_XMB
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_current_menu_icon);
+#endif
+            break;
+         case MENU_ENUM_LABEL_XMB_TITLE_ICONS:
+#ifdef HAVE_XMB
+            BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_xmb_title_icons);
 #endif
             break;
          case MENU_ENUM_LABEL_XMB_ENTRY_ICONS:
@@ -3554,7 +4263,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
 #endif
             break;
          case MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE:
-#if defined(ANDROID)
+#if defined(VIDEO_WINDOWS_PLACED)
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_video_windows_enable_android);
 #else
             BIND_ACTION_SUBLABEL(cbs, action_bind_sublabel_video_windows_enable);
@@ -4070,7 +4779,7 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
       typedef struct info_single_list
       {
          unsigned label_idx;
-         int (*cb)(file_list_t *list,
+         int (*cb)(menu_rows_t *list,
             unsigned type, unsigned i,
             const char *label, const char *path,
             char *s, size_t len);
@@ -4132,20 +4841,31 @@ int menu_cbs_init_bind_sublabel(menu_file_list_cbs_t *cbs,
          },
       };
 
-      const char* idx_placeholder = "%u";
+      size_t lbl_len = 0;
+      if (!label || !*label)
+         return 0;
       for (i = 0; i < ARRAY_SIZE(info_list); i++)
       {
-         int idxpos      = string_find_index_substring_string(msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx), idx_placeholder);
-         size_t _lbl_len = strlen(msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx));
-         if (   (idxpos > 0)
-              && string_starts_with_size(label, msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx), idxpos)
-              && (((size_t)idxpos == _lbl_len - 2)
-              || ((size_t)idxpos  <  _lbl_len - 2
-              && string_ends_with_size(label,
-                  msg_hash_to_str((enum msg_hash_enums)info_list[i].label_idx) + idxpos + 2,
-                  lbl_len,
-                  _lbl_len - idxpos - 2))))
+         const char *pat = msg_hash_to_str(
+               (enum msg_hash_enums)info_list[i].label_idx);
+         size_t pos = 1;
+         if (*pat != *label || (*pat == '%' && pat[1] == 'u'))
+            continue;
+         /* Match the prefix while looking for the first %u. Only
+          * measure the suffix if the entire nonempty prefix matched. */
+         while (pat[pos] && pat[pos] == label[pos]
+               && !(pat[pos] == '%' && pat[pos + 1] == 'u'))
+            pos++;
+         if (pat[pos] == '%' && pat[pos + 1] == 'u')
          {
+            if (pat[pos + 2])
+            {
+               const char *suffix = pat + pos + 2;
+               if (!lbl_len)
+                  lbl_len = pos + strlen(label + pos);
+               if (!string_ends_with_size(label, suffix, lbl_len, strlen(suffix)))
+                  continue;
+            }
             BIND_ACTION_SUBLABEL(cbs, info_list[i].cb);
             return 0;
          }

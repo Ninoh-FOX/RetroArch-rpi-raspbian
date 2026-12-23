@@ -13,6 +13,8 @@
  *  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <float.h>
+#include <array/array_storage.h>
 #include <stdlib.h>
 
 #include <compat/strl.h>
@@ -25,6 +27,7 @@
 #endif
 #include <formats/data_transfer.h>
 #include <formats/image.h>
+#include <streams/image_texture_file.h>
 #include <features/features_cpu.h>
 #include <queues/task_queue.h>
 #include <streams/file_stream.h>
@@ -32,17 +35,101 @@
 #include <lrc_hash.h>
 
 #include "tasks_internal.h"
+#include "../input/overlay_v2_builtin.h"
 
 #include "../gfx/video_driver.h"
 #include "../gfx/gfx_surface.h"
 #include "../input/input_driver.h"
 #include "../input/input_overlay.h"
+#include "../input/overlay_v2_art.h"
 #include "../input/input_remapping.h"
 #include "../led/led_defines.h"
 #include "../verbosity.h"
 #include <string/rstrtod.h>
 
+typedef struct
+{
+   struct texture_image img;
+   overlay_anim_src_t anim;
+   bool ok;
+   bool taken;
+   bool archive_member;
+} overlay_predecoded_t;
+
 typedef struct overlay_loader overlay_loader_t;
+
+/* Most image references borrow their spelling from the parsed config.
+ * Only expanded or truncated paths need storage owned by the loader. */
+struct overlay_path_copy
+{
+   struct overlay_path_copy *next; /* path follows */
+};
+
+struct overlay_path_entry
+{
+   const char *path;
+};
+
+struct overlay_paths
+{
+   struct retro_array_size size;
+   struct overlay_path_entry *entries;
+   struct overlay_path_copy *copies;
+};
+
+static size_t task_overlay_path_find(const struct overlay_paths *paths,
+      const char *path)
+{
+   size_t i;
+   for (i = 0; i < paths->size.count; i++)
+   {
+      const char *a = paths->entries[i].path;
+      const char *b = path;
+      for (;; a++, b++)
+      {
+         unsigned x = (unsigned char)*a, y = (unsigned char)*b;
+         if (x != y && ((x ^ y) != 32 || (x | 32) < 'a' || (x | 32) > 'z'))
+            break;
+         if (!x)
+            return i;
+      }
+   }
+   return SIZE_MAX;
+}
+
+static bool task_overlay_path_add(struct overlay_paths *paths,
+      const char *path, bool copy)
+{
+   size_t count = paths->size.count;
+   if (count >= SIZE_MAX / sizeof(*paths->entries) ||
+         !RETRO_ARRAY_RESERVE(struct overlay_path_entry, paths->entries, paths->size, count + 1))
+      return false;
+   if (copy)
+   {
+      /* Only scratch-buffer results take this path; their source length
+       * is bounded by the overlay path buffer. */
+      size_t len = strlen(path) + 1;
+      struct overlay_path_copy *node = (struct overlay_path_copy*)malloc(sizeof(*node) + len);
+      if (!node)
+         return false;
+      node->next = paths->copies;
+      paths->copies = node;
+      path = (const char*)memcpy(node + 1, path, len);
+   }
+   paths->entries[paths->size.count++].path = path;
+   return true;
+}
+
+static void task_overlay_paths_free(struct overlay_paths *paths)
+{
+   while (paths->copies)
+   {
+      struct overlay_path_copy *node = paths->copies;
+      paths->copies = node->next;
+      free(node);
+   }
+   RETRO_ARRAY_FREE(paths->entries, paths->size);
+}
 
 struct overlay_loader
 {
@@ -56,13 +143,15 @@ struct overlay_loader
    char *overlay_path;
    struct overlay *overlays;
    struct overlay *active;
-   struct string_list *image_list;
-   struct string_list *anim_list; /* APNG file bytes, parallel */
-   /* Images decoded ahead, by relative path: overlay_predecoded_t in
-    * attr.p, each taken by the item that names it first */
-   struct string_list *predecoded;
+   struct overlay_loaded_image *image_list;
+   struct retro_array_size images_size;
+   struct overlay_paths image_paths;
+   /* One result per relative path, indexed in the same order. */
+   struct overlay_paths predecoded;
+   overlay_predecoded_t *results;
+   unsigned remaining;
+   unsigned format_version;
 
-   size_t resolve_pos;
    unsigned size;
    unsigned pos;
 
@@ -150,7 +239,8 @@ static void overlay_normalize_member(char *s)
        * read cursor chasing it - past the end of the buffer. */
       if (w > s)
          *w++ = '/';
-      memmove(w, seg, seg_len);
+      if (w != seg)
+         memmove(w, seg, seg_len);
       w     += seg_len;
       /* A '..' kept for want of anything to pop stays uncounted, so a
        * later '..' cannot consume it and escape the archive root. */
@@ -164,7 +254,7 @@ static void overlay_normalize_member(char *s)
 /* Resolve a relative image path against the overlay config path.
  * When the config is inside an archive (e.g. overlays.zip#dir/cfg),
  * the image path is resolved within the same archive. */
-static void overlay_resolve_path(char *s,
+static bool overlay_resolve_path(char *s,
       const char *overlay_path,
       const char *rel_path, size_t len)
 {
@@ -176,28 +266,19 @@ static void overlay_resolve_path(char *s,
       const char *inner  = delim + 1;
       const char *slash  = find_last_slash(inner);
 
-      /* Copy archive path including '#' */
-      strlcpy(s, overlay_path, len);
-      if (archive_len < len)
-      {
-         size_t _len = archive_len;
-         /* Copy inner directory if present */
-         if (slash)
-         {
-            size_t dir_len = (size_t)(slash - inner + 1);
-            if (_len + dir_len < len)
-            {
-               memcpy(s + _len, inner, dir_len);
-               _len += dir_len;
-            }
-         }
-         strlcpy(s + _len, rel_path, len - _len);
-         overlay_normalize_member(s + archive_len);
-      }
-      return;
+      size_t prefix_len = slash ? (size_t)(slash + 1 - overlay_path)
+                                : archive_len;
+      size_t rel_len = strlen(rel_path);
+      if (prefix_len >= len || rel_len >= len - prefix_len)
+         return false;
+      memcpy(s, overlay_path, prefix_len);
+      memcpy(s + prefix_len, rel_path, rel_len + 1);
+      overlay_normalize_member(s + archive_len);
+      return true;
    }
 #endif
    fill_pathname_resolve_relative(s, overlay_path, rel_path, len);
+   return true;
 }
 
 #ifdef HAVE_COMPRESSION
@@ -218,15 +299,16 @@ static char *task_overlay_conf_read_file(const char *path,
 {
    char member_path[PATH_MAX_LENGTH];
    const char *archive_path = (const char*)ud;
+   const char *delim        = path_get_archive_delim(path);
    const char *try_path     = NULL;
    void   *buf              = NULL;
    int64_t buf_len          = 0;
 
-   if (path_get_archive_delim(path))
+   if (delim)
    {
-      strlcpy(member_path, path, sizeof(member_path));
-      overlay_normalize_member(member_path
-            + (path_get_archive_delim(member_path) + 1 - member_path));
+      if (strlcpy(member_path, path, sizeof(member_path)) >= sizeof(member_path))
+         return NULL;
+      overlay_normalize_member(member_path + (delim - path) + 1);
       try_path = member_path;
    }
    else
@@ -240,11 +322,13 @@ static char *task_overlay_conf_read_file(const char *path,
                sizeof(member_path));
          if (a_len + 1 < sizeof(member_path))
          {
+            size_t room = sizeof(member_path) - a_len - 1;
             member_path[a_len] = '#';
-            strlcpy(member_path + a_len + 1, path + dir_len,
-                  sizeof(member_path) - a_len - 1);
-            overlay_normalize_member(member_path + a_len + 1);
-            try_path           = member_path;
+            if (strlcpy(member_path + a_len + 1, path + dir_len, room) < room)
+            {
+               overlay_normalize_member(member_path + a_len + 1);
+               try_path = member_path;
+            }
          }
       }
    }
@@ -273,7 +357,7 @@ static char *task_overlay_conf_read_file(const char *path,
 
    /* Not a member (or not mappable onto the archive): a delim path
     * cannot be a plain file, anything else may be. */
-   if (path_get_archive_delim(path))
+   if (delim)
       return NULL;
    if (!filestream_read_file(path, &buf, &buf_len))
       return NULL;
@@ -307,27 +391,65 @@ static bool task_overlay_within_budget(void *ud)
    return task_nbio_slice_within_budget(ud, 0, 0);
 }
 
-typedef struct
+/* One image file decoded. With @anim, a PNG is read whole and decoded
+ * from those bytes, and an animated one hands them to @anim (the pack
+ * frees them) instead of freeing them: its frames are composed from
+ * the same bytes later, so the file is read once. */
+static bool task_overlay_decode(struct texture_image *img,
+      const char *path, const image_texture_request_t *req,
+      int *png_probe, overlay_anim_src_t *anim)
 {
-   struct texture_image img;
-   int png_probe;
-   bool ok;
-} overlay_predecoded_t;
-
-typedef struct
-{
-   overlay_predecoded_t **items;
-   char **paths;
-   image_texture_request_t req;
-} overlay_predecode_set_t;
+#ifdef HAVE_RPNG
+   if (anim && image_texture_get_type(path) == IMAGE_TYPE_PNG)
+   {
+      void *buf   = NULL;
+      int64_t len = 0;
+      if (filestream_read_file(path, &buf, &len) && buf && len > 0)
+      {
+         bool ok = image_texture_load_buffer_probe(NULL, NULL, img,
+               IMAGE_TYPE_PNG, buf, (size_t)len, req, NULL, NULL,
+               png_probe);
+         if (ok && *png_probe == 1)
+         {
+            anim->data = buf;
+            anim->len  = (size_t)len;
+            buf        = NULL;
+         }
+         free(buf);
+         return ok;
+      }
+      free(buf);
+   }
+#else
+   (void)anim;
+#endif
+   return image_texture_load_request_ex(img, path, req, NULL, NULL,
+         png_probe);
+}
 
 static void task_overlay_predecode_one(unsigned i, void *ud)
 {
-   overlay_predecode_set_t *set = (overlay_predecode_set_t*)ud;
-   overlay_predecoded_t *item   = set->items[i];
-   item->png_probe              = -1;
-   item->ok = image_texture_load_request_ex(&item->img, set->paths[i],
-         &set->req, NULL, NULL, &item->png_probe);
+   const overlay_loader_t *loader = (const overlay_loader_t*)ud;
+   const char *path = loader->predecoded.entries[i].path;
+   overlay_predecoded_t *item = &loader->results[i];
+   int png_probe = -1;
+   char full_path[PATH_MAX_LENGTH];
+
+   if (!overlay_resolve_path(full_path, loader->overlay_path,
+            path, sizeof(full_path)))
+      return;
+#ifdef HAVE_COMPRESSION
+   /* A loose config can name an archived image. Leave extraction to
+    * the archive reader on the loader thread. */
+   if (path_get_archive_delim(full_path))
+   {
+      item->archive_member = true;
+      return;
+   }
+#endif
+   item->ok = task_overlay_decode(&item->img, full_path, &loader->req,
+         &png_probe, (loader->flags & OVERLAY_LOADER_NO_ANIM)
+               ? NULL : &item->anim);
 }
 
 /* Every image file the pack names, decoded at once across the cores
@@ -336,14 +458,35 @@ static void task_overlay_predecode_one(unsigned i, void *ud)
  * thread of its own - without one the decodes are paced item by item
  * on the main thread - and not for a pack in an archive, whose members
  * come out of it one at a time. */
+/* Borrow config values when neither expansion nor truncation is needed.
+ * A v2 shape is a config value even if longer than a file path. */
+static const char *task_overlay_image_ref(overlay_loader_t *loader,
+      const char *key, char *path, size_t size)
+{
+   const struct config_entry_list *entry = config_get_entry(loader->conf, key);
+   if (!entry || !entry->value)
+      return NULL;
+   if ((loader->format_version == 2 && !strncmp(entry->value, "@shape/", 7))
+         || (entry->value[0] != '~' && entry->value[0] != ':'
+            && (entry->value_len ? entry->value_len : strlen(entry->value)) < size))
+      return entry->value;
+   return config_get_path(loader->conf, key, path, size) ? path : NULL;
+}
+
+static void task_overlay_collect_image_ref(overlay_loader_t *loader, const char *key)
+{
+   char path[PATH_MAX_LENGTH];
+   const char *ref = task_overlay_image_ref(loader, key, path, sizeof(path));
+   if (ref && *ref && !(ref != path && loader->format_version == 2 && !strncmp(ref, "@shape/", 7))
+         && task_overlay_path_find(&loader->predecoded, ref) == SIZE_MAX)
+      task_overlay_path_add(&loader->predecoded, ref, ref == path);
+}
+
 static void task_overlay_predecode(overlay_loader_t *loader)
 {
-   overlay_predecode_set_t set;
-   struct string_list *rel;
+   struct overlay_paths *rel = &loader->predecoded;
    char key[64];
-   char rel_path[PATH_MAX_LENGTH];
-   char full_path[PATH_MAX_LENGTH];
-   unsigned o, d, n, i;
+   unsigned o, d, n;
 
    loader->flags |= OVERLAY_LOADER_PREDECODED;
    if (     !task_queue_is_threaded()
@@ -351,113 +494,85 @@ static void task_overlay_predecode(overlay_loader_t *loader)
 #ifdef HAVE_COMPRESSION
          || path_get_archive_delim(loader->overlay_path)
 #endif
-         || !(rel = string_list_new()))
+         )
       return;
 
    for (o = 0; o < loader->size; o++)
    {
       unsigned descs = 0;
-      union string_list_elem_attr attr;
-      attr.i = 0;
       snprintf(key, sizeof(key), "overlay%u_overlay", o);
-      if (     config_get_path(loader->conf, key, rel_path, sizeof(rel_path))
-            && *rel_path && string_list_find_elem(rel, rel_path) == 0)
-         string_list_append(rel, rel_path, attr);
+      task_overlay_collect_image_ref(loader, key);
       snprintf(key, sizeof(key), "overlay%u_descs", o);
       if (!config_get_uint(loader->conf, key, &descs))
          continue;
       for (d = 0; d < descs; d++)
       {
          snprintf(key, sizeof(key), "overlay%u_desc%u_overlay", o, d);
-         if (     config_get_path(loader->conf, key, rel_path,
-                     sizeof(rel_path))
-               && *rel_path && string_list_find_elem(rel, rel_path) == 0)
-            string_list_append(rel, rel_path, attr);
+         task_overlay_collect_image_ref(loader, key);
       }
    }
 
-   set.items = NULL;
-   set.paths = NULL;
-   if (     (n = (unsigned)rel->size) < 2
-         || !(set.items = (overlay_predecoded_t**)calloc(n,
-               sizeof(*set.items)))
-         || !(set.paths = (char**)calloc(n, sizeof(*set.paths))))
+   n = (unsigned)rel->size.count;
+   if (n < 2 || !(loader->results = (overlay_predecoded_t*)calloc(n,
+               sizeof(*loader->results))))
    {
-      free(set.items);
-      string_list_free(rel);
-      return;
-   }
-   for (i = 0; i < n; i++)
-   {
-      overlay_resolve_path(full_path, loader->overlay_path,
-            rel->elems[i].data, sizeof(full_path));
-      if (     !(set.items[i] = (overlay_predecoded_t*)calloc(1,
-                  sizeof(**set.items)))
-            || !(set.paths[i] = strdup(full_path)))
-         break;
-      rel->elems[i].attr.p = set.items[i];
-   }
-   set.req                 = loader->req;
-
-   /* Out of memory part way: no predecode, every item decodes its own */
-   if (i < n)
-   {
-      for (i = 0; i < n; i++)
-      {
-         free(set.items[i]);
-         free(set.paths[i]);
-      }
-      free(set.items);
-      free(set.paths);
-      string_list_free(rel);
+      task_overlay_paths_free(rel);
       return;
    }
 
-   image_texture_set_run_ex(n, task_overlay_predecode_one, &set,
+   /* The batch joins before the loader consumes or frees any entries.
+    * Each worker writes only its own result. */
+   loader->remaining  = n;
+   image_texture_set_run_ex(n, task_overlay_predecode_one, loader,
          data_transfer_pool_flush);
-   for (i = 0; i < n; i++)
-      free(set.paths[i]);
-   free(set.items);
-   free(set.paths);
-   loader->predecoded = rel;
+}
+
+static void task_overlay_predecoded_free(overlay_loader_t *loader)
+{
+   size_t i;
+   if (!loader->results)
+      return;
+   for (i = 0; loader->remaining && i < loader->predecoded.size.count; i++)
+   {
+      overlay_predecoded_t *item = &loader->results[i];
+      if (!item->taken)
+      {
+         image_texture_free(&item->img);
+         free(item->anim.data);
+      }
+   }
+   free(loader->results);
+   task_overlay_paths_free(&loader->predecoded);
+   loader->results    = NULL;
 }
 
 /* The image predecoded for @rel_path, taken: false when there is none,
  * which leaves the item to decode it itself */
 static bool task_overlay_take_predecoded(overlay_loader_t *loader,
-      const char *rel_path, struct texture_image *image, int *png_probe)
+      const char *rel_path, struct texture_image *image,
+      overlay_anim_src_t *anim)
 {
    overlay_predecoded_t *item;
-   int idx;
-   if (     !loader->predecoded
-         || !(idx = string_list_find_elem(loader->predecoded, rel_path))
-         || !(item = (overlay_predecoded_t*)
-               loader->predecoded->elems[idx - 1].attr.p))
+   bool handled;
+   size_t idx = task_overlay_path_find(&loader->predecoded, rel_path);
+   if (idx == SIZE_MAX)
       return false;
-   loader->predecoded->elems[idx - 1].attr.p = NULL;
+   item = &loader->results[idx];
+   if (item->taken)
+      return false;
+   item->taken = true;
+   handled = !item->archive_member;
    if (item->ok)
    {
       *image     = item->img;
-      *png_probe = item->png_probe;
+      *anim      = item->anim;
    }
-   free(item);
-   return true;
-}
-
-static void task_overlay_predecoded_free(struct string_list *list)
-{
-   size_t i;
-   if (!list)
-      return;
-   for (i = 0; i < list->size; i++)
-   {
-      overlay_predecoded_t *item =
-            (overlay_predecoded_t*)list->elems[i].attr.p;
-      if (item)
-         image_texture_free(&item->img);
-      free(item);
-   }
-   string_list_free(list);
+   else
+      free(item->anim.data);
+   /* Release the batch as soon as the last result changes hands. */
+   if (--loader->remaining == 0)
+      task_overlay_predecoded_free(loader);
+   return handled;
 }
 
 static void task_overlay_image_done(struct overlay *overlay)
@@ -469,17 +584,21 @@ static bool task_overlay_load_image_texture(
       overlay_loader_t *loader,
       struct overlay *overlay,
       struct texture_image *image,
-      const char *full_path,
-      const char *rel_path,
+      const char *rel_path, bool copy_path,
       unsigned *pack_idx)
 {
-   int img_idx = string_list_find_elem(loader->image_list, rel_path) - 1;
+   size_t img_idx = task_overlay_path_find(&loader->image_paths, rel_path);
 
    /* Load image if unique. Copy existing texture_image if not */
-   if (img_idx == -1)
+   if (img_idx == SIZE_MAX)
    {
-      union string_list_elem_attr attr;
+      size_t count = loader->images_size.count;
+      overlay_anim_src_t anim;
+      char full_path[PATH_MAX_LENGTH];
       int png_probe = -1;
+
+      anim.data = NULL;
+      anim.len  = 0;
 
       image->supports_rgba = loader->req.rgba;
       /* An ask, answered by the decode: a 16-bit PNG comes back at
@@ -487,8 +606,21 @@ static bool task_overlay_load_image_texture(
        * else comes back eight. */
       image->pix10         = loader->req.want_10bit;
 
+      if (loader->format_version == 2 && strncmp(rel_path, "@shape/", 7) == 0)
+      {
+         if (!input_overlay_v2_render_art(image, rel_path + 7))
+            return false;
+      }
+      else if (task_overlay_take_predecoded(loader, rel_path, image, &anim))
+      {
+         if (!image->pixels && !image->compressed)
+            return false;
+      }
+      else if (!overlay_resolve_path(full_path, loader->overlay_path,
+                  rel_path, sizeof(full_path)))
+         return false;
 #ifdef HAVE_COMPRESSION
-      if (path_get_archive_delim(full_path))
+      else if (path_get_archive_delim(full_path))
       {
          void *buf       = NULL;
          int64_t buf_len = 0;
@@ -504,76 +636,69 @@ static bool task_overlay_load_image_texture(
          RARCH_DBG("[Overlay] Read %lld bytes of image data.\n",
                (long long)buf_len);
          img_type = image_texture_get_type(full_path);
-         if (!image_texture_load_buffer(
-                  image, img_type, buf, (size_t)buf_len))
          {
-            RARCH_ERR("[Overlay] Failed to decode image buffer.\n");
-            free(buf);
-            return false;
+            /* A compressed texture takes the member's bytes as they
+             * are, through a transfer over them; a PNG is read here */
+            image_texture_request_t areq = loader->req;
+            data_transfer_t *keep        = img_type == IMAGE_TYPE_PNG
+               ? NULL : data_transfer_from_owned_buffer((uint8_t*)buf,
+                     (size_t)buf_len);
+            bool kept                    = false;
+            bool ok                      = image_texture_load_buffer_probe(
+                  keep, &kept, image, img_type, buf, (size_t)buf_len,
+                  &areq, NULL, NULL, &png_probe);
+            if (keep)
+            {
+               if (!kept)
+                  data_transfer_free(keep);
+               buf = NULL;
+            }
+            if (!ok)
+            {
+               RARCH_ERR("[Overlay] Failed to decode image buffer.\n");
+               free(buf);
+               return false;
+            }
          }
          RARCH_DBG("[Overlay] Image decoded: %ux%u\n",
                image->width, image->height);
-         free(buf);
-      }
-      else
-#endif
-      {
-         image_texture_request_t req = loader->req;
-         /* A predecoded image that failed is as failed as a decode
-          * here: an empty image */
-         if (task_overlay_take_predecoded(loader, rel_path, image,
-                  &png_probe))
+         /* an animated member keeps the bytes it came out as */
+         if (png_probe == 1 && !(loader->flags & OVERLAY_LOADER_NO_ANIM))
          {
-            if (!image->pixels && !image->compressed)
-               return false;
-         }
-         else if (!image_texture_load_request_ex(image, full_path, &req,
-                  NULL, NULL, &png_probe))
-            return false;
-      }
-
-      attr.p = (void*)image;
-      string_list_append(loader->image_list, rel_path, attr);
-      if (pack_idx)
-         *pack_idx = (unsigned)(loader->image_list->size - 1);
-
-#ifdef HAVE_RPNG
-      /* An animated PNG keeps its file bytes: the pack composes the
-       * frames from them one at a time. The decode above said which
-       * files those are and is the animation's first frame, so a
-       * still is read once and nothing decodes twice. */
-      {
-         union string_list_elem_attr aattr;
-         overlay_anim_src_t *src = NULL;
-         int64_t len             = 0;
-         void *buf               = NULL;
-
-         aattr.i = 0;
-         if (     png_probe == 1
-               && filestream_read_file(full_path, &buf, &len)
-               && buf && len > 0
-               && (src = (overlay_anim_src_t*)calloc(1, sizeof(*src))))
-         {
-            src->data = buf;
-            src->len  = (size_t)len;
+            anim.data = buf;
+            anim.len  = (size_t)buf_len;
             buf       = NULL;
          }
          free(buf);
-         aattr.p = (void*)src;
-         string_list_append(loader->anim_list, rel_path, aattr);
       }
-#else
-      (void)png_probe;
 #endif
+      else if (!task_overlay_decode(image, full_path, &loader->req, &png_probe,
+               (loader->flags & OVERLAY_LOADER_NO_ANIM) ? NULL : &anim))
+         return false;
+
+      if (count >= UINT_MAX ||
+            !RETRO_ARRAY_RESERVE(struct overlay_loaded_image, loader->image_list,
+                  loader->images_size, count + 1) ||
+            !task_overlay_path_add(&loader->image_paths, rel_path, copy_path))
+      {
+         image_texture_free(image);
+         free(anim.data);
+         return false;
+      }
+      loader->image_list[count].image = image;
+      loader->image_list[count].anim  = anim;
+      loader->images_size.count++;
+      if (pack_idx)
+         *pack_idx = (unsigned)count;
    }
    else
    {
-      *image = *((struct texture_image*)loader->image_list->elems[img_idx].attr.p);
+      *image = *loader->image_list[img_idx].image;
       if (pack_idx)
          *pack_idx = (unsigned)img_idx;
    }
 
-   overlay->load_images[overlay->load_images_size++] = *image;
+   overlay->load_images_size++;
 
    return true;
 }
@@ -586,7 +711,7 @@ static void task_overlay_load_desc_image(
 {
    char overlay_desc_image_key[32];
    char image_path[PATH_MAX_LENGTH];
-   config_file_t              *conf = loader->conf;
+   const char *ref;
 
    overlay_desc_image_key[0]        = '\0';
    image_path[0]                    = '\0';
@@ -594,37 +719,53 @@ static void task_overlay_load_desc_image(
    snprintf(overlay_desc_image_key, sizeof(overlay_desc_image_key),
          "overlay%u_desc%u_overlay", ol_idx, desc_idx);
 
-   if (config_get_path(conf, overlay_desc_image_key,
-            image_path, sizeof(image_path)))
+   ref = task_overlay_image_ref(loader, overlay_desc_image_key,
+         image_path, sizeof(image_path));
+   if (ref)
    {
-      char path[PATH_MAX_LENGTH];
-      overlay_resolve_path(path, loader->overlay_path,
-            image_path, sizeof(path));
-
-      if (task_overlay_load_image_texture(loader, overlay, &desc->image,
-               path, image_path, &desc->pack_image_index))
+      /* The page array is allocated once, so the unique image list can
+       * safely reference this slot for the lifetime of the pack. */
+      struct texture_image *image = &overlay->load_images[overlay->load_images_size];
+      if (task_overlay_load_image_texture(loader, overlay, image,
+               ref, ref == image_path, &desc->pack_image_index))
+      {
          desc->image_index = overlay->load_images_size - 1;
+         if (OVERLAY_HAS_IMAGE(image))
+            desc->flags |= OVERLAY_DESC_HAS_IMAGE;
+      }
+      else
+         memset(image, 0, sizeof(*image));
    }
 
    overlay->pos ++;
 }
 
 static void task_overlay_redefine_eightway_direction(
-      char *str, input_bits_t *data)
+      config_file_t *conf, const char *key, input_bits_t *data)
 {
-   unsigned bit;
-   char *cur = str;
-   char *next;
+   struct config_entry_list *entry = config_get_entry(conf, key);
+   char *cur;
+   if (!entry || !entry->value)
+      return;
+
+   /* The loader owns this writable config. Restore each separator
+    * immediately after the synchronous bind lookup. */
    BIT256_CLEAR_ALL(*data);
-   while (cur && *cur)
+   cur = entry->value;
+   while (*cur)
    {
-      next = strchr(cur, '|');
+      unsigned bit;
+      char *next = strchr(cur, '|');
       if (next)
-         *next++ = '\0';
+         *next = '\0';
       bit = input_config_translate_str_to_bind_id(cur);
+      if (next)
+         *next = '|';
       if (bit < RARCH_CUSTOM_BIND_LIST_END)
          BIT256_SET(*data, bit);
-      cur = next;
+      if (!next)
+         break;
+      cur = next + 1;
    }
 }
 
@@ -636,7 +777,6 @@ static void task_overlay_desc_populate_eightway_config(
    size_t _len;
    overlay_eightway_config_t *eightway;
    char conf_key[64];
-   char *str;
 
    desc->eightway_config = (overlay_eightway_config_t *)
          calloc(1, sizeof(overlay_eightway_config_t));
@@ -686,35 +826,14 @@ static void task_overlay_desc_populate_eightway_config(
 
    _len = snprintf(conf_key, sizeof(conf_key), "overlay%u_desc%u", ol_idx, desc_idx);
 
-   /* Redefine eightway vals if specified in conf
-    */
    strlcpy_lit(conf_key + _len, "_up", sizeof(conf_key) - _len);
-   if (config_get_string(loader->conf, conf_key, &str))
-   {
-      task_overlay_redefine_eightway_direction(str, &eightway->up);
-      free(str);
-   }
-
+   task_overlay_redefine_eightway_direction(loader->conf, conf_key, &eightway->up);
    strlcpy_lit(conf_key + _len, "_down", sizeof(conf_key) - _len);
-   if (config_get_string(loader->conf, conf_key, &str))
-   {
-      task_overlay_redefine_eightway_direction(str, &eightway->down);
-      free(str);
-   }
-
+   task_overlay_redefine_eightway_direction(loader->conf, conf_key, &eightway->down);
    strlcpy_lit(conf_key + _len, "_left", sizeof(conf_key) - _len);
-   if (config_get_string(loader->conf, conf_key, &str))
-   {
-      task_overlay_redefine_eightway_direction(str, &eightway->left);
-      free(str);
-   }
-
+   task_overlay_redefine_eightway_direction(loader->conf, conf_key, &eightway->left);
    strlcpy_lit(conf_key + _len, "_right", sizeof(conf_key) - _len);
-   if (config_get_string(loader->conf, conf_key, &str))
-   {
-      task_overlay_redefine_eightway_direction(str, &eightway->right);
-      free(str);
-   }
+   task_overlay_redefine_eightway_direction(loader->conf, conf_key, &eightway->right);
 
    /* Prepopulate diagonals.
     */
@@ -739,6 +858,55 @@ static void task_overlay_desc_populate_eightway_config(
          CUSTOM_BINDS_U32_COUNT);
 }
 
+/* Split the required fields in place. Return the first field's end
+ * for binding lookups, or NULL if the record is incomplete. */
+static char *task_overlay_split(char *p, char **fields, unsigned count)
+{
+   char *first_end = NULL;
+   do
+   {
+      while (*p == ',' || *p == ' ')
+         p++;
+      if (!*p)
+         return NULL;
+      *fields++ = p;
+      while (*p && *p != ',' && *p != ' ')
+         p++;
+      if (!first_end)
+         first_end = p;
+      if (*p)
+         *p++ = '\0';
+   } while (--count);
+   return first_end;
+}
+
+/* Page names are loaded before the first descriptor, including names
+ * of later pages. Match the first page with the requested name. */
+static bool task_overlay_set_target(overlay_loader_t *loader,
+      struct overlay_desc *desc, const char *key)
+{
+   char target[sizeof(loader->overlays[0].name)] = {0};
+   unsigned i;
+   config_get_array(loader->conf, key, target, sizeof(target));
+   if (!*target)
+      return true;
+
+   for (i = 0; i < loader->size; i++)
+   {
+      if (!string_is_equal(loader->overlays[i].name, target))
+         continue;
+      desc->next_index = i;
+      if (strstr(target, "portrait"))
+         desc->flags |= OVERLAY_DESC_TARGET_PORTRAIT;
+      if (strstr(target, "landscape"))
+         desc->flags |= OVERLAY_DESC_TARGET_LANDSCAPE;
+      return true;
+   }
+
+   RARCH_ERR("[Overlay] Couldn't find overlay called: \"%s\".\n", target);
+   return false;
+}
+
 static bool task_overlay_load_desc(
       overlay_loader_t *loader,
       struct overlay_desc *desc,
@@ -753,8 +921,8 @@ static bool task_overlay_load_desc(
    char overlay_desc_key[32];
    char overlay_key[64];
    char overlay[256];
-   unsigned list_size          = 0;
-   char *elems[6]              = {NULL, NULL, NULL, NULL, NULL, NULL};
+   char *key_end;
+   char *elems[6];
    float tmp_float             = 0.0f;
    bool tmp_bool               = false;
    bool by_pixel               = false;
@@ -791,27 +959,8 @@ static bool task_overlay_load_desc(
       return false;
    }
 
-   /* Tokenize in-place — overlay[] is a local buffer,
-    * no heap allocation needed */
-   {
-      char *p = overlay;
-      while (*p && list_size < 6)
-      {
-         /* skip delimiters */
-         while (*p == ',' || *p == ' ')
-            p++;
-         if (!*p)
-            break;
-         elems[list_size++] = p;
-         /* advance to next delimiter or end */
-         while (*p && *p != ',' && *p != ' ')
-            p++;
-         if (*p)
-            *p++ = '\0';
-      }
-   }
-
-   if (list_size < 6)
+   key_end = task_overlay_split(overlay, elems, 6);
+   if (!key_end)
    {
       RARCH_ERR("[Overlay] Overlay desc is invalid. Requires at least 6 tokens.\n");
       return false;
@@ -823,26 +972,27 @@ static bool task_overlay_load_desc(
     * buffer and won't be touched. */
    box                 = elems[3];
 
+   desc->next_index    = ol_idx + 1 == loader->size ? 0 : ol_idx + 1;
    desc->retro_key_idx = 0;
    BIT256_CLEAR_ALL(desc->button_mask);
 
-   if (memcmp(elems[0], "analog_left", 11) == 0)
+   if (strncmp(elems[0], "analog_left", 11) == 0)
       desc->type          = OVERLAY_TYPE_ANALOG_LEFT;
-   else if (memcmp(elems[0], "analog_right", 12) == 0)
+   else if (strncmp(elems[0], "analog_right", 12) == 0)
       desc->type          = OVERLAY_TYPE_ANALOG_RIGHT;
-   else if (memcmp(elems[0], "dpad_area", 9) == 0)
+   else if (strncmp(elems[0], "dpad_area", 9) == 0)
       desc->type          = OVERLAY_TYPE_DPAD_AREA;
-   else if (memcmp(elems[0], "abxy_area", 9) == 0)
+   else if (strncmp(elems[0], "abxy_area", 9) == 0)
       desc->type          = OVERLAY_TYPE_ABXY_AREA;
-   else if (strstr(elems[0], "retrok_") == elems[0])
+   else if (strncmp(elems[0], "retrok_", 7) == 0)
    {
       desc->type          = OVERLAY_TYPE_KEYBOARD;
       desc->retro_key_idx = input_config_translate_str_to_rk(
-            elems[0] + 7, strlen(elems[0] + 7));
+            elems[0] + 7, key_end - (elems[0] + 7));
    }
    else
    {
-      const char *tmp;
+      char *tmp;
       char *p = elems[0];
 
       desc->type  = OVERLAY_TYPE_BUTTONS;
@@ -856,18 +1006,18 @@ static bool task_overlay_load_desc(
          tmp = p;
          p   = delim ? delim + 1 : NULL;
 
-         if (memcmp(tmp, "nul", 4) != 0)
+         if (strcmp(tmp, "nul") != 0)
          {
             unsigned bind_id = input_config_translate_str_to_bind_id(tmp);
             if (bind_id == RARCH_BIND_LIST_END)
             {
-               size_t __len = strlen(tmp);
-               if (__len > 7 && memcmp(tmp + __len - 7, "_enable", 7) == 0)
+               char *end = delim ? delim : key_end;
+               if (end - tmp > 7 && memcmp(end - 7, "_enable", 7) == 0)
                {
-                  char stripped[64];
-                  strlcpy(stripped, tmp, __len - 7 + 1 < sizeof(stripped)
-                        ? __len - 7 + 1 : sizeof(stripped));
-                  bind_id = input_config_translate_str_to_bind_id(stripped);
+                  /* Keep the legacy 63-byte limit on stripped names. */
+                  size_t len = (size_t)(end - tmp) - 7;
+                  tmp[len < 63 ? len : 63] = '\0';
+                  bind_id = input_config_translate_str_to_bind_id(tmp);
                }
             }
             BIT256_SET(desc->button_mask, bind_id);
@@ -879,8 +1029,8 @@ static bool task_overlay_load_desc(
       {
          strlcpy_lit(overlay_key + _len, "_next_target",
                sizeof(overlay_key) - _len);
-         config_get_array(conf, overlay_key,
-               desc->next_index_name, sizeof(desc->next_index_name));
+         if (!task_overlay_set_target(loader, desc, overlay_key))
+            return false;
       }
       else if (BIT256_GET(desc->button_mask, RARCH_OSK))
          BIT16_SET(loader->overlay_types, OVERLAY_TYPE_OSK_TOGGLE);
@@ -901,6 +1051,13 @@ static bool task_overlay_load_desc(
 
    desc->x       = (float)rstrtod(elems[1], NULL) * width_mod;
    desc->y       = (float)rstrtod(elems[2], NULL) * height_mod;
+   if (loader->format_version == 2)
+   {
+      strlcpy_lit(overlay_key + _len, "_center_x", sizeof(overlay_key) - _len);
+      config_get_float(conf, overlay_key, &desc->x);
+      strlcpy_lit(overlay_key + _len, "_center_y", sizeof(overlay_key) - _len);
+      config_get_float(conf, overlay_key, &desc->y);
+   }
    desc->x_shift = desc->x;
    desc->y_shift = desc->y;
 
@@ -945,6 +1102,54 @@ static bool task_overlay_load_desc(
    desc->range_y = (float)rstrtod(elems[5], NULL) * height_mod;
 
    _len = strlcpy(conf_key, overlay_desc_key, sizeof(conf_key));
+
+   if (loader->format_version == 2)
+   {
+      strlcpy_lit(conf_key + _len, "_layout_scale_x", sizeof(conf_key) - _len);
+      if (config_get_float(conf, conf_key, &tmp_float) && tmp_float > 0 && tmp_float <= 400)
+         desc->range_x *= tmp_float;
+      strlcpy_lit(conf_key + _len, "_layout_scale_y", sizeof(conf_key) - _len);
+      if (config_get_float(conf, conf_key, &tmp_float) && tmp_float > 0 && tmp_float <= 400)
+         desc->range_y *= tmp_float;
+   }
+   desc->visual_range_x = desc->range_x;
+   desc->visual_range_y = desc->range_y;
+   if (loader->format_version == 2)
+   {
+      const struct config_entry_list *entry;
+      strlcpy_lit(conf_key + _len, "_anim_trigger", sizeof(conf_key) - _len);
+      entry = config_get_entry(conf, conf_key);
+      if (entry && entry->value && !(loader->flags & OVERLAY_LOADER_NO_ANIM)
+            && (!strcmp(entry->value, "press") || !strcmp(entry->value, "loop")))
+      {
+         struct overlay_v2_motion *m;
+         unsigned duration;
+         if (!input_overlay->motions && !(input_overlay->motions =
+                  (struct overlay_v2_motion*)calloc(input_overlay->size,
+                        sizeof(*input_overlay->motions))))
+            return false;
+         m = &input_overlay->motions[desc_idx];
+         m->loop = !strcmp(entry->value, "loop");
+         strlcpy_lit(conf_key + _len, "_anim_ms", sizeof(conf_key) - _len);
+         m->duration_ms = config_get_uint(conf, conf_key, &duration)
+               && duration && duration <= 60000 ? duration : 120;
+         strlcpy_lit(conf_key + _len, "_anim_scale", sizeof(conf_key) - _len);
+         m->scale = config_get_float(conf, conf_key, &tmp_float)
+               && tmp_float > 0 && tmp_float <= 16 ? tmp_float : 1.0f;
+         strlcpy_lit(conf_key + _len, "_anim_opacity", sizeof(conf_key) - _len);
+         m->opacity = config_get_float(conf, conf_key, &tmp_float)
+               && tmp_float >= 0 && tmp_float <= 1 ? tmp_float : 1.0f;
+         m->visual_scale = m->visual_opacity = m->sent_scale = 1.0f;
+      }
+      strlcpy_lit(conf_key + _len, "_visual_scale_x", sizeof(conf_key) - _len);
+      if (config_get_float(conf, conf_key, &tmp_float) && tmp_float > 0.0f
+            && tmp_float <= FLT_MAX)
+         desc->visual_range_x *= tmp_float;
+      strlcpy_lit(conf_key + _len, "_visual_scale_y", sizeof(conf_key) - _len);
+      if (config_get_float(conf, conf_key, &tmp_float) && tmp_float > 0.0f
+            && tmp_float <= FLT_MAX)
+         desc->visual_range_y *= tmp_float;
+   }
 
    strlcpy_lit(conf_key + _len, "_reach_x",   sizeof(conf_key) - _len);
    desc->reach_right = 1.0f;
@@ -1027,84 +1232,14 @@ static bool task_overlay_load_desc(
          || (desc->reach_up   == 0.0f && desc->reach_down  == 0.0f))
       desc->hitbox = OVERLAY_HITBOX_NONE;
 
-   desc->mod_x   = desc->x - desc->range_x;
-   desc->mod_w   = 2.0f * desc->range_x;
-   desc->mod_y   = desc->y - desc->range_y;
-   desc->mod_h   = 2.0f * desc->range_y;
+   desc->mod_x   = desc->x - desc->visual_range_x;
+   desc->mod_w   = 2.0f * desc->visual_range_x;
+   desc->mod_y   = desc->y - desc->visual_range_y;
+   desc->mod_h   = 2.0f * desc->visual_range_y;
 
    input_overlay->pos ++;
 
    return true;
-}
-
-static ssize_t task_overlay_find_index(const struct overlay *ol,
-      const char *name, size_t len)
-{
-   size_t i;
-   if (!ol)
-      return -1;
-   for (i = 0; i < len; i++)
-   {
-      if (string_is_equal(ol[i].name, name))
-         return i;
-   }
-   return -1;
-}
-
-static bool task_overlay_resolve_targets(struct overlay *ol,
-      size_t idx, size_t len)
-{
-   unsigned i;
-   struct overlay *current = (struct overlay*)&ol[idx];
-
-   for (i = 0; i < current->size; i++)
-   {
-      struct overlay_desc *desc = (struct overlay_desc*)&current->descs[i];
-      const char *next          = desc->next_index_name;
-      ssize_t         next_idx  = (idx + 1) % len;
-
-      if (next && *next)
-      {
-         next_idx = task_overlay_find_index(ol, next, len);
-
-         if (next_idx < 0)
-         {
-            RARCH_ERR("[Overlay] Couldn't find overlay called: \"%s\".\n",
-                  next);
-            return false;
-         }
-      }
-
-      desc->next_index = (unsigned)next_idx;
-   }
-
-   return true;
-}
-
-static void task_overlay_resolve_iterate(retro_task_t *task)
-{
-   overlay_loader_t *loader  = (overlay_loader_t*)task->state;
-   bool             not_done = loader->resolve_pos < loader->size;
-
-   if (!not_done)
-   {
-      loader->state = OVERLAY_STATUS_DEFERRED_DONE;
-      return;
-   }
-
-   if (!task_overlay_resolve_targets(loader->overlays,
-            loader->resolve_pos, loader->size))
-   {
-      RARCH_ERR("[Overlay] Failed to resolve next targets.\n");
-      task_set_flags(task, RETRO_TASK_FLG_CANCELLED, true);
-      loader->state   = OVERLAY_STATUS_DEFERRED_ERROR;
-      return;
-   }
-
-   if (loader->resolve_pos == 0)
-      loader->active = &loader->overlays[0];
-
-   loader->resolve_pos += 1;
 }
 
 static void task_overlay_deferred_loading(retro_task_t *task, void *budget)
@@ -1115,7 +1250,9 @@ static void task_overlay_deferred_loading(retro_task_t *task, void *budget)
 
    if (!not_done)
    {
-      loader->state = OVERLAY_STATUS_DEFERRED_LOADING_RESOLVE;
+      if (loader->size)
+         loader->active = loader->overlays;
+      loader->state = OVERLAY_STATUS_DEFERRED_DONE;
       return;
    }
 
@@ -1158,8 +1295,7 @@ static void task_overlay_deferred_loading(retro_task_t *task, void *budget)
                if (!task_overlay_load_desc(loader,
                         &overlay->descs[overlay->pos], overlay,
                         loader->pos, (unsigned)overlay->pos,
-                        VIDEO_SCALE_PACK(overlay->image.width,
-                           overlay->image.height),
+                        overlay->source_dims,
                         overlay->config.normalized,
                         overlay->config.alpha_mod, overlay->config.range_mod))
                {
@@ -1184,9 +1320,6 @@ static void task_overlay_deferred_loading(retro_task_t *task, void *budget)
          }
          break;
       case OVERLAY_IMAGE_TRANSFER_DESC_DONE:
-         if (loader->pos == 0)
-            task_overlay_resolve_iterate(task);
-
          loader->pos += 1;
          loader->loading_status = OVERLAY_IMAGE_TRANSFER_NONE;
          break;
@@ -1209,9 +1342,12 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
    {
       size_t _len;
       char conf_key[32];
-      char tmp_str[PATH_MAX_LENGTH];
+      char tmp_str[PATH_MAX_LENGTH > 256 ? PATH_MAX_LENGTH : 256];
+      unsigned desc_count;
+      bool has_background;
       float tmp_float                   = 0.0;
       bool tmp_bool                     = false;
+      const char *background_ref;
       struct texture_image *texture_img = NULL;
       struct overlay_desc *overlay_desc = NULL;
       struct overlay          *overlay  = NULL;
@@ -1230,32 +1366,16 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
 
       _len = snprintf(conf_key, sizeof(conf_key), "overlay%u", loader->pos);
 
-      strlcpy_lit(conf_key + _len, "_rect", sizeof(conf_key) - _len);
-      strlcpy(overlay->config.rect.key, conf_key,
-            sizeof(overlay->config.rect.key));
-
-      strlcpy_lit(conf_key + _len, "_name", sizeof(conf_key) - _len);
-      strlcpy(overlay->config.names.key, conf_key,
-            sizeof(overlay->config.names.key));
-
       strlcpy_lit(conf_key + _len, "_descs", sizeof(conf_key) - _len);
-      strlcpy(overlay->config.descs.key, conf_key,
-            sizeof(overlay->config.descs.key));
-
-      strlcpy_lit(conf_key + _len, "_overlay", sizeof(conf_key) - _len);
-      strlcpy(overlay->config.paths.key, conf_key,
-            sizeof(overlay->config.paths.key));
-
-      if (!config_get_uint(conf, overlay->config.descs.key,
-               &overlay->config.descs.size))
+      if (!config_get_uint(conf, conf_key, &desc_count))
       {
          RARCH_ERR("[Overlay] Failed to read number of descs from config key: %s.\n",
-               overlay->config.descs.key);
+               conf_key);
          goto error;
       }
 
       overlay_desc = (struct overlay_desc*)
-         calloc(overlay->config.descs.size, sizeof(*overlay->descs));
+         calloc(desc_count, sizeof(*overlay->descs));
 
       if (!overlay_desc)
       {
@@ -1264,7 +1384,7 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
       }
 
       overlay->descs = overlay_desc;
-      overlay->size  = overlay->config.descs.size;
+      overlay->size  = desc_count;
 
       strlcpy_lit(conf_key + _len, "_alpha_mod", sizeof(conf_key) - _len);
       if (config_get_float(conf, conf_key, &tmp_float))
@@ -1285,16 +1405,32 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
       else
          overlay->config.normalized = false;
 
+      if (loader->format_version == 2)
+      {
+         const struct config_entry_list *entry;
+         strlcpy_lit(conf_key + _len, "_display", sizeof(conf_key) - _len);
+         entry = config_get_entry(conf, conf_key);
+         if (entry && entry->value && string_is_equal(entry->value, "secondary"))
+            overlay->flags |= OVERLAY_SECONDARY_DISPLAY | OVERLAY_FULL_SCREEN;
+         else if (entry && entry->value && string_is_equal(entry->value, "primary"))
+            overlay->flags |= OVERLAY_PRIMARY_DISPLAY;
+      }
       strlcpy_lit(conf_key + _len, "_full_screen", sizeof(conf_key) - _len);
       if (config_get_bool(conf, conf_key, &tmp_bool)
             && tmp_bool)
          overlay->flags |=  OVERLAY_FULL_SCREEN;
-      else
+      else if (!(overlay->flags & OVERLAY_SECONDARY_DISPLAY))
          overlay->flags &= ~OVERLAY_FULL_SCREEN;
 
-      /* Precache load image array for simplicity. */
+      strlcpy_lit(conf_key + _len, "_overlay", sizeof(conf_key) - _len);
+      background_ref = task_overlay_image_ref(loader, conf_key, tmp_str, PATH_MAX_LENGTH);
+      has_background = background_ref && *background_ref;
+
+      /* Reserve one slot per button and one for the optional background.
+       * Keep an empty page independent of calloc(0) behaviour. */
       texture_img = (struct texture_image*)
-         calloc(1 + overlay->size, sizeof(struct texture_image));
+         calloc(overlay->size + (has_background || !overlay->size),
+               sizeof(struct texture_image));
 
       if (!texture_img)
       {
@@ -1304,33 +1440,25 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
 
       overlay->load_images = texture_img;
 
-      if (config_get_path(conf, overlay->config.paths.key,
-               tmp_str, sizeof(tmp_str)))
-         strlcpy(overlay->config.paths.path,
-               tmp_str, sizeof(overlay->config.paths.path));
-
-      if (*overlay->config.paths.path)
+      if (has_background)
       {
-         char overlay_resolved_path[PATH_MAX_LENGTH];
-
-         overlay_resolved_path[0] = '\0';
-
-         overlay_resolve_path(overlay_resolved_path,
-               loader->overlay_path,
-               overlay->config.paths.path, sizeof(overlay_resolved_path));
-
-         if (!task_overlay_load_image_texture(loader, overlay, &overlay->image,
-               overlay_resolved_path, overlay->config.paths.path, NULL))
+         if (!task_overlay_load_image_texture(loader, overlay, texture_img,
+                  background_ref, background_ref == tmp_str, NULL))
          {
-            RARCH_ERR("[Overlay] Failed to load image: \"%s\".\n",
-                  overlay_resolved_path);
+            RARCH_ERR("[Overlay] Failed to load image \"%s\" for \"%s\".\n",
+                  background_ref, loader->overlay_path);
             loader->loading_status = OVERLAY_IMAGE_TRANSFER_ERROR;
             goto error;
          }
+         if (OVERLAY_HAS_IMAGE(texture_img))
+         {
+            overlay->flags |= OVERLAY_HAS_BASE_IMAGE;
+            overlay->source_dims = VIDEO_SCALE_PACK(texture_img->width, texture_img->height);
+         }
       }
 
-      config_get_array(conf, overlay->config.names.key,
-            overlay->name, sizeof(overlay->name));
+      strlcpy_lit(conf_key + _len, "_name", sizeof(conf_key) - _len);
+      config_get_array(conf, conf_key, overlay->name, sizeof(overlay->name));
 
       /* Attempt to determine native aspect ratio */
       strlcpy_lit(conf_key + _len, "_aspect_ratio", sizeof(conf_key) - _len);
@@ -1356,38 +1484,14 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
       overlay->x = overlay->y = 0.0f;
       overlay->w = overlay->h = 1.0f;
 
-      if (config_get_array(conf, overlay->config.rect.key,
-               overlay->config.rect.array, sizeof(overlay->config.rect.array)))
+      strlcpy_lit(conf_key + _len, "_rect", sizeof(conf_key) - _len);
+      if (config_get_array(conf, conf_key, tmp_str, 256))
       {
-         char cfg_rect_buf[256];
-         char *elems[4]                = {NULL, NULL, NULL, NULL};
-         unsigned list_size            = 0;
-         char *p                       = NULL;
-
-         strlcpy(cfg_rect_buf, overlay->config.rect.array,
-               sizeof(cfg_rect_buf));
-
-         p = cfg_rect_buf;
-
-         while (*p && list_size < 4)
-         {
-            /* Skip leading delimiters */
-            while (*p == ',' || *p == ' ')
-               p++;
-            if (*p == '\0')
-               break;
-            elems[list_size++] = p;
-            /* Advance to next delimiter or end */
-            while (*p && *p != ',' && *p != ' ')
-               p++;
-            if (*p)
-               *p++ = '\0';
-         }
-
-         if (list_size < 4)
+         char *elems[4];
+         if (!task_overlay_split(tmp_str, elems, 4))
          {
             RARCH_ERR("[Overlay] Failed to split rect \"%s\" into at least four tokens.\n",
-                  overlay->config.rect.array);
+                  config_get_entry(conf, conf_key)->value);
             goto error;
          }
 
@@ -1406,32 +1510,14 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
       /* Parse viewport override (optional) */
       strlcpy_lit(conf_key + _len, "_viewport", sizeof(conf_key) - _len);
 
-      if (config_get_array(conf, conf_key, tmp_str, sizeof(tmp_str)))
+      if (config_get_array(conf, conf_key, tmp_str, PATH_MAX_LENGTH))
       {
-         char cfg_vp_buf[256];
-         char *elems[4]             = {NULL, NULL, NULL, NULL};
-         unsigned list_size         = 0;
-         char *p                    = NULL;
+         char *elems[4];
          RARCH_DBG("[Overlay] Found viewport value: %s\n", tmp_str);
 
-         strlcpy(cfg_vp_buf, tmp_str, sizeof(cfg_vp_buf));
-
-         p = cfg_vp_buf;
-
-         while (*p && list_size < 4)
-         {
-            while (*p == ',' || *p == ' ')
-               p++;
-            if (*p == '\0')
-               break;
-            elems[list_size++] = p;
-            while (*p && *p != ',' && *p != ' ')
-               p++;
-            if (*p)
-               *p++ = '\0';
-         }
-
-         if (list_size >= 4)
+         /* Preserve the original 256-byte viewport parsing limit. */
+         tmp_str[255] = '\0';
+         if (task_overlay_split(tmp_str, elems, 4))
          {
             overlay->viewport.x  = (float)rstrtod(elems[0], NULL);
             overlay->viewport.y  = (float)rstrtod(elems[1], NULL);
@@ -1443,7 +1529,8 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
                   overlay->viewport.w, overlay->viewport.h);
          }
          else
-            RARCH_WARN("[Overlay] viewport \"%s\" requires four tokens.\n", tmp_str);
+            RARCH_WARN("[Overlay] viewport \"%s\" requires four tokens.\n",
+                  config_get_entry(conf, conf_key)->value);
       }
 
       /* Parse viewport_fill option (optional, default false) */
@@ -1480,8 +1567,7 @@ static void task_overlay_deferred_load(retro_task_t *task, void *budget)
       }
       else
       {
-         if (overlay->flags & OVERLAY_BLOCK_X_SEPARATION
-               || overlay->image.width != 0)
+         if (overlay->flags & (OVERLAY_BLOCK_X_SEPARATION | OVERLAY_HAS_BASE_IMAGE))
             overlay->flags &= ~OVERLAY_AUTO_X_SEPARATION;
       }
 
@@ -1516,8 +1602,7 @@ static void task_overlay_free(retro_task_t *task)
    overlay_loader_t *loader  = (overlay_loader_t*)task->state;
 
    /* Images no item came to take: a load cut short */
-   task_overlay_predecoded_free(loader->predecoded);
-   loader->predecoded = NULL;
+   task_overlay_predecoded_free(loader);
 
    /* Release what the loader still owns.
     *
@@ -1532,30 +1617,13 @@ static void task_overlay_free(retro_task_t *task)
     * the consumer already released, and it also covers the case the
     * flag missed: a load that completes but cannot allocate its
     * payload used to leak the lot. */
-   if (loader->image_list)
+   task_overlay_paths_free(&loader->image_paths);
+   for (i = 0; i < loader->images_size.count; i++)
    {
-      /* The list is a dedup index - its elements point at
-       * texture_images owned by the overlays, and string_list_free()
-       * does not follow .attr.p, so the textures go first. */
-      for (i = 0; i < loader->image_list->size; i++)
-         image_texture_free((struct texture_image*)loader->image_list->elems[i].attr.p);
-
-      string_list_free(loader->image_list);
+      image_texture_free(loader->image_list[i].image);
+      free(loader->image_list[i].anim.data);
    }
-
-   if (loader->anim_list)
-   {
-      /* Same shape: the elements are file buffers nobody took. */
-      for (i = 0; i < loader->anim_list->size; i++)
-      {
-         overlay_anim_src_t *src =
-            (overlay_anim_src_t*)loader->anim_list->elems[i].attr.p;
-         if (src)
-            free(src->data);
-         free(src);
-      }
-      string_list_free(loader->anim_list);
-   }
+   free(loader->image_list);
 
    if (loader->overlays)
    {
@@ -1569,10 +1637,6 @@ static void task_overlay_free(retro_task_t *task)
 
    if (loader->conf)
       config_file_free(loader->conf);
-
-   /* After the conf: its io reads through this. */
-   free(loader->conf_archive);
-   free(loader);
 }
 
 static void task_overlay_handler(retro_task_t *task)
@@ -1592,9 +1656,6 @@ static void task_overlay_handler(retro_task_t *task)
          break;
       case OVERLAY_STATUS_DEFERRED_LOAD:
          task_overlay_deferred_load(task, &budget);
-         break;
-      case OVERLAY_STATUS_DEFERRED_LOADING_RESOLVE:
-         task_overlay_resolve_iterate(task);
          break;
       case OVERLAY_STATUS_DEFERRED_ERROR:
          /* The queue retires a task on FINISHED alone. */
@@ -1635,7 +1696,17 @@ static void task_overlay_handler(retro_task_t *task)
       data->overlay_types               = loader->overlay_types;
       data->overlay_path                = loader->overlay_path;
       data->image_list                  = loader->image_list;
-      data->anim_list                   = loader->anim_list;
+      data->image_count                 = loader->images_size.count;
+#ifdef HAVE_MENU
+      /* The editor may adopt the parsed document from a loose v2 preset.
+       * Archive configs have an IO context owned by this loader. */
+      if (loader->format_version == 2 && !loader->conf_archive
+            && strcmp(loader->overlay_path, OVERLAY_V2_BUILTIN_PATH))
+      {
+         data->editable_conf = loader->conf;
+         loader->conf = NULL;
+      }
+#endif
 
       /* Ownership moves with the pointers, so drop the loader's
        * references to them.  task_overlay_free() below releases
@@ -1650,34 +1721,43 @@ static void task_overlay_handler(retro_task_t *task)
       loader->active                    = NULL;
       loader->overlay_path              = NULL;
       loader->image_list                = NULL;
-      loader->anim_list                 = NULL;
+      loader->images_size.count         = 0;
+      loader->images_size.capacity      = 0;
 
       task_set_data(task, data);
    }
 }
 
+struct overlay_load_request
+{
+   const char *path;
+   void *generation;
+};
+
 static bool task_overlay_finder(retro_task_t *task, void *user_data)
 {
+   const struct overlay_load_request *request = (const struct overlay_load_request*)user_data;
    overlay_loader_t *loader = NULL;
-   if (!task || (task->handler != task_overlay_handler) || !user_data)
+   if (!task || (task->handler != task_overlay_handler) || !request
+         || task->user_data != request->generation)
       return false;
    if (!(loader = (overlay_loader_t*)task->state))
       return false;
-   return string_is_equal(loader->overlay_path, (const char*)user_data);
+   return string_is_equal(loader->overlay_path, request->path);
 }
 
 bool task_push_overlay_load_default(
       retro_task_callback_t cb,
       const char *overlay_path,
-      bool is_osk,
+      unsigned flags,
       void *user_data)
 {
    char resolved_path[PATH_MAX_LENGTH];
    task_finder_data_t find_data;
+   struct overlay_load_request request;
    retro_task_t *t                = NULL;
    config_file_t *conf            = NULL;
    overlay_loader_t *loader       = NULL;
-   struct string_list *image_list = NULL;
 
    if (!overlay_path || !*overlay_path)
       return false;
@@ -1689,35 +1769,37 @@ bool task_push_overlay_load_default(
 
    /* Prevent overlay from being loaded if it already is being loaded */
    find_data.func           = task_overlay_finder;
-   find_data.userdata       = (void*)overlay_path;
+   request.path             = overlay_path;
+   request.generation       = user_data;
+   find_data.userdata       = &request;
 
    if (task_queue_find(&find_data))
       return false;
 
-   loader                   = (overlay_loader_t*)calloc(1, sizeof(*loader));
-
-   if (!loader)
-      return false;
-
-   image_list               = string_list_new();
-
-   if (!image_list)
    {
-      free(loader);
-      return false;
-   }
-
-   loader->anim_list        = string_list_new();
-
-   if (!loader->anim_list)
-   {
-      string_list_free(image_list);
-      free(loader);
-      return false;
-   }
-
+      size_t archive_size = 0;
 #ifdef HAVE_COMPRESSION
-   if (path_get_archive_delim(overlay_path))
+      const char *delim = path_get_archive_delim(overlay_path);
+      if (delim)
+         archive_size = (size_t)(delim - overlay_path) + 1;
+#endif
+      if (!(t = task_init_with_state(sizeof(*loader) + archive_size)))
+         return false;
+      loader = (overlay_loader_t*)t->state;
+      memset(loader, 0, sizeof(*loader));
+      if (archive_size)
+      {
+         loader->conf_archive = (char*)(loader + 1);
+         memcpy(loader->conf_archive, overlay_path, archive_size - 1);
+         loader->conf_archive[archive_size - 1] = '\0';
+      }
+   }
+
+   if (string_is_equal(overlay_path, OVERLAY_V2_BUILTIN_PATH))
+      conf = overlay_v2_builtin_config();
+   else
+#ifdef HAVE_COMPRESSION
+   if (loader->conf_archive)
    {
       void *buf       = NULL;
       int64_t buf_len = 0;
@@ -1727,8 +1809,7 @@ bool task_push_overlay_load_default(
                overlay_path, &buf, NULL, &buf_len) != 1)
       {
          RARCH_ERR("[Overlay] Failed to read config from archive.\n");
-         free(loader);
-         string_list_free(image_list);
+         free(t);
          return false;
       }
       RARCH_DBG("[Overlay] Read %lld bytes from archive.\n",
@@ -1738,8 +1819,7 @@ bool task_push_overlay_load_default(
          if (!str)
          {
             free(buf);
-            free(loader);
-            string_list_free(image_list);
+            free(t);
             return false;
          }
          str[buf_len] = '\0';
@@ -1747,18 +1827,6 @@ bool task_push_overlay_load_default(
             /* Serve the config's '#include' chain from the archive
              * too; without this the includes resolve to paths the
              * file system cannot satisfy and are silently dropped. */
-            const char *delim    = path_get_archive_delim(overlay_path);
-            size_t archive_len   = (size_t)(delim - overlay_path);
-            loader->conf_archive = (char*)malloc(archive_len + 1);
-            if (!loader->conf_archive)
-            {
-               free(str);
-               free(loader);
-               string_list_free(image_list);
-               return false;
-            }
-            memcpy(loader->conf_archive, overlay_path, archive_len);
-            loader->conf_archive[archive_len] = '\0';
             loader->conf_io.read_file = task_overlay_conf_read_file;
             loader->conf_io.free_file = task_overlay_conf_free_file;
             loader->conf_io.ud        = loader->conf_archive;
@@ -1779,9 +1847,7 @@ bool task_push_overlay_load_default(
 
    if (!conf)
    {
-      free(loader->conf_archive);
-      free(loader);
-      string_list_free(image_list);
+      free(t);
       return false;
    }
 
@@ -1789,9 +1855,7 @@ bool task_push_overlay_load_default(
    {
       /* Error - overlays variable not defined in config. */
       config_file_free(conf);
-      free(loader->conf_archive);
-      free(loader);
-      string_list_free(image_list);
+      free(t);
       return false;
    }
 
@@ -1801,18 +1865,16 @@ bool task_push_overlay_load_default(
    if (!loader->overlays)
    {
       config_file_free(conf);
-      free(loader->conf_archive);
-      free(loader);
-      string_list_free(image_list);
+      free(t);
       return false;
    }
 
+   config_get_uint(conf, "overlay_format_version", &loader->format_version);
    loader->conf             = conf;
-   loader->image_list       = image_list;
    loader->state            = OVERLAY_STATUS_DEFERRED_LOAD;
 
-   if (is_osk)
-      loader->flags        |= OVERLAY_LOADER_IS_OSK;
+   loader->flags           |= (uint8_t)(flags
+         & (OVERLAY_LOADER_IS_OSK | OVERLAY_LOADER_NO_ANIM));
 #ifdef RARCH_INTERNAL
    gfx_surface_image_request(&loader->req, gfx_surface_wants_rgba(),
          GFX_SURFACE_REQ_COMPRESSED);
@@ -1820,23 +1882,16 @@ bool task_push_overlay_load_default(
    loader->req.want_compressed = true;
 #endif
 
-   t                        = task_init();
-
-   if (!t)
+   if (!(loader->overlay_path = strdup(overlay_path)))
    {
       config_file_free(conf);
       free(loader->overlays);
-      free(loader->conf_archive);
-      free(loader);
-      string_list_free(image_list);
+      free(t);
       return false;
    }
 
-   loader->overlay_path     = strdup(overlay_path);
-
    t->handler               = task_overlay_handler;
    t->cleanup               = task_overlay_free;
-   t->state                 = loader;
    t->callback              = cb;
    t->user_data             = user_data;
 

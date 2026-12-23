@@ -17,6 +17,11 @@ HAVE_SAF := 1
 # but sockets; the NFSv3/v4 client and its nfs:// backend likewise.
 HAVE_CRYPTO   := 1
 HAVE_KEYCHAIN := 1
+HAVE_CORE_SIGNATURES := 1
+# ndk-build HAVE_CORE_LOAD_CHECK=0 to load cores without the check
+HAVE_CORE_LOAD_CHECK := 1
+# ndk-build HAVE_CORE_SIGNING_TEST_KEY=1 for test builds only
+HAVE_CORE_SIGNING_TEST_KEY := 0
 HAVE_RETROSSL := 1
 HAVE_RETROSMB := 1
 HAVE_RETRONFS := 1
@@ -99,6 +104,15 @@ ifeq ($(HAVE_CRYPTO),1)
    ifeq ($(HAVE_RETROSMB),1)
       DEFINES += -DHAVE_SMBCLIENT -DHAVE_RETROSMB
    endif
+   ifeq ($(HAVE_CORE_SIGNATURES),1)
+      DEFINES += -DHAVE_CORE_SIGNATURES
+      ifeq ($(HAVE_CORE_LOAD_CHECK),1)
+         DEFINES += -DHAVE_CORE_LOAD_CHECK
+      endif
+      ifeq ($(HAVE_CORE_SIGNING_TEST_KEY),1)
+         DEFINES += -DHAVE_CORE_SIGNING_TEST_KEY
+      endif
+   endif
 endif
 
 ifeq ($(HAVE_POCKET_MENU),1)
@@ -139,7 +153,6 @@ DEFINES += -DRARCH_MOBILE \
 	   -DANDROID \
 	   -DHAVE_DYNAMIC \
 	   -DHAVE_OPENGL \
-	   -DHAVE_OVERLAY \
 	   -DHAVE_OPENGLES \
 	   -DGLSL_DEBUG \
 	   -DHAVE_DYLIB \
@@ -164,6 +177,7 @@ DEFINES += -DRARCH_MOBILE \
 	   -DHAVE_RJPEG \
 	   -DHAVE_RBMP \
 	   -DHAVE_RTGA \
+	   -DHAVE_RGIF \
 	   -DINLINE=inline \
 	   -DHAVE_THREADS \
 	   -DHAVE_THREAD_STORAGE \
@@ -179,6 +193,7 @@ DEFINES += -DRARCH_MOBILE \
 	   -DRARCH_INTERNAL \
 	   -DHAVE_FILTERS_BUILTIN \
 	   -DHAVE_RGUI \
+	   -DHAVE_PIX16 \
 	   -DHAVE_MATERIALUI \
 	   -DHAVE_XMB \
 	   -DHAVE_OZONE \
@@ -208,6 +223,12 @@ DEFINES += -DRARCH_MOBILE \
 	   -DHAVE_CORE_INFO_CACHE \
 	   -DHAVE_SSL
 
+ifneq ($(META_QUEST_BUILD),1)
+   DEFINES += -DHAVE_OVERLAY
+endif
+
+DEFINES += -DHAVE_LINK
+
 ifeq ($(HAVE_RETROSSL),1)
    DEFINES += -DHAVE_RETROSSL
 endif
@@ -218,7 +239,8 @@ endif
 
 ifeq ($(HAVE_VULKAN),1)
 # slang shaders (Vulkan, GLES 3) are compiled by rslc
-DEFINES += -DHAVE_VULKAN \
+DEFINES += -DHAVE_VULKAN_GRIFFIN_SEPARATE \
+	   -DHAVE_VULKAN \
 	   -DHAVE_SLANG \
 	   -DHAVE_RSLC \
 	   -D__STDC_LIMIT_MACROS
@@ -227,7 +249,7 @@ endif
 DEFINES += -DHAVE_7ZIP \
 	   \
 	   -DHAVE_SL \
-	   -DHAVE_AAUDIO \
+	   -DHAVE_AAUDIO -DHAVE_MICROPHONE \
 	   -DHAVE_RAC3
 
 ifeq ($(HAVE_CHEEVOS),1)
@@ -244,7 +266,33 @@ ifeq ($(HAVE_RETRONFS),1)
 endif
 
 ifeq ($(HAVE_OPENXR),1)
-DEFINES += -DHAVE_OPENXR -DXR_OS_ANDROID -DXR_USE_PLATFORM_ANDROID
+DEFINES += -DHAVE_OPENXR -DXR_USE_PLATFORM_ANDROID
+endif
+
+# Custom Vulkan driver packages: sideloaded arm64 builds only.
+# Play builds pass PLAY_STORE_BUILD=1, Quest passes HAVE_OPENXR=1.
+HAVE_VULKAN_CUSTOM_DRIVER := 0
+ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
+   ifeq ($(HAVE_VULKAN),1)
+      ifneq ($(PLAY_STORE_BUILD),1)
+         ifneq ($(HAVE_OPENXR),1)
+            HAVE_VULKAN_CUSTOM_DRIVER := 1
+         endif
+      endif
+   endif
+endif
+
+ifeq ($(HAVE_VULKAN_CUSTOM_DRIVER),1)
+DEFINES += -DHAVE_VULKAN_CUSTOM_DRIVER
+endif
+
+# Play Store builds take their cores through Play; Quest passes
+# PLAY_STORE_BUILD=1 too but uses the buildbot. Mirrors
+# play_feature_delivery_enabled().
+ifeq ($(PLAY_STORE_BUILD),1)
+   ifneq ($(META_QUEST_BUILD),1)
+      DEFINES += -DANDROID_PLAY_DELIVERY
+   endif
 endif
 
 LOCAL_CFLAGS   += -Wall -std=gnu99 -pthread -Wno-unused-function -fno-stack-protector -funroll-loops $(DEFINES)
@@ -265,13 +313,7 @@ INCLUDE_DIRS     := \
 
 ifeq ($(HAVE_OPENXR),1)
 OPENXR_DIR := $(RARCH_DIR)/deps/openxr
-LOCAL_C_INCLUDES += $(LOCAL_PATH)/$(OPENXR_DIR)/include \
-		    $(LOCAL_PATH)/$(OPENXR_DIR)/src \
-		    $(LOCAL_PATH)/$(OPENXR_DIR)/src/common \
-		    $(LOCAL_PATH)/$(OPENXR_DIR)/src/loader
-# The vendored OpenXR loader is C++17; later -std wins over the global
-# gnu++11 above, and the rest of the C++ in this build compiles as 17.
-LOCAL_CPPFLAGS += -std=gnu++17
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/$(OPENXR_DIR)/include
 endif
 
 ifeq ($(HAVE_CHEEVOS),1)
@@ -291,7 +333,8 @@ INCFLAGS         += $(LOCAL_PATH)/$(RARCH_DIR)/gfx/include
 LOCAL_C_INCLUDES += $(INCFLAGS)
 
 LOCAL_CFLAGS    += -Wno-sign-compare -Wno-unused-variable -Wno-parentheses
-LOCAL_SRC_FILES += $(RARCH_DIR)/griffin/griffin_rslc.c
+LOCAL_SRC_FILES += $(RARCH_DIR)/griffin/griffin_rslc.c \
+                   $(RARCH_DIR)/gfx/drivers/vulkan.c
 endif
 
 LOCAL_LDLIBS += -lOpenSLES
@@ -300,6 +343,12 @@ ifneq ($(SANITIZER),)
    LOCAL_CFLAGS   += -g -fsanitize=$(SANITIZER) -fno-omit-frame-pointer
    LOCAL_CPPFLAGS += -g -fsanitize=$(SANITIZER) -fno-omit-frame-pointer
    LOCAL_LDFLAGS  += -fsanitize=$(SANITIZER)
+else ifeq ($(APP_OPTIM),release)
+   # Full debug info for Griffin can exhaust runner memory. Keep source
+   # locations for release crash reports without tracking local variables.
+   ifneq ($(findstring clang,$(TARGET_CC)),)
+      LOCAL_CONLYFLAGS += -gline-tables-only
+   endif
 endif
 
 ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
@@ -311,3 +360,16 @@ ifeq ($(TARGET_ARCH_ABI),x86_64)
 endif
 
 include $(BUILD_SHARED_LIBRARY)
+
+ifeq ($(HAVE_VULKAN_CUSTOM_DRIVER),1)
+# Loaded into a private linker namespace in front of a copy of the system
+# Vulkan loader, which opens its HAL through it.
+include $(CLEAR_VARS)
+LOCAL_MODULE    := vulkan_driver_hook
+LOCAL_CFLAGS    := -DVULKAN_CUSTOM_DRIVER_HOOK -fvisibility=hidden -Wall
+LOCAL_SRC_FILES := $(RARCH_DIR)/gfx/common/vulkan_custom_driver_linker.c
+LOCAL_LDFLAGS   := -Wl,-z,global \
+                   -Wl,-z,max-page-size=16384,-z,common-page-size=16384
+LOCAL_LDLIBS    := -ldl -llog
+include $(BUILD_SHARED_LIBRARY)
+endif

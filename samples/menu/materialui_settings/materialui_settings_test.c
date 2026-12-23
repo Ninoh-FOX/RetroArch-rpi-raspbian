@@ -1,0 +1,621 @@
+/* Exercise Settings search at tab depth, where an ordinary swipe would
+ * switch tabs and therefore dispatch the opposite direction. */
+#include "../../../menu/drivers/materialui.c"
+#include "../../../menu/menu_cbs.h"
+
+static unsigned switch_changes, switch_draws;
+static bool switch_unblended;
+
+static void switch_blend(void *data)
+{
+   switch_changes++;
+}
+
+static void switch_draw(gfx_display_ctx_draw_t *draw, void *data, unsigned dims)
+{
+   switch_draws++;
+   if (!disp_get_ptr()->blend_on)
+      switch_unblended = true;
+}
+
+static bool test_control_blending(materialui_handle_t *mui)
+{
+   gfx_display_t *disp = disp_get_ptr();
+   gfx_display_ctx_driver_t *saved = disp->dispctx;
+   gfx_display_ctx_driver_t ctx = {0};
+   gfx_surface_t mask = {0};
+   gfx_surface_t *selection = mui->textures.selection;
+   math_matrix_4x4 mat = {0};
+   unsigned i;
+   bool ok = true;
+   ctx.blend_begin = ctx.blend_end = switch_blend;
+   ctx.draw = switch_draw;
+   disp->dispctx = &ctx;
+   mask.handle = 1;
+   mui->textures.selection = &mask;
+   for (i = 0; i < 6; i++)
+   {
+      bool nested = i >= 3;
+      float position = (i % 3) * 0.5f;
+      if (nested)
+         gfx_display_blend_begin(&ctx, NULL);
+      switch_draws = switch_changes = 0;
+      materialui_draw_switch(mui, disp, NULL, VIDEO_SCALE_PACK(640, 480),
+            20, 40, 52, position > 0, position, mui->colors.list_switch_on,
+            mui->colors.list_switch_off_background, false, position == 0.5f, &mat);
+      if (!switch_draws || switch_unblended || disp->blend_on != nested
+            || switch_changes != (nested ? 0 : 2))
+         ok = false;
+      if (nested)
+         gfx_display_blend_end(&ctx, NULL);
+   }
+   for (i = 0; i < 2; i++)
+   {
+      unsigned dims = VIDEO_SCALE_PACK(640, 480);
+      menu_entry_t entry = {0};
+      entry.enum_idx = MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY;
+      entry.setting_type = ST_FLOAT;
+      if (i)
+         gfx_display_blend_begin(&ctx, NULL);
+      switch_draws = switch_changes = 0;
+      materialui_draw_setting_meter(mui, disp, NULL, dims, &entry,
+            20, 200, 200, 0xffffffff, MENU_METER_THUMB, 150, 100);
+      if (!switch_draws || switch_unblended || disp->blend_on != (i != 0)
+            || switch_changes != (i ? 0 : 2))
+         ok = false;
+      switch_draws = switch_changes = 0;
+      materialui_draw_indicator(mui, disp, NULL, dims, 20, 40, 100, 52, 12,
+            mui->colors.list_icon);
+      materialui_draw_icon(NULL, disp, dims, 32, 1, 24, 50, 0, 1,
+            mui->colors.list_icon, &mat);
+      if (switch_draws < 2 || switch_unblended || disp->blend_on != (i != 0)
+            || switch_changes != (i ? 0 : 4))
+         ok = false;
+      if (i)
+         gfx_display_blend_end(&ctx, NULL);
+   }
+   mui->textures.selection = selection;
+   disp->dispctx = saved;
+   return ok;
+}
+
+static unsigned edits;
+static enum menu_action dispatched;
+
+static int swipe_left(unsigned type, const char *label, bool wrap)
+{
+   edits++;
+   dispatched = MENU_ACTION_LEFT;
+   return 0;
+}
+
+static int swipe_right(unsigned type, const char *label, bool wrap)
+{
+   edits++;
+   dispatched = MENU_ACTION_RIGHT;
+   return 0;
+}
+
+static size_t target;
+
+static int tap_result(const char *path, const char *label, unsigned type,
+      size_t idx, size_t entry_idx)
+{
+   edits++;
+   dispatched = MENU_ACTION_SELECT;
+   target = idx;
+   return 0;
+}
+
+static int reset_result(const char *path, const char *label, unsigned type,
+      size_t idx, size_t entry_idx)
+{
+   edits++;
+   dispatched = MENU_ACTION_START;
+   target = idx;
+   return 0;
+}
+
+static int browser_details(menu_rows_t *list, unsigned type, unsigned i,
+      const char *label, const char *path, char *s, size_t len)
+{
+   strlcpy(s, "Details", len);
+   return 0;
+}
+
+/* Different initial contents expose pixels left behind when the upload
+ * buffer is reused. Check both channel orders and the replay aliases. */
+static bool test_builtin_icons(void)
+{
+   unsigned i;
+   for (i = 0; i < MUI_TEXTURE_LAST; i++)
+   {
+      unsigned side = mui_icon_size(i);
+      unsigned j, count = side * side;
+      size_t bytes = count * sizeof(uint32_t);
+      uint32_t *rgba = (uint32_t*)malloc(bytes);
+      uint32_t *argb = (uint32_t*)malloc(bytes);
+      bool visible = false;
+      bool ok = rgba && argb && side && side <= 256;
+      if (ok)
+      {
+         memset(rgba, 0x55, bytes);
+         memset(argb, 0xaa, bytes);
+         ok = mui_icon_render(rgba, i, true) && mui_icon_render(argb, i, false);
+      }
+      for (j = 0; ok && j < count; j++)
+      {
+         uint32_t c = rgba[j];
+         if (c >> 24)
+            visible = true;
+         ok = argb[j] == ((c & 0xff00ff00u)
+               | ((c & 255) << 16) | ((c >> 16) & 255));
+      }
+      for (j = 0; ok && j < i; j++)
+         if (string_is_equal(materialui_texture_path(j), materialui_texture_path(i)))
+            ok = mui_icon_size(j) == side && mui_icon_render(argb, j, true)
+                  && !memcmp(rgba, argb, bytes);
+      free(rgba);
+      free(argb);
+      if (!ok || !visible)
+      {
+         fprintf(stderr, "Invalid built-in MaterialUI texture %u\n", i);
+         return false;
+      }
+   }
+   return true;
+}
+
+/* OK needs the owning setting label, the option text and its stored value.
+ * A popup click may point at a different row from the menu input's ptr. */
+static int choose_popup(const char *path, const char *label, unsigned type,
+      size_t idx, size_t entry_idx)
+{
+   if (string_is_equal(path, "Option B") && string_is_equal(label, "123")
+         && idx == 1 && entry_idx == 7)
+      edits++;
+   return 0;
+}
+
+int main(void)
+{
+   static materialui_handle_t mui;
+   static menu_handle_t handle;
+   struct menu_state *menu = menu_state_get_ptr();
+   menu_list_t lists = {0};
+   menu_rows_t stack = {0}, results = {0};
+   menu_rows_t *top = &stack, *rows = &results;
+   struct menu_row tab = {0}, row[2] = {0};
+   menu_file_list_cbs_t frame = {0}, cbs = {0};
+   menu_search_terms_t search = {0};
+   menu_entry_t entry = {0};
+   materialui_node_t nodes[2] = {0};
+   unsigned i, device;
+   static const struct
+   {
+      unsigned start_y, end_y, hover;
+      enum menu_input_pointer_gesture gesture;
+      enum menu_action expected;
+   } cases[] = {
+      /* A release without a press, then stale and updated hover indices. */
+      {  0, 120, 0, MENU_INPUT_GESTURE_SWIPE_RIGHT, MENU_ACTION_NOOP},
+      {220, 120, 0, MENU_INPUT_GESTURE_SWIPE_RIGHT, MENU_ACTION_NOOP},
+      {120, 220, 0, MENU_INPUT_GESTURE_SWIPE_LEFT,  MENU_ACTION_NOOP},
+      {120, 220, 1, MENU_INPUT_GESTURE_SWIPE_RIGHT, MENU_ACTION_NOOP},
+      {220, 220, 1, MENU_INPUT_GESTURE_SWIPE_LEFT,  MENU_ACTION_NOOP},
+      {120, 120, 0, MENU_INPUT_GESTURE_SWIPE_RIGHT, MENU_ACTION_RIGHT},
+      {120, 120, 0, MENU_INPUT_GESTURE_SWIPE_LEFT,  MENU_ACTION_LEFT}
+   };
+
+   static const struct
+   {
+      unsigned start_y, end_y;
+      enum menu_input_pointer_gesture gesture;
+      bool cancel;
+      unsigned selection;
+      enum menu_action expected;
+   } presses[] = {
+      /* A cancelled press must not swallow the next tap. */
+      {120, 120, MENU_INPUT_GESTURE_TAP,         true,  0, MENU_ACTION_NOOP},
+      {120, 120, MENU_INPUT_GESTURE_TAP,         false, 0, MENU_ACTION_SELECT},
+      {120, 220, MENU_INPUT_GESTURE_TAP,         false, 0, MENU_ACTION_NOOP},
+      {220, 120, MENU_INPUT_GESTURE_LONG_PRESS,  false, 0, MENU_ACTION_NOOP},
+      {220, 220, MENU_INPUT_GESTURE_SHORT_PRESS, false, 1, MENU_ACTION_NOOP},
+      {220, 220, MENU_INPUT_GESTURE_TAP,         false, 1, MENU_ACTION_SELECT},
+      {120, 120, MENU_INPUT_GESTURE_LONG_PRESS,  false, 0, MENU_ACTION_START}
+   };
+
+   retroarch_config_init();
+   menu->driver_ctx  = &menu_ctx_mui;
+   menu->userdata    = &mui;
+   menu->driver_data = &handle;
+   menu->entries.list = &lists;
+   lists.menu_stack = &top;
+   lists.selection_buf = &rows;
+   lists.menu_stack_size = lists.selection_buf_size = 1;
+   stack.list = &tab;
+   stack.size = 1;
+   results.list = row;
+   results.size = 2;
+   tab.label = (char*)MENU_ENUM_LABEL_SETTINGS_TAB_STR;
+   tab.actiondata = &frame;
+   frame.data.search = &search;
+   search.settings_scope = true;
+   search.size = 1;
+   menu_search_set_term(&search, 0, "Sync");
+   cbs.action_left  = swipe_left;
+   cbs.action_right = swipe_right;
+   for (i = 0; i < 2; i++)
+   {
+      row[i].actiondata = &cbs;
+      row[i].userdata = &nodes[i];
+      row[i].label = row[i].path = "test";
+      nodes[i].entry_width  = 1280;
+      nodes[i].entry_height = 100;
+      nodes[i].y = i * 100;
+   }
+
+   {
+      static const enum msg_hash_enums empty[] = {
+         MENU_ENUM_LABEL_NO_FAVORITES_AVAILABLE, MENU_ENUM_LABEL_NO_IMAGES_AVAILABLE,
+         MENU_ENUM_LABEL_NO_VIDEOS_AVAILABLE, MENU_ENUM_LABEL_NO_MUSIC_AVAILABLE,
+         MENU_ENUM_LABEL_NO_SHADER_PARAMETERS
+      };
+      for (i = 0; i < ARRAY_SIZE(empty); i++)
+      {
+         cbs.enum_idx = empty[i];
+         results.size = 1;
+         if (materialui_empty_message_icon(&results) == MUI_TEXTURE_LAST
+               || materialui_pointer_on_row(0, &results, 0, 20, 20, 0))
+            return 1;
+         results.size = 2;
+         if (materialui_empty_message_icon(&results) != MUI_TEXTURE_LAST)
+            return 1;
+      }
+      cbs.enum_idx = MSG_UNKNOWN;
+   }
+
+   /* A pending rebuild may leave the selected row at its old position.
+    * Keep the same centre after layout and clamp a stale selection. */
+   mui.last_dims = VIDEO_SCALE_PACK(1280, 100);
+   menu->selection_ptr = 2;
+   nodes[1].y = 0;
+   if (materialui_get_scroll(&mui, disp_get_ptr(), false) != 100.0f)
+      return 1;
+   nodes[1].y = 100;
+   if (materialui_get_scroll(&mui, disp_get_ptr(), true) != 100.0f)
+      return 1;
+   row[1].userdata = NULL;
+   if (materialui_get_scroll(&mui, disp_get_ptr(), true) != 50.0f)
+      return 1;
+   row[1].userdata = &nodes[1];
+   menu->selection_ptr = 0;
+   mui.last_dims = 0;
+
+   /* Missing callbacks skip layout work, but both dynamic details
+    * and the section prefix of a settings result need line height. */
+   {
+      rarch_setting_t setting = {0};
+      settings_t *settings = config_get_ptr();
+      bool show = settings->bools.menu_show_sublabels;
+      settings->bools.menu_show_sublabels = true;
+      mui.font_data.hint.glyph_width = 8;
+      cbs.enum_idx = MSG_UNKNOWN;
+      cbs.action_sublabel = browser_details;
+      menu_cbs_init_bind_sublabel(&cbs, "test", "", FILE_TYPE_PLAIN, 0);
+      if (cbs.action_sublabel ||
+          materialui_count_sublabel_lines(&mui, 640, &results, 0, false, true))
+         return 1;
+      cbs.action_sublabel = browser_details;
+      if (materialui_count_sublabel_lines(&mui, 640, &results, 0, false, true) != 1)
+         return 1;
+      cbs.action_sublabel = NULL;
+      cbs.setting = &setting;
+      row[0].alt = "Video";
+      if (materialui_count_sublabel_lines(&mui, 640, &results, 0, false, true) != 1)
+         return 1;
+      row[0].alt = NULL;
+      cbs.setting = NULL;
+      settings->bools.menu_show_sublabels = show;
+   }
+
+   /* Both shader pickers use the eye in place of the type badge. */
+   {
+      static const unsigned types[] = {FILE_TYPE_SHADER_PRESET, FILE_TYPE_SHADER};
+      settings_t *settings = config_get_ptr();
+      bool icons = settings->bools.menu_materialui_icons_enable;
+      menu_file_list_cbs_t file = {0};
+      materialui_node_t node = {0};
+      struct menu_row item = {0};
+      menu_rows_t picker = {0};
+      picker.size = 1;
+      picker.list = &item;
+      item.userdata = &node;
+      item.actiondata = &file;
+      item.path = "test";
+      item.label = "";
+      file.enum_idx = MSG_UNKNOWN;
+      settings->bools.menu_materialui_icons_enable = true;
+      for (i = 0; i < ARRAY_SIZE(types); i++)
+      {
+         item.type = types[i];
+         materialui_list_insert(&mui, &picker, item.path, "shaders", "", 0, item.type);
+         menu_cbs_init_bind_get_string_representation(&file, item.path, "", item.type, 0);
+         MENU_ENTRY_INITIALIZE(entry);
+         entry.flags = MENU_ENTRY_FLAG_VALUE_ENABLED;
+         menu_entry_get_draw(&entry, 0, &picker);
+         if (node.icon_type != MUI_ICON_TYPE_INTERNAL || node.icon_texture_index != MUI_TEXTURE_SHADERS
+               || !*entry.value || materialui_get_entry_value_type(&mui, entry.value, false,
+                     item.type, materialui_default_file_type(&entry, entry.value), 0) != MUI_ENTRY_VALUE_NONE)
+            return 1;
+      }
+      settings->bools.menu_materialui_icons_enable = icons;
+   }
+
+   /* Check the actual badge callbacks against the default renderer.
+    * Image and archive tags also drive fallback icons. */
+   {
+      static const unsigned types[] = {
+         FILE_TYPE_PLAIN, FILE_TYPE_DIRECTORY, FILE_TYPE_IN_CARCHIVE,
+         FILE_TYPE_MUSIC, FILE_TYPE_MOVIE, FILE_TYPE_IMAGE,
+         FILE_TYPE_IMAGEVIEWER, FILE_TYPE_CARCHIVE
+      };
+      menu_file_list_cbs_t file = {0};
+      results.browser_sortable = true;
+      row[0].actiondata = &file;
+      file.enum_idx = MSG_UNKNOWN;
+      for (i = 0; i < ARRAY_SIZE(types); i++)
+      {
+         enum msg_file_type tag;
+         bool icon;
+         row[0].type = types[i];
+         menu_cbs_init_bind_get_string_representation(&file, "test", "", types[i], 0);
+         MENU_ENTRY_INITIALIZE(entry);
+         entry.flags = MENU_ENTRY_FLAG_VALUE_ENABLED;
+         menu_entry_get_draw(&entry, 0, &results);
+         tag = msg_hash_to_file_type(entry.value);
+         icon = tag == FILE_TYPE_IMAGE || tag == FILE_TYPE_COMPRESSED;
+         if (!entry.value[0] || !menu_entry_has_browser_badge(&results, 0)
+               || materialui_get_entry_value_type(&mui, entry.value, false,
+                     types[i], tag, 0) != MUI_ENTRY_VALUE_NONE)
+            return 1;
+         MENU_ENTRY_INITIALIZE(entry);
+         menu_entry_get_draw(&entry, 0, &results);
+         if (*entry.value || materialui_default_file_type(&entry, entry.value)
+               != (icon ? tag : FILE_TYPE_NONE))
+            return 1;
+         file.file_unit = 1;
+         file.data.file_value = 20000229;
+         MENU_ENTRY_INITIALIZE(entry);
+         entry.flags = MENU_ENTRY_FLAG_VALUE_ENABLED;
+         menu_entry_get_draw(&entry, 0, &results);
+         if (menu_entry_has_browser_badge(&results, 0)
+               || !string_is_equal(entry.value, "2000-02-29")
+               || materialui_default_file_type(&entry, entry.value) != FILE_TYPE_NONE)
+            return 1;
+         file.file_unit = 0;
+      }
+      results.browser_sortable = false;
+      row[0].type = 0;
+      row[0].actiondata = &cbs;
+      MENU_ENTRY_INITIALIZE(entry);
+   }
+
+   disp_get_ptr()->header_height = 80;
+   mui.last_dims = VIDEO_SCALE_PACK(1280, 720);
+   mui.nav_bar.location = MUI_NAV_BAR_LOCATION_BOTTOM;
+   mui.last_onscreen_entry = 1;
+   mui.pointer.type = menu->input_state.pointer.type = MENU_POINTER_TOUCHSCREEN;
+   mui.settings_page = mui.settings_results = menu_settings_search_active();
+   if (!mui.settings_results)
+      return 1;
+
+   for (i = 0; i < ARRAY_SIZE(cases); i++)
+   {
+      unsigned x = cases[i].gesture == MENU_INPUT_GESTURE_SWIPE_RIGHT ? 900 : 300;
+      edits = 0;
+      dispatched = MENU_ACTION_NOOP;
+      if (cases[i].start_y)
+         materialui_pointer_down(&mui, 600, cases[i].start_y,
+               cases[i].start_y >= 180, &cbs, &entry, 0);
+      materialui_pointer_up(&mui, x, cases[i].end_y, cases[i].hover,
+            cases[i].gesture, &cbs, &entry, 0);
+      if (menu->selection_ptr != 0 || dispatched != cases[i].expected ||
+          edits != (unsigned)(cases[i].expected != MENU_ACTION_NOOP))
+      {
+         fprintf(stderr, "Swipe %u failed: selection %u, edits %u, action %d (expected %d)\n",
+               i, (unsigned)menu->selection_ptr, edits, dispatched, cases[i].expected);
+         return 1;
+      }
+   }
+   cbs.action_select = tap_result;
+   cbs.action_start  = reset_result;
+   for (device = 0; device < 2; device++)
+   {
+      mui.pointer.type = menu->input_state.pointer.type =
+            device ? MENU_POINTER_MOUSE : MENU_POINTER_TOUCHSCREEN;
+      for (i = 0; i < ARRAY_SIZE(presses); i++)
+      {
+         menu->selection_ptr = 0;
+         edits = 0;
+         target = results.size;
+         dispatched = MENU_ACTION_NOOP;
+         materialui_pointer_down(&mui, 600, presses[i].start_y,
+               presses[i].start_y >= 180, &cbs, &entry, 0);
+         if (presses[i].cancel)
+            materialui_cancel_pointer_press(&mui);
+         materialui_pointer_up(&mui, 600, presses[i].end_y,
+               presses[i].end_y >= 180, presses[i].gesture, &cbs, &entry, 0);
+         if (menu->selection_ptr != presses[i].selection ||
+             dispatched != presses[i].expected ||
+             edits != (unsigned)(presses[i].expected != MENU_ACTION_NOOP) ||
+             (edits && target != presses[i].selection))
+         {
+            fprintf(stderr, "%s press %u failed: selection %u, edits %u, action %d, target %u\n",
+                  device ? "Mouse" : "Touch", i, (unsigned)menu->selection_ptr,
+                  edits, dispatched, (unsigned)target);
+            return 1;
+         }
+      }
+   }
+   /* A pointer scroll left row zero selected above the viewport.
+    * The first controller action should only restore visible focus. */
+   {
+      static const enum menu_action actions[] = {
+         MENU_ACTION_RIGHT, MENU_ACTION_LEFT, MENU_ACTION_START,
+         MENU_ACTION_OK, MENU_ACTION_SELECT
+      };
+      mui.first_onscreen_entry = 1;
+      mui.scroll_y = 100;
+      for (i = 0; i < ARRAY_SIZE(actions); i++)
+      {
+         menu->selection_ptr = 0;
+         edits = 0;
+         materialui_menu_entry_action(&mui, &entry, 0, actions[i]);
+         if (edits || menu->selection_ptr != 1)
+         {
+            fprintf(stderr, "Offscreen action %d: selection %u, edits %u\n",
+                  actions[i], (unsigned)menu->selection_ptr, edits);
+            return 1;
+         }
+      }
+      materialui_menu_entry_action(&mui, &entry, 1, MENU_ACTION_RIGHT);
+      if (edits != 1 || dispatched != MENU_ACTION_RIGHT)
+         return 1;
+   }
+   {
+      materialui_popup_row_t parent = {0};
+      mui.popup.rows = &parent;
+      mui.popup.x = 40;
+      mui.popup.y = 25;
+      mui.popup.width = 120;
+      mui.popup.slots = 1;
+      mui.popup.row_height = 48;
+      row[1].path = "Option B";
+      row[1].label = "123";
+      row[1].entry_idx = 7;
+      cbs.action_ok = choose_popup;
+      menu->selection_ptr = 0;
+      edits = 0;
+      materialui_wheel_scroll(&mui, 1);
+      if (mui.popup.first != 1 || menu->selection_ptr != 1 ||
+            materialui_popup_hit(&mui.popup, 39, 25) >= 0 ||
+            materialui_popup_hit(&mui.popup, 40, 73) >= 0)
+         return 1;
+      materialui_pointer_down(&mui, 50, 30, 0, &cbs, &entry, 0);
+      materialui_pointer_up(&mui, 50, 30, 0, MENU_INPUT_GESTURE_TAP, &cbs, &entry, 0);
+      if (edits != 1)
+         return 1;
+      mui.popup.rows = NULL;
+   }
+   /* Drive the shared input path with real mouse and touchscreen samples.
+    * A release inside the option list still belongs to the captured slider. */
+   {
+      materialui_popup_row_t parent = {0};
+      struct menu_row values[101] = {{0}};
+      char id[16];
+      rarch_setting_t *opacity;
+      menu->entries.list_settings = menu_setting_new();
+      opacity = menu_setting_find_enum(MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY);
+      if (!opacity)
+         return 1;
+      snprintf(id, sizeof(id), "%u", (unsigned)opacity->enum_idx);
+      for (i = 0; i < ARRAY_SIZE(values); i++)
+      {
+         values[i].path = i == 50 ? "0.500" : "value";
+         values[i].type = MENU_SETTING_DROPDOWN_SETTING_FLOAT_ITEM;
+         values[i].label = id;
+      }
+      results.list = values;
+      results.size = ARRAY_SIZE(values);
+      parent.entry.enum_idx = opacity->enum_idx;
+      mui.popup.rows = &parent;
+      mui.popup.slots = 4;
+      for (device = MENU_POINTER_MOUSE; device <= MENU_POINTER_TOUCHSCREEN; device++)
+      {
+         *opacity->value.target.fraction = 0.9f;
+         menu->selection_ptr = 90;
+         menu->input_state.pointer.type = (enum menu_pointer_type)device;
+         menu->input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_SELECT;
+         menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(98, 20);
+         menu_slider_track(&parent.entry, 10, 20, 101, 6, 0.9f);
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 0);
+         menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(60, 60);
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 1);
+         menu->input_pointer_hw_state.flags = 0;
+         if (device == MENU_POINTER_TOUCHSCREEN)
+            menu->input_pointer_hw_state.pos = 0;
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 2);
+         if (fabsf(*opacity->value.target.fraction - 0.5f) > 0.011f
+               || !mui.popup.rows || mui.popup.slider_choice != menu->selection_ptr + 1
+               || strcmp(parent.entry.value, values[menu->selection_ptr].path))
+         {
+            fprintf(stderr, "slider device %u: value %.3f, focus %u, checked %u\n",
+                  device, *opacity->value.target.fraction, (unsigned)menu->selection_ptr,
+                  (unsigned)mui.popup.slider_choice);
+            return 1;
+         }
+      }
+      mui.popup.rows = NULL;
+      results.list = row;
+      results.size = 2;
+      for (i = 0; i < 2; i++)
+      {
+         parent.entry.enum_idx = i ? MENU_ENUM_LABEL_MENU_FRAMEBUFFER_OPACITY
+               : MENU_ENUM_LABEL_MENU_WALLPAPER_OPACITY;
+         opacity = menu_setting_find_enum(parent.entry.enum_idx);
+         if (!opacity)
+            return 1;
+         cbs.setting = opacity;
+         row[1].actiondata = &cbs;
+         parent.entry.idx = 1;
+         for (device = MENU_POINTER_MOUSE; device <= MENU_POINTER_TOUCHSCREEN; device++)
+         {
+            menu_entry_t scale = {0};
+            scale.enum_idx = MENU_ENUM_LABEL_MENU_SCALE_FACTOR;
+            menu_picker_tracks_clear();
+            menu_slider_track(&parent.entry, 10, 70, 101, 6, 0.9f);
+            menu_slider_track(&scale, 10, 20, 101, 6, 0.2f);
+            *opacity->value.target.fraction = 0.9f;
+            menu->selection_ptr = 0;
+            menu->input_state.pointer.type = (enum menu_pointer_type)device;
+            menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(98, 70);
+            menu->input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_SELECT;
+            menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 3);
+            menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(60, 70);
+            menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 4);
+            menu->input_pointer_hw_state.flags = 0;
+            menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 5);
+            if (menu->selection_ptr != 1 || fabsf(*opacity->value.target.fraction - 0.5f) > 0.011f)
+            {
+               fprintf(stderr, "First press missed opacity with pointer %u\n", device);
+               return 1;
+            }
+         }
+         menu->selection_ptr = 0;
+         menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(35, 70);
+         menu->input_pointer_hw_state.flags = MENU_INP_PTR_FLG_PRESS_SELECT;
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 6);
+         menu->input_pointer_hw_state.pos = VIDEO_POS_PACK(35, 40);
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 7);
+         menu->input_pointer_hw_state.flags = 0;
+         menu_driver_iterate(menu, disp_get_ptr(), anim_get_ptr(), config_get_ptr(), MENU_ACTION_NOOP, 8);
+         if (fabsf(*opacity->value.target.fraction - 0.5f) > 0.011f)
+         {
+            fprintf(stderr, "Vertical swipe changed opacity\n");
+            return 1;
+         }
+      }
+   }
+   if (materialui_category_icon(MENU_ENUM_LABEL_MENU_FILE_BROWSER_SETTINGS)
+            != MUI_TEXTURE_FILE_BROWSER_SETTINGS
+         || materialui_category_icon(MENU_ENUM_LABEL_SETTINGS_SHOW_FILE_BROWSER)
+            != MUI_TEXTURE_FILE_BROWSER_SETTINGS)
+      return 1;
+   if (!test_control_blending(&mui))
+      return 1;
+   if (!test_builtin_icons())
+      return 1;
+   puts("MaterialUI Settings input and icon tests passed");
+   return 0;
+}

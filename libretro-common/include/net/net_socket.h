@@ -52,6 +52,13 @@ enum socket_protocol
    SOCKET_PROTOCOL_UDP
 };
 
+enum socket_connect_result
+{
+   SOCKET_CONNECT_ERROR = -1,
+   SOCKET_CONNECT_PENDING,
+   SOCKET_CONNECT_READY
+};
+
 typedef struct socket_target
 {
    unsigned port;
@@ -83,16 +90,20 @@ bool socket_wait(int fd, bool *rd, bool *wr, int timeout);
 
 bool socket_send_all_blocking(int fd, const void *data_, size_t len, bool no_signal);
 
+#ifndef RETRO_DISABLE_HOST_CLOCK
 bool socket_send_all_blocking_with_timeout(int fd,
       const void *data_, size_t len, int timeout, bool no_signal);
+#endif
 
 ssize_t socket_send_all_nonblocking(int fd, const void *data_, size_t len,
       bool no_signal);
 
 bool socket_receive_all_blocking(int fd, void *data_, size_t len);
 
+#ifndef RETRO_DISABLE_HOST_CLOCK
 bool socket_receive_all_blocking_with_timeout(int fd,
       void *data_, size_t len, int timeout);
+#endif
 
 ssize_t socket_receive_all_nonblocking(int fd, bool *error,
       void *data_, size_t len);
@@ -100,6 +111,13 @@ ssize_t socket_receive_all_nonblocking(int fd, bool *error,
 bool socket_bind(int fd, void *data);
 
 int socket_connect(int fd, void *data);
+
+/* A resolved addrinfo, never a hostname. Begin once on a fresh descriptor;
+ * step only after PENDING, and stop after a terminal result. A successful
+ * begin leaves it nonblocking. Caller holds the address and closes to cancel.
+ * No resolution, clock, retry loop or wait; caller schedules/deadlines it. */
+int socket_connect_begin(int fd, void *data);
+int socket_connect_step(int fd, void *data);
 
 bool socket_connect_with_timeout(int fd, void *data, int timeout);
 

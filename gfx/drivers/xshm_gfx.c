@@ -57,8 +57,13 @@ struct xshm_image
 {
    XShmSegmentInfo shm;
    XImage *image;
+   /* With @clean, the game's viewport the last frame drawn into it
+    * filled, nothing drawn past it since it was cleared */
+   unsigned clean_pos;
+   unsigned clean_dims;
    /* Sent, and the server not yet done reading it */
    bool pending;
+   bool clean;
 };
 
 typedef struct xshm
@@ -141,6 +146,7 @@ static void xshm_images_free(xshm_t *xshm)
          XDestroyImage(im->image);
       im->image   = NULL;
       im->pending = false;
+      im->clean   = false;
    }
    xshm->fbptr = NULL;
 }
@@ -539,7 +545,7 @@ static void *xshm_init(const video_info_t *video)
 {
    unsigned dims;
    XEvent event;
-   char title[128];
+   const char *title;
    XSetWindowAttributes attributes;
    settings_t *settings = config_get_ptr();
    xshm_t *xshm         = (xshm_t*)calloc(1, sizeof(xshm_t));
@@ -549,6 +555,10 @@ static void *xshm_init(const video_info_t *video)
 
    XInitThreads();
 
+#ifdef HAVE_VIDEO_WINDOWS
+   /* Kept screen windows go on the connection they were made on */
+   x11_video_windows_release_kept();
+#endif
    if (!(g_x11_dpy = XOpenDisplay(NULL)))
    {
       RARCH_ERR("[XSHM] Cannot connect to the X server.\n");
@@ -605,9 +615,7 @@ static void *xshm_init(const video_info_t *video)
 
    XMapWindow(g_x11_dpy, g_x11_win);
 
-   title[0] = '\0';
-   video_driver_get_window_title(title, sizeof(title));
-   if (title[0])
+   if ((title = video_driver_lend_window_title(NULL, false)))
       XStoreName(g_x11_dpy, g_x11_win, title);
    x11_set_window_attr(g_x11_dpy, g_x11_win);
 
@@ -672,7 +680,10 @@ static bool xshm_frame(void *data, const void *frame,
    /* Drawn only into an image the server is done reading. While it is
     * behind on all of them the frame goes unshown, never waited for. */
    if (!(im = xshm_image_next(xshm)))
+   {
+      video_info->frame_not_consumed = true;
       return true;
+   }
    xshm->fbptr = (uint32_t*)im->image->data;
 
    if (frame && width && height)
@@ -682,24 +693,43 @@ static bool xshm_frame(void *data, const void *frame,
             layout, true);
       /* The viewport is the whole window while views draw. */
       video_driver_update_viewport(&xshm->vp, views, true, true);
-      memset(xshm->fbptr, 0, (size_t)xshm->height * XSHM_STRIDE(xshm));
       if (views)
+      {
+         memset(xshm->fbptr, 0, (size_t)xshm->height * XSHM_STRIDE(xshm));
+         im->clean = false;
          xshm_views_render(xshm, video_info, frame, pitch);
+      }
       else
       {
          video_views_rect_t dst, cut;
          dst.pos  = xshm->vp.pos;
          dst.dims = xshm->vp.dims;
+         /* Black past the viewport already, from the last frame drawn
+          * into this image in the same place: the frame covers the
+          * rest */
+         if (     !im->clean
+               || im->clean_pos  != dst.pos
+               || im->clean_dims != dst.dims)
+            memset(xshm->fbptr, 0,
+                  (size_t)xshm->height * XSHM_STRIDE(xshm));
          if (video_views_clip(&dst,
                   VIDEO_SCALE_PACK(xshm->width, xshm->height), &cut))
             video_views_cpu_draw(&xshm->cpu, xshm->fmt,
                   xshm->smooth ? SCALER_TYPE_BILINEAR : SCALER_TYPE_POINT,
                   frame, width, height, pitch, (uint8_t*)xshm->fbptr,
                   XSHM_STRIDE(xshm), &dst, &cut);
+         im->clean      = true;
+         im->clean_pos  = dst.pos;
+         im->clean_dims = dst.dims;
       }
    }
    else if (!frame)
+   {
       memset(xshm->fbptr, 0, (size_t)xshm->height * XSHM_STRIDE(xshm));
+      im->clean = false;
+   }
+   else
+      im->clean = false;
 
 #ifdef HAVE_MENU
    menu_driver_frame(menu_is_alive, video_info);
@@ -708,6 +738,7 @@ static bool xshm_frame(void *data, const void *frame,
    {
       unsigned a;
       struct video_viewport fit;
+      im->clean = false;
       /* In the game's viewport; while views draw, where that would be
        * in the window or, laid out at one eye's UI size, in each eye */
       fit = xshm->vp;
@@ -740,6 +771,7 @@ static bool xshm_frame(void *data, const void *frame,
 #endif
    if (video_info->statistics_show)
    {
+      im->clean = false;
       xshm_render_msg(xshm, video_info->stat_text, 0, 0,
             xshm->width, xshm->height, video_info->osd_stat_params.x,
             video_info->osd_stat_params.y);
@@ -748,6 +780,7 @@ static bool xshm_frame(void *data, const void *frame,
    if (msg && *msg)
    {
       unsigned a;
+      im->clean = false;
       if (!per_eye)
          xshm_render_msg(xshm, msg, 0, 0, xshm->width, xshm->height,
                video_info->font_msg_pos_x, video_info->font_msg_pos_y);

@@ -5,12 +5,16 @@
  * The decoding glue lives next door: rwebm_audio.c (audio track to PCM)
  * and rwebm_video.c (video track to images).
  *
- * Scope: VP8/VP9/AV1 video, Vorbis/Opus audio and selected Matroska codecs,
+ * What it implements: VP8/VP9/AV1/H.264/H.265 video and
+ * Vorbis/Opus/AAC/FLAC/DTS audio track recognition,
  * SimpleBlock/BlockGroup lacing, and a Segment/Cluster/Block layout.  The
  * parser reads the elements it needs (EBML head just far enough to accept
  * the stream, Segment > Info for the timestamp scale and duration,
  * Segment > Tracks for the track table) and then streams SimpleBlocks and
- * Block(Group)s out of the clusters in file order.
+ * Block(Group)s out of the clusters in file order. Raw CodecID, private
+ * data, BlockDuration and BlockAdditions are also exposed for text subtitle
+ * tracks; RetroArch tasks/task_subtitle.c loads SSA/ASS, S_TEXT/UTF8 and
+ * S_TEXT/WEBVTT, including cue timing and WebVTT metadata.
  *
  * The whole input is supplied up front and borrowed, not copied; returned
  * packet pointers alias into it.
@@ -22,7 +26,7 @@
  *
  * SeekHead may name a bounded Cues span for the input owner to admit.
  * What it does not implement: chapters,
- * tags, attachments, subtitle tracks, and encrypted streams. Unrecognised
+ * tags, subtitle rendering, and encrypted streams. Unrecognised
  * codecs retain their raw CodecID so callers can skip their packets.
  *
  * SPDX-License-Identifier: MIT  (RetroArch libretro-common)
@@ -71,6 +75,10 @@
 #define ID_AUDIO           0xE1u
 #define ID_SAMPLINGFREQ    0xB5u
 #define ID_CHANNELS        0x9Fu
+#define ID_ATTACHMENTS     0x1941A469u
+#define ID_ATTACHEDFILE    0x61A7u
+#define ID_FILENAME        0x466Eu
+#define ID_FILEDATA        0x465Cu
 #define ID_CLUSTER         0x1F43B675u
 #define ID_TIMESTAMP       0xE7u
 #define ID_SIMPLEBLOCK     0xA3u
@@ -283,6 +291,7 @@ struct rwebm
 {
    const uint8_t *data;
    size_t         size;
+   size_t         attachments, attachments_end;
    rwebm_track    tracks[RWEBM_MAX_TRACKS];
    int            num_tracks;
    int64_t        timestamp_scale;  /* ns per tick; default 1000000        */
@@ -332,6 +341,40 @@ struct rwebm
    int            pending_reference;
    struct rwebm_language languages[RWEBM_MAX_TRACKS];
 };
+
+static const uint8_t *rwebm_rebase_pointer(const uint8_t *p,
+      const uint8_t *old, const uint8_t *base, size_t size)
+{
+   if (!p || (uintptr_t)p < (uintptr_t)old
+         || (uintptr_t)p - (uintptr_t)old > size) return p;
+   return base + ((uintptr_t)p - (uintptr_t)old);
+}
+
+bool rwebm_set_buffer(rwebm_t *w, const uint8_t *data, size_t size)
+{
+   const uint8_t *old;
+   int i;
+   if (!w || !data || size != w->size) return false;
+   if (w->data == data) return true;
+   old = w->data;
+   w->clusters_begin = rwebm_rebase_pointer(w->clusters_begin, old, data, size);
+   w->seg_body = rwebm_rebase_pointer(w->seg_body, old, data, size);
+   w->segment_end = rwebm_rebase_pointer(w->segment_end, old, data, size);
+   w->avail_end = rwebm_rebase_pointer(w->avail_end, old, data, size);
+   w->cur = rwebm_rebase_pointer(w->cur, old, data, size);
+   w->pending_additions = rwebm_rebase_pointer(w->pending_additions, old, data, size);
+   w->lace_data = rwebm_rebase_pointer(w->lace_data, old, data, size);
+   for (i = 0; i < 256; i++)
+      w->lace_frame_ptr[i] = rwebm_rebase_pointer(w->lace_frame_ptr[i], old, data, size);
+   for (i = 0; i < w->num_tracks; i++)
+   {
+      w->tracks[i].codec_private = rwebm_rebase_pointer(w->tracks[i].codec_private, old, data, size);
+      w->languages[i].text = (const char*)rwebm_rebase_pointer(
+            (const uint8_t*)w->languages[i].text, old, data, size);
+   }
+   w->data = data;
+   return true;
+}
 
 /* Positive TrackNumber selects its positions, including when another
  * track precedes it in the same CuePoint. Zero retains the legacy first
@@ -444,6 +487,7 @@ static enum rwebm_codec codec_from_id(const char *id)
     * either way. */
    if (!strncmp(id, "A_AAC", 5)) return RWEBM_CODEC_AAC;
    if (!strcmp(id, "A_FLAC"))    return RWEBM_CODEC_FLAC;
+   if (!strcmp(id, "A_DTS"))     return RWEBM_CODEC_DTS;
    return RWEBM_CODEC_UNKNOWN;
 }
 
@@ -1143,6 +1187,15 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
          continue;
       }
       if (sz > (uint64_t)(webm->segment_end - body)) return -1;
+      if (selected >= 0 && id == ID_ATTACHMENTS)
+      {
+         /* Keep offsets only. A sparse reader can jump over cover art
+          * and load a requested font later, after the window moves. */
+         webm->attachments = (size_t)(body - webm->data);
+         webm->attachments_end = webm->attachments + (size_t)sz;
+         webm->cur = r.p = body + (size_t)sz;
+         continue;
+      }
       if (selected >= 0 && id == ID_BLOCKGROUP)
       {
          int match = webm_group_selected(webm, body, (size_t)sz, selected);
@@ -1294,6 +1347,8 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
                webm->cur      = body + sz;
                return 1;
             }
+            else if (!frame_len)
+            { r.p = body + sz; continue; }
             else
             {
                /* Laced block: parse the frame count + sizes, stash them,
@@ -1303,9 +1358,10 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
                const uint8_t *fp = frame + 1;
                const uint8_t *fend = frame + frame_len;
                int      k;
-               uint32_t sizes[256];
-               if (nframes > 256)
-               { r.p = body + sz; continue; }
+               /* Built in place: any earlier lace is fully drained or
+                * abandoned by now, and lace_count stays put until this
+                * table has validated. */
+               uint32_t *sizes = webm->lace_frame;
                if (lace_type == 1) /* Xiph */
                {
                   int bad = 0;
@@ -1320,7 +1376,7 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
                   if (bad)
                   { r.p = body + sz; continue; }
                }
-               else if (lace_type == 3) /* EBML */
+               else if (lace_type == 3 && nframes > 1) /* EBML */
                {
                   ebml_reader lr; int lok = 0;
                   uint64_t first;
@@ -1336,17 +1392,16 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
                   {
                      /* signed vint delta; decode as vint then unbias */
                      const uint8_t *sp = lr.p;
-                     uint8_t fb; int len = 1; uint8_t m = 0x80;
                      int64_t bias, val;
                      uint64_t raw;
-                     if (sp >= lr.end) { bad = 1; break; }
-                     fb = *sp;
-                     while (len <= 8 && !(fb & m)) { m >>= 1; len++; }
                      raw  = ebml_read_vint(&lr, 1, &lok);
                      if (!lok) { bad = 1; break; }
-                     bias = (int64_t)((((uint64_t)1) << (7 * len - 1)) - 1);
+                     bias = (int64_t)((((uint64_t)1)
+                           << (7 * (int)(lr.p - sp) - 1)) - 1);
                      val  = prev + ((int64_t)raw - bias);
-                     if (val < 0) { bad = 1; break; }
+                     /* Bounded before the narrowing below can hide it. */
+                     if (val < 0 || (uint64_t)val > (uint64_t)(fend - lr.p))
+                     { bad = 1; break; }
                      sizes[k] = (uint32_t)val;
                      prev = val;
                   }
@@ -1354,41 +1409,31 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
                   { r.p = body + sz; continue; }
                   fp = lr.p;
                }
-               else /* fixed-size (lace_type == 2) */
+               else /* fixed-size, or a lone EBML frame with no size table */
                {
-                  uint32_t each;
-                  if (nframes <= 0 || fend < fp)
-                  { r.p = body + sz; continue; }
-                  each = (uint32_t)((size_t)(fend - fp) / (size_t)nframes);
+                  uint32_t each = (uint32_t)((size_t)(fend - fp)
+                        / (size_t)nframes);
                   for (k = 0; k < nframes; k++)
                      sizes[k] = each;
                }
                /* last frame size = remainder */
                {
-                  uint32_t used = 0;
                   const uint8_t *data_start = fp;
                   const uint8_t *cursor;
                   int j;
                   if (lace_type != 2)
                   {
                      size_t avail = (size_t)(fend - data_start);
-                     for (k = 0; k < nframes - 1; k++) used += sizes[k];
-                     if ((size_t)used > avail)
+                     size_t used  = 0;
+                     /* Every frame must lie within [data_start, fend).
+                      * Compare with what is left: a running total can
+                      * wrap back into range on a 32-bit size_t. */
+                     for (k = 0; k < nframes - 1
+                           && sizes[k] <= avail - used; k++)
+                        used += sizes[k];
+                     if (k < nframes - 1)
                      { r.p = body + sz; continue; }
                      sizes[nframes - 1] = (uint32_t)(avail - used);
-                  }
-                  /* Every frame must lie within [data_start, fend). */
-                  {
-                     size_t total = 0;
-                     int bad = 0;
-                     for (k = 0; k < nframes; k++)
-                     {
-                        total += sizes[k];
-                        if (total > (size_t)(fend - data_start))
-                        { bad = 1; break; }
-                     }
-                     if (bad)
-                     { r.p = body + sz; continue; }
                   }
                   cursor = data_start;
                   webm->lace_count = nframes;
@@ -1413,7 +1458,6 @@ static int rwebm_read_packet_filtered(rwebm_t *webm, rwebm_packet *pkt,
                            &webm->lace_keyframe) : 0;
                   for (j = 0; j < nframes; j++)
                   {
-                     webm->lace_frame[j]     = sizes[j];
                      webm->lace_frame_ptr[j] = cursor;
                      cursor += sizes[j];
                   }
@@ -1460,6 +1504,60 @@ int rwebm_read_packet_track(rwebm_t *webm, int track, rwebm_packet *pkt)
    if (!webm || track < 0 || track >= webm->num_tracks)
       return -1;
    return rwebm_read_packet_filtered(webm, pkt, track);
+}
+
+static int webm_attachment_header(rwebm_peek_t peek, void *user,
+      size_t *at, size_t limit, uint32_t *id, size_t *end)
+{
+   uint8_t bytes[12];
+   ebml_reader r;
+   uint64_t size;
+   size_t n = limit - *at;
+   int ok;
+   if (n > sizeof(bytes)) n = sizeof(bytes);
+   if (!n || !peek(user, *at, bytes, n)) return 0;
+   r.p = bytes;
+   r.end = bytes + n;
+   *id = ebml_read_id(&r);
+   size = ebml_read_vint(&r, 1, &ok);
+   *at += (size_t)(r.p - bytes);
+   if (!*id || !ok || size > limit - *at) return 0;
+   *end = *at + (size_t)size;
+   return 1;
+}
+
+int rwebm_next_attachment(const rwebm_t *w, size_t *cursor,
+      rwebm_peek_t peek, void *user, rwebm_attachment_t *out)
+{
+   size_t at, end, next;
+   unsigned fields = 0;
+   uint32_t id;
+   if (!w || !cursor || !peek || !out) return -1;
+   at = *cursor ? *cursor : w->attachments;
+   if (at >= w->attachments_end) return 0;
+   if (at < w->attachments || !webm_attachment_header(peek, user,
+            &at, w->attachments_end, &id, &end)) return -1;
+   *cursor = end;
+   if (id != ID_ATTACHEDFILE) return RWEBM_READ_YIELD;
+   out->name[0] = 0;
+   out->size = out->offset = 0;
+   while (at < end)
+   {
+      if (++fields > 64 || !webm_attachment_header(peek, user,
+               &at, end, &id, &next)) return RWEBM_READ_YIELD;
+      if (id == ID_FILENAME && next - at < sizeof(out->name))
+      {
+         if (!peek(user, at, out->name, next - at)) return -1;
+         out->name[next - at] = 0;
+      }
+      else if (id == ID_FILEDATA)
+      {
+         out->offset = at;
+         out->size = next - at;
+      }
+      at = next;
+   }
+   return out->name[0] && out->size ? 1 : RWEBM_READ_YIELD;
 }
 
 /* SeekHead positions are relative to Segment data, not the file header. */
@@ -1523,7 +1621,7 @@ int rwebm_load_cues(rwebm_t *w, const uint8_t *data, size_t available,
    int ok;
    if (needed)
       *needed = 12;
-   if (!w || !data || !needed || track <= 0
+   if (!w || !data || !needed || track < 0
          || w->cues_at > w->size || available > w->size - w->cues_at)
       return -1;
    if (available < 12)
@@ -1652,6 +1750,11 @@ rwebm_t *rwebm_open_memory_avail(const uint8_t *data, size_t size,
                   w->duration_ticks = be_float(ibody, (size_t)isz);
                ir.p = ibody + isz;
             }
+         }
+         else if (eid == ID_ATTACHMENTS)
+         {
+            w->attachments = (size_t)(ebody - data);
+            w->attachments_end = w->attachments + (size_t)esz;
          }
          else if (eid == ID_TRACKS)
          {

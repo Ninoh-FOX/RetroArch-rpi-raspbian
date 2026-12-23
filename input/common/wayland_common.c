@@ -23,6 +23,7 @@
 
 #include <fcntl.h>
 #include <errno.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <poll.h>
 #include <unistd.h>
@@ -34,6 +35,12 @@
 #endif
 
 #include "wayland_common.h"
+
+#if defined(HAVE_CLIPBOARD_PNG_WRITE) && defined(HAVE_THREADS)
+#include <retro_atomic.h>
+#include <rthreads/rthreads.h>
+#include <pthread.h>
+#endif
 
 #include "../input_keymaps.h"
 #include "wayland_cursor.h"
@@ -92,7 +99,12 @@ static void wl_keyboard_handle_enter(void* data,
       struct wl_array* keys)
 {
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   /* Any of RetroArch's surfaces: focus going from the main window to
+    * a secondary screen's keeps RetroArch focused */
    wl->input.keyboard_focus   = true;
+#ifdef HAVE_VIDEO_WINDOWS
+   wl_video_window_keyboard(wl, surface, true);
+#endif
 }
 
 static void wl_keyboard_handle_leave(void *data,
@@ -105,6 +117,9 @@ static void wl_keyboard_handle_leave(void *data,
 
    /* Release all keys */
    memset(wl->input.key_state, 0, sizeof(wl->input.key_state));
+#ifdef HAVE_VIDEO_WINDOWS
+   wl_video_window_keyboard(wl, surface, false);
+#endif
 }
 
 #ifndef WEBOS
@@ -118,6 +133,7 @@ static void wl_keyboard_handle_key(void *data,
    int value                  = 1;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
    uint32_t keysym            = key;
+   wl->clipboard_serial = serial;
 
    wl_input_event_seen(wl);
 
@@ -237,6 +253,47 @@ void gfx_ctx_wl_show_mouse(void *data, bool state)
    wl->cursor.visible = state;
 }
 
+/* With a screen's window open, a surface that is neither the main
+ * window's nor a screen's (a libdecor title bar) would bring its place,
+ * wheel and touches to the menu: only relative motion is taken there.
+ * A NULL surface (one libwayland no longer knows) is neither. */
+static bool wl_takes_pointer(gfx_ctx_wayland_data_t *wl,
+      struct wl_surface *surface)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   unsigned generation;
+   uint32_t pos;
+   return surface && (!wl_video_windows_not_main(wl, surface)
+         || wl_video_window_point(wl, surface, 0, 0, &generation, &pos));
+#else
+   return true;
+#endif
+}
+
+/* The place @sx,@sy on @surface: in the main window, or in the screen's
+ * own window the surface is, which @window and @generation then name */
+static uint32_t wl_pointer_place(gfx_ctx_wayland_data_t *wl,
+      struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy,
+      unsigned *window, unsigned *generation)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   uint32_t pos;
+   if ((*window = wl_video_window_point(wl, surface, sx, sy, generation,
+               &pos)))
+      return pos;
+#else
+   *window     = 0;
+   *generation = 0;
+#endif
+   return VIDEO_POS_PACK(
+         wl->fractional_scale
+         ? (int)FRACTIONAL_SCALE_MULT(wl_fixed_to_int(sx), wl->fractional_scale_num)
+         : wl_fixed_to_int(sx * (wl_fixed_t)wl->buffer_scale),
+         wl->fractional_scale
+         ? (int)FRACTIONAL_SCALE_MULT(wl_fixed_to_int(sy), wl->fractional_scale_num)
+         : wl_fixed_to_int(sy * (wl_fixed_t)wl->buffer_scale));
+}
+
 static void wl_pointer_handle_enter(void *data,
       struct wl_pointer *pointer,
       uint32_t serial,
@@ -247,14 +304,13 @@ static void wl_pointer_handle_enter(void *data,
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
 
    wl->input.mouse.surface    = surface;
-   wl->input.mouse.last_pos   = VIDEO_POS_PACK(
-         wl->fractional_scale
-         ? (int)FRACTIONAL_SCALE_MULT(wl_fixed_to_int(sx), wl->fractional_scale_num)
-         : wl_fixed_to_int(sx * (wl_fixed_t)wl->buffer_scale),
-         wl->fractional_scale
-         ? (int)FRACTIONAL_SCALE_MULT(wl_fixed_to_int(sy), wl->fractional_scale_num)
-         : wl_fixed_to_int(sy * (wl_fixed_t)wl->buffer_scale));
-   wl->input.mouse.pos        = wl->input.mouse.last_pos;
+   wl->input.mouse.gated      = !wl_takes_pointer(wl, surface);
+   if (!wl->input.mouse.gated)
+   {
+      wl->input.mouse.last_pos   = wl_pointer_place(wl, surface, sx, sy,
+            &wl->input.mouse.window, &wl->input.mouse.generation);
+      wl->input.mouse.pos        = wl->input.mouse.last_pos;
+   }
    wl->input.mouse.focus      = true;
    wl->cursor.serial          = serial;
 
@@ -268,6 +324,7 @@ static void wl_pointer_handle_leave(void *data,
 {
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
    wl->input.mouse.focus      = false;
+   wl->input.mouse.gated      = false;
    wl->input.mouse.left       = false;
    wl->input.mouse.right      = false;
    wl->input.mouse.middle     = false;
@@ -275,7 +332,11 @@ static void wl_pointer_handle_leave(void *data,
    wl->input.mouse.extra      = false;
 
    if (wl->input.mouse.surface == surface)
-      wl->input.mouse.surface = NULL;
+   {
+      wl->input.mouse.surface    = NULL;
+      wl->input.mouse.window     = 0;
+      wl->input.mouse.generation = 0;
+   }
 }
 
 static void wl_pointer_handle_motion(void *data,
@@ -284,15 +345,23 @@ static void wl_pointer_handle_motion(void *data,
       wl_fixed_t sx,
       wl_fixed_t sy)
 {
+   unsigned window, generation;
+   uint32_t pos;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
    wl_input_event_seen(wl);
-   wl->input.mouse.pos = VIDEO_POS_PACK(
-         wl->fractional_scale
-         ? (int)FRACTIONAL_SCALE_MULT(wl_fixed_to_int(sx), wl->fractional_scale_num)
-         : wl_fixed_to_int((wl_fixed_t)wl->buffer_scale * sx),
-         wl->fractional_scale
-         ? (int)FRACTIONAL_SCALE_MULT(wl_fixed_to_int(sy), wl->fractional_scale_num)
-         : wl_fixed_to_int((wl_fixed_t)wl->buffer_scale * sy));
+   if (wl->input.mouse.gated)
+      return;
+   pos = wl_pointer_place(wl, wl->input.mouse.surface, sx, sy,
+         &window, &generation);
+   /* the screen's window it is over has gone: nothing more is its */
+   if (wl->input.mouse.window && !window)
+   {
+      wl->input.mouse.gated = true;
+      return;
+   }
+   wl->input.mouse.pos        = pos;
+   wl->input.mouse.window     = window;
+   wl->input.mouse.generation = generation;
 }
 
 static void wl_pointer_handle_button(void *data,
@@ -303,10 +372,13 @@ static void wl_pointer_handle_button(void *data,
       uint32_t state)
 {
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wl->clipboard_serial = serial;
 
    wl_input_event_seen(wl);
 
-   if (wl->input.mouse.surface != wl->surface)
+   if (     wl->input.mouse.gated
+         || (     wl->input.mouse.surface != wl->surface
+               && !wl->input.mouse.window))
       return;
 
    if (state == WL_POINTER_BUTTON_STATE_PRESSED)
@@ -316,7 +388,8 @@ static void wl_pointer_handle_button(void *data,
          case BTN_LEFT:
             wl->input.mouse.left = true;
 
-            if (BIT_GET(wl->input.key_state, KEY_LEFTALT))
+            if (     BIT_GET(wl->input.key_state, KEY_LEFTALT)
+                  && !wl->input.mouse.window)
             {
 #ifdef HAVE_LIBDECOR_H
                if (wl->libdecor)
@@ -368,6 +441,17 @@ static void wl_pointer_handle_button(void *data,
 static void wl_pointer_scroll(gfx_ctx_wayland_data_t *wl,
       uint32_t axis, int direction)
 {
+#ifdef HAVE_VIDEO_WINDOWS
+   unsigned generation;
+   uint32_t pos;
+   /* nor a gone window's */
+   if (     wl->input.mouse.window
+         && !wl_video_window_point(wl, wl->input.mouse.surface, 0, 0,
+            &generation, &pos))
+      wl->input.mouse.gated = true;
+#endif
+   if (wl->input.mouse.gated)
+      return;
    switch (axis)
    {
       case WL_POINTER_AXIS_VERTICAL_SCROLL:
@@ -504,63 +588,24 @@ static void wl_touch_handle_down(void *data,
       wl_fixed_t x,
       wl_fixed_t y)
 {
-   int i;
+   touch_pos_t *t;
+   uint32_t pos;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wl->clipboard_serial = serial;
 
-   if (wl->num_active_touches < MAX_TOUCHES)
-   {
-      for (i = 0; i < MAX_TOUCHES; i++)
-      {
-         /* Use next empty slot */
-         if (!wl->active_touch_positions[i].active)
-         {
-            wl->active_touch_positions[wl->num_active_touches].active = true;
-            wl->active_touch_positions[wl->num_active_touches].id     = id;
-            wl->active_touch_positions[wl->num_active_touches].x      = wl->fractional_scale ?
-               FRACTIONAL_SCALE_MULT(wl_fixed_to_int(x), wl->fractional_scale_num) :
-               (unsigned) wl_fixed_to_int(x * (wl_fixed_t)wl->buffer_scale);
-            wl->active_touch_positions[wl->num_active_touches].y      = wl->fractional_scale ?
-               FRACTIONAL_SCALE_MULT(wl_fixed_to_int(y), wl->fractional_scale_num) :
-               (unsigned) wl_fixed_to_int(y * (wl_fixed_t)wl->buffer_scale);
-            wl->num_active_touches++;
-            break;
-         }
-      }
-   }
-}
-
-static void wl_reorder_touches(gfx_ctx_wayland_data_t *wl)
-{
-   int i, j;
-   if (wl->num_active_touches == 0)
+   /* Active contacts occupy the first num_active_touches slots in
+    * press order. A release closes its gap before the next event. */
+   if (wl->num_active_touches >= MAX_TOUCHES || !wl_takes_pointer(wl, surface))
       return;
 
-   for (i = 0; i < MAX_TOUCHES; i++)
-   {
-      if (!wl->active_touch_positions[i].active)
-      {
-         for (j=i+1; j<MAX_TOUCHES; j++)
-         {
-            if (wl->active_touch_positions[j].active)
-            {
-               wl->active_touch_positions[i].active =
-                  wl->active_touch_positions[j].active;
-               wl->active_touch_positions[i].id     =
-                  wl->active_touch_positions[j].id;
-               wl->active_touch_positions[i].x      = wl->active_touch_positions[j].x;
-               wl->active_touch_positions[i].y      = wl->active_touch_positions[j].y;
-               wl->active_touch_positions[j].active = false;
-               wl->active_touch_positions[j].id     = -1;
-               wl->active_touch_positions[j].x      = (unsigned) 0;
-               wl->active_touch_positions[j].y      = (unsigned) 0;
-               break;
-            }
-
-            if (j == MAX_TOUCHES)
-               return;
-         }
-      }
-   }
+   t          = &wl->active_touch_positions[wl->num_active_touches];
+   pos        = wl_pointer_place(wl, surface, x, y, &t->window, &t->generation);
+   t->active  = true;
+   t->id      = id;
+   t->surface = t->window ? surface : NULL;
+   t->x       = (unsigned)VIDEO_POS_X(pos);
+   t->y       = (unsigned)VIDEO_POS_Y(pos);
+   wl->num_active_touches++;
 }
 
 static void wl_touch_handle_up(void *data,
@@ -572,19 +617,20 @@ static void wl_touch_handle_up(void *data,
    int i;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
 
-   for (i = 0; i < MAX_TOUCHES; i++)
+   for (i = 0; i < wl->num_active_touches; i++)
    {
-      if (     wl->active_touch_positions[i].active
-            && wl->active_touch_positions[i].id == id)
-      {
-         wl->active_touch_positions[i].active = false;
-         wl->active_touch_positions[i].id     = -1;
-         wl->active_touch_positions[i].x      = (unsigned)0;
-         wl->active_touch_positions[i].y      = (unsigned)0;
-         wl->num_active_touches--;
-      }
+      touch_pos_t *t = &wl->active_touch_positions[i];
+      if (t->id != id)
+         continue;
+
+      wl->num_active_touches--;
+      if (i < wl->num_active_touches)
+         memmove(t, t + 1, (wl->num_active_touches - i) * sizeof(*t));
+      t     = &wl->active_touch_positions[wl->num_active_touches];
+      memset(t, 0, sizeof(*t));
+      t->id = -1;
+      break;
    }
-   wl_reorder_touches(wl);
 }
 
 static void wl_touch_handle_motion(void *data,
@@ -597,19 +643,37 @@ static void wl_touch_handle_motion(void *data,
    int i;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
 
-   for (i = 0; i < MAX_TOUCHES; i++)
+   for (i = 0; i < wl->num_active_touches; i++)
    {
-      if (  wl->active_touch_positions[i].active &&
-            wl->active_touch_positions[i].id == id)
+      if (wl->active_touch_positions[i].id == id)
       {
-         wl->active_touch_positions[i].x = wl->fractional_scale ?
-            FRACTIONAL_SCALE_MULT(wl_fixed_to_int(x), wl->fractional_scale_num) :
-            (unsigned) wl_fixed_to_int(x * (wl_fixed_t)wl->buffer_scale);
-         wl->active_touch_positions[i].y = wl->fractional_scale ?
-            FRACTIONAL_SCALE_MULT(wl_fixed_to_int(y), wl->fractional_scale_num) :
-            (unsigned) wl_fixed_to_int(y * (wl_fixed_t)wl->buffer_scale);
+         unsigned window, generation;
+         touch_pos_t *t = &wl->active_touch_positions[i];
+         uint32_t pos   = wl_pointer_place(wl, t->surface, x, y,
+               &window, &generation);
+         /* its window gone: it stays out of the main window */
+         if (t->surface && !window)
+            return;
+         t->window     = window;
+         t->generation = generation;
+         t->x          = (unsigned)VIDEO_POS_X(pos);
+         t->y          = (unsigned)VIDEO_POS_Y(pos);
+         break;
       }
    }
+}
+
+/* A locked motion in surface units (24.8 fixed point) as whole buffer
+ * pixels at a scale of num/FRACTIONAL_SCALE_V1_DEN, worked in integers
+ * so the scale is exact; what is left over stays in *rem, in
+ * 1/(256 * FRACTIONAL_SCALE_V1_DEN) of a pixel, so slow movement adds
+ * up. Both truncate toward zero, so the remainder keeps the motion's
+ * sign and stays smaller than a pixel. */
+static int wl_locked_motion_step(int *rem, wl_fixed_t delta, int num)
+{
+   int v = (int)delta * num + *rem;
+   *rem  = v % (256 * FRACTIONAL_SCALE_V1_DEN);
+   return  v / (256 * FRACTIONAL_SCALE_V1_DEN);
 }
 
 static void handle_relative_motion(void *data,
@@ -622,14 +686,28 @@ static void handle_relative_motion(void *data,
 
    wl_input_event_seen(wl);
    /* added up: several of these come between two polls, and the poll
-    * takes the total */
-   VIDEO_POS_ADD(wl->input.mouse.delta,
-         wl_fixed_to_int(dx_unaccel), wl_fixed_to_int(dy_unaccel));
+    * takes the total. Whole pixels only, as wl_fixed_to_int() gives
+    * them; the fraction stays in delta_rem for the next event, so slow
+    * movement still reaches the core instead of truncating to 0 */
+   {
+      int rx = (int)dx_unaccel + VIDEO_POS_X(wl->input.mouse.delta_rem);
+      int ry = (int)dy_unaccel + VIDEO_POS_Y(wl->input.mouse.delta_rem);
+      wl->input.mouse.delta_rem = VIDEO_POS_PACK(rx % 256, ry % 256);
+      VIDEO_POS_ADD(wl->input.mouse.delta, rx / 256, ry / 256);
+   }
 
    if (wl->locked_pointer)
    {
-      VIDEO_POS_ADD(wl->input.mouse.pos,
-            wl_fixed_to_int(dx_unaccel), wl_fixed_to_int(dy_unaccel));
+      /* Deltas are in surface units, the position in buffer pixels */
+      int num = wl->fractional_scale
+         ? (int)wl->fractional_scale_num
+         : (int)wl->buffer_scale * FRACTIONAL_SCALE_V1_DEN;
+      int rx  = VIDEO_POS_X(wl->input.mouse.locked_rem);
+      int ry  = VIDEO_POS_Y(wl->input.mouse.locked_rem);
+      int ix  = wl_locked_motion_step(&rx, dx_unaccel, num);
+      int iy  = wl_locked_motion_step(&ry, dy_unaccel, num);
+      wl->input.mouse.locked_rem = VIDEO_POS_PACK(rx, ry);
+      VIDEO_POS_ADD(wl->input.mouse.pos, ix, iy);
    }
 }
 
@@ -643,20 +721,14 @@ static void wl_touch_handle_frame(void *data, struct wl_touch *wl_touch) { }
 
 static void wl_touch_handle_cancel(void *data, struct wl_touch *wl_touch)
 {
-   /* If i understand the spec correctly we have to reset all touches here
-    * since they were not meant for us anyway */
-   int i;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
 
-   for (i = 0; i < MAX_TOUCHES; i++)
+   while (wl->num_active_touches > 0)
    {
-      wl->active_touch_positions[i].active = false;
-      wl->active_touch_positions[i].id     = -1;
-      wl->active_touch_positions[i].x      = (unsigned) 0;
-      wl->active_touch_positions[i].y      = (unsigned) 0;
+      touch_pos_t *t = &wl->active_touch_positions[--wl->num_active_touches];
+      memset(t, 0, sizeof(*t));
+      t->id = -1;
    }
-
-   wl->num_active_touches = 0;
 }
 
 static void wl_seat_handle_capabilities(void *data,
@@ -748,6 +820,8 @@ static output_info_t *wl_window_output;
 static void wl_report_window_output(gfx_ctx_wayland_data_t *wl)
 {
    wl_window_output = wl->current_output;
+   gfx_ctx_wl_window_connector_set(
+         wl->current_output ? wl->current_output->connector : 0);
    video_driver_set_window_refresh_rate(
          (wl->current_output && wl->current_output->refresh_rate > 0)
          ? (float)wl->current_output->refresh_rate / 1000.0f
@@ -772,6 +846,9 @@ static bool wl_update_scale(gfx_ctx_wayland_data_t *wl)
    if (new_output && wl->current_output != new_output)
    {
       wl->current_output       = new_output;
+#ifdef HAVE_VIDEO_WINDOWS
+      wl->video_monitors_own_dirty = true;
+#endif
       /* The compositor's own choice wins once it has made one. */
       wl->pending_buffer_scale = wl->preferred_buffer_scale
             ? wl->preferred_buffer_scale : new_output->scale;
@@ -900,6 +977,8 @@ static void wl_output_handle_geometry(void *data,
       int transform)
 {
    output_info_t *oi   = (output_info_t*)data;
+   /* 90 and 270, flipped or not, are the odd transforms */
+   oi->rotated         = (transform & 1) != 0;
    /* Sent again whenever the output changes */
    free(oi->make);
    free(oi->model);
@@ -922,11 +1001,31 @@ static void wl_output_handle_mode(void *data,
       video_driver_set_window_refresh_rate((float)refresh / 1000.0f);
 }
 
-static void wl_output_handle_done(void *data, struct wl_output *output) { }
+static void wl_output_handle_done(void *data, struct wl_output *output)
+{
+#ifdef HAVE_VIDEO_WINDOWS
+   output_info_t *oi = (output_info_t*)data;
+   if (oi->wl)
+      oi->wl->video_monitors_dirty = true;
+   wl_video_windows_unsettled();
+   /* Its scale may have changed under a secondary screen's window */
+   wl_video_windows_rescale();
+#endif
+}
 
 #ifdef WL_OUTPUT_NAME_SINCE_VERSION
 static void wl_output_handle_name(void *data,
-      struct wl_output *output, const char *name) { }
+      struct wl_output *output, const char *name)
+{
+   output_info_t *oi = (output_info_t*)data;
+   oi->connector     = gfx_ctx_wl_connector_code(name);
+   if (oi == wl_window_output)
+      gfx_ctx_wl_window_connector_set(oi->connector);
+#ifdef HAVE_VIDEO_WINDOWS
+   free(oi->name);
+   oi->name          = strdup(name);
+#endif
+}
 
 static void wl_output_handle_description(void *data,
       struct wl_output *output, const char *description) { }
@@ -940,6 +1039,204 @@ static void wl_output_handle_scale(void *data,
    oi->scale         = factor;
 }
 
+static gfx_ctx_wayland_data_t *clipboard_wl;
+
+bool wayland_clipboard_active(void)
+{
+   return clipboard_wl != NULL;
+}
+
+static void wayland_clipboard_clear_offer(gfx_ctx_wayland_data_t *wl)
+{
+   if (wl->clipboard_offer)
+   {
+      wl_data_offer_destroy(wl->clipboard_offer->offer);
+      free(wl->clipboard_offer);
+      wl->clipboard_offer = NULL;
+   }
+}
+
+static void clipboard_cancel(void *data, struct wl_data_source *source)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wl_data_source_destroy(source);
+   wl->clipboard_source = NULL;
+   wl->clipboard_release(wl->clipboard_owner);
+   wl->clipboard_release = NULL;
+   wl->clipboard_owner = NULL;
+   wl->clipboard_text = NULL;
+}
+
+void wayland_clipboard_destroy(gfx_ctx_wayland_data_t *wl)
+{
+   if (clipboard_wl == wl)
+      clipboard_wl = NULL;
+   wayland_clipboard_clear_offer(wl);
+   if (wl->clipboard_source)
+      clipboard_cancel(wl, wl->clipboard_source);
+}
+
+static void clipboard_target(void *data, struct wl_data_source *source,
+      const char *mime) { }
+
+#if defined(HAVE_CLIPBOARD_PNG_WRITE) && defined(HAVE_THREADS)
+struct clipboard_png
+{
+   retro_atomic_int_t refs;
+   uint8_t *data;
+   size_t size;
+};
+
+struct clipboard_png_send
+{
+   struct clipboard_png *png;
+   int fd;
+};
+
+static void clipboard_png_release(void *owner)
+{
+   struct clipboard_png *png = (struct clipboard_png*)owner;
+   if (retro_atomic_fetch_sub_int(&png->refs, 1) == 1)
+   {
+      free(png->data);
+      free(png);
+   }
+}
+
+/* A recipient may read slowly or disappear. Keep the selection alive
+ * for this send and leave the display thread free to dispatch events. */
+static void clipboard_png_write(void *userdata)
+{
+   struct clipboard_png_send *send = (struct clipboard_png_send*)userdata;
+   struct pollfd out = {send->fd, POLLOUT, 0};
+   size_t pos = 0;
+   sigset_t mask;
+   sigemptyset(&mask);
+   sigaddset(&mask, SIGPIPE);
+   if (pthread_sigmask(SIG_BLOCK, &mask, NULL) == 0)
+      while (pos < send->png->size)
+      {
+         ssize_t n = write(out.fd, send->png->data + pos, send->png->size - pos);
+         if (n > 0)
+            pos += n;
+         else if (n < 0 && errno == EINTR)
+            continue;
+         else if (!(n < 0 && errno == EAGAIN && poll(&out, 1, 5000) > 0))
+            break;
+      }
+   close(out.fd);
+   clipboard_png_release(send->png);
+   free(send);
+}
+#endif
+
+static void clipboard_send(void *data, struct wl_data_source *source,
+      const char *mime, int32_t fd)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   sigset_t mask, oldmask, pending;
+   struct timespec zero = {0, 0};
+   int flags = fcntl(fd, F_GETFL);
+#if defined(HAVE_CLIPBOARD_PNG_WRITE) && defined(HAVE_THREADS)
+   if (!wl->clipboard_text)
+   {
+      struct clipboard_png *png = (struct clipboard_png*)wl->clipboard_owner;
+      if (png && retro_atomic_load_relaxed_int(&png->refs) <= 8
+            && !strcmp(mime, "image/png") && flags >= 0
+            && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0)
+      {
+         struct clipboard_png_send *send = (struct clipboard_png_send*)malloc(sizeof(*send));
+         if (send)
+         {
+            sthread_t *thread;
+            send->fd = fd;
+            send->png = png;
+            retro_atomic_inc_int(&png->refs);
+            thread = sthread_create(clipboard_png_write, send);
+            if (thread)
+            {
+               sthread_detach(thread);
+               return;
+            }
+            clipboard_png_release(png);
+            free(send);
+         }
+      }
+      close(fd);
+      return;
+   }
+#endif
+   /* Menu text fits in a single atomic pipe write. Never stall the display
+    * thread or terminate the process if the receiver closes early. */
+   sigemptyset(&mask);
+   sigaddset(&mask, SIGPIPE);
+   if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 &&
+         sigprocmask(SIG_BLOCK, &mask, &oldmask) == 0)
+   {
+      ssize_t n;
+      sigpending(&pending);
+      do
+         n = write(fd, wl->clipboard_text, strlen(wl->clipboard_text));
+      while (n < 0 && errno == EINTR);
+      if (n < 0 && errno == EPIPE && !sigismember(&pending, SIGPIPE))
+         sigtimedwait(&mask, NULL, &zero);
+      sigprocmask(SIG_SETMASK, &oldmask, NULL);
+   }
+   close(fd);
+}
+
+static const struct wl_data_source_listener clipboard_listener = {
+   clipboard_target, clipboard_send, clipboard_cancel
+};
+
+static bool wayland_clipboard_offer_data(const char *text, void *owner, frontend_clipboard_release_t release)
+{
+   gfx_ctx_wayland_data_t *wl = clipboard_wl;
+   struct wl_data_source *source;
+   if (!wl || !wl->clipboard_serial)
+      return false;
+   source = wl_data_device_manager_create_data_source(wl->data_device_manager);
+   if (!source)
+      return false;
+   wl_data_source_add_listener(source, &clipboard_listener, wl);
+   if (text)
+   {
+      wl_data_source_offer(source, TEXT_MIME);
+      wl_data_source_offer(source, "text/plain");
+   }
+   else
+      wl_data_source_offer(source, "image/png");
+   wl_data_device_set_selection(wl->data_device, source, wl->clipboard_serial);
+   if (wl->clipboard_source)
+      clipboard_cancel(wl, wl->clipboard_source);
+   wl->clipboard_source = source;
+   wl->clipboard_owner = owner;
+   wl->clipboard_release = release;
+   wl->clipboard_text = text;
+   return true;
+}
+
+bool wayland_clipboard_offer(const char *text, void *owner, frontend_clipboard_release_t release)
+{
+   return text && strlen(text) <= PIPE_BUF && wayland_clipboard_offer_data(text, owner, release);
+}
+
+#if defined(HAVE_CLIPBOARD_PNG_WRITE) && defined(HAVE_THREADS)
+bool wayland_clipboard_offer_png(uint8_t *data, size_t size)
+{
+   struct clipboard_png *png = (struct clipboard_png*)malloc(sizeof(*png));
+   if (!png)
+      return false;
+   png->data = data;
+   png->size = size;
+   retro_atomic_int_init(&png->refs, 1);
+   if (wayland_clipboard_offer_data(NULL, png, clipboard_png_release))
+      return true;
+   free(png);
+   return false;
+}
+#endif
+
 static bool wl_setup_data_device(gfx_ctx_wayland_data_t *wl)
 {
    if (!wl->data_device && wl->data_device_manager && wl->seat)
@@ -948,12 +1245,71 @@ static bool wl_setup_data_device(gfx_ctx_wayland_data_t *wl)
             wl->data_device_manager, wl->seat);
       if (wl->data_device)
       {
+         clipboard_wl = wl;
          wl_data_device_add_listener(wl->data_device,
                &data_device_listener, wl);
          return true;
       }
    }
    return false;
+}
+
+/* xdg_output: logical size in surface-local coordinates (optional protocol). */
+static void xdg_output_handle_logical_position(void *data,
+      struct zxdg_output_v1 *xdg_output, int32_t x, int32_t y)
+{
+   (void)data; (void)xdg_output; (void)x; (void)y;
+}
+
+static void xdg_output_handle_logical_size(void *data,
+      struct zxdg_output_v1 *xdg_output, int32_t width, int32_t height)
+{
+   output_info_t *oi = (output_info_t*)data;
+   (void)xdg_output;
+   if (width > 0 && height > 0)
+      oi->logical_dims = VIDEO_SCALE_PACK((unsigned)width, (unsigned)height);
+}
+
+static void xdg_output_handle_done(void *data, struct zxdg_output_v1 *xdg_output)
+{
+   (void)data; (void)xdg_output;
+}
+
+static void xdg_output_handle_name(void *data,
+      struct zxdg_output_v1 *xdg_output, const char *name)
+{
+   (void)data; (void)xdg_output; (void)name;
+}
+
+static void xdg_output_handle_description(void *data,
+      struct zxdg_output_v1 *xdg_output, const char *description)
+{
+   (void)data; (void)xdg_output; (void)description;
+}
+
+static const struct zxdg_output_v1_listener xdg_output_listener = {
+   xdg_output_handle_logical_position,
+   xdg_output_handle_logical_size,
+   xdg_output_handle_done,
+   xdg_output_handle_name,
+   xdg_output_handle_description,
+};
+
+static void wl_setup_xdg_output(gfx_ctx_wayland_data_t *wl, output_info_t *oi)
+{
+   if (!wl->xdg_output_manager || oi->xdg_output)
+      return;
+   oi->xdg_output = zxdg_output_manager_v1_get_xdg_output(
+         wl->xdg_output_manager, oi->output);
+   if (oi->xdg_output)
+      zxdg_output_v1_add_listener(oi->xdg_output, &xdg_output_listener, oi);
+}
+
+static void wl_setup_xdg_outputs(gfx_ctx_wayland_data_t *wl)
+{
+   display_output_t *od;
+   wl_list_for_each(od, &wl->all_outputs, link)
+      wl_setup_xdg_output(wl, od->output);
 }
 
 /* Registry callbacks. */
@@ -1001,13 +1357,24 @@ static void wl_registry_handle_global(void *data, struct wl_registry *reg,
       {
          od->output    = oi;
          oi->global_id = id;
+#ifdef HAVE_VIDEO_WINDOWS
+         oi->wl        = wl;
+#endif
          oi->output    = (struct wl_output*)wl_registry_bind(reg,
                id, &wl_output_interface, MIN(version, MIN(
                   WL_OUTPUT_VERSION_MAX,
                   (uint32_t)wl_output_interface.version)));
          wl_output_add_listener(oi->output, &output_listener, oi);
          wl_list_insert(&wl->all_outputs, &od->link);
+         wl_setup_xdg_output(wl, oi);
       }
+   }
+   else if (string_is_equal(interface, zxdg_output_manager_v1_interface.name) && found++)
+   {
+      wl->xdg_output_manager = (struct zxdg_output_manager_v1*)
+         wl_registry_bind(reg, id, &zxdg_output_manager_v1_interface, MIN(version, 1));
+      wl->xdg_output_manager_id = id;
+      wl_setup_xdg_outputs(wl);
    }
    else if (string_is_equal(interface, xdg_wm_base_interface.name) && found++)
       wl->xdg_shell = (struct xdg_wm_base*)
@@ -1094,6 +1461,23 @@ static void wl_registry_handle_global_remove(void *data,
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
    bool surface_output_removed = false;
 
+   if (id == wl->xdg_output_manager_id && wl->xdg_output_manager)
+   {
+      wl_list_for_each(od, &wl->all_outputs, link)
+      {
+         if (od->output->xdg_output)
+         {
+            zxdg_output_v1_destroy(od->output->xdg_output);
+            od->output->xdg_output = NULL;
+         }
+         /* Nothing updates it any more */
+         od->output->logical_dims = 0;
+      }
+      zxdg_output_manager_v1_destroy(wl->xdg_output_manager);
+      wl->xdg_output_manager = NULL;
+      wl->xdg_output_manager_id = 0;
+   }
+
    wl_list_for_each_safe(od, tmp, &wl->all_outputs, link)
    {
       if (od->output->global_id == id)
@@ -1115,10 +1499,17 @@ static void wl_registry_handle_global_remove(void *data,
           * to go back; freeing only the output_info_t leaks it on
           * every hotplug.  The teardown in
           * gfx/common/wayland_common.c does destroy it. */
+         if (od->output->xdg_output)
+            zxdg_output_v1_destroy(od->output->xdg_output);
          if (od->output->output)
             wayland_output_release(od->output->output);
          free(od->output->make);
          free(od->output->model);
+#ifdef HAVE_VIDEO_WINDOWS
+         free(od->output->name);
+         wl->video_monitors_dirty = true;
+         wl_video_windows_unsettled();
+#endif
          free(od->output);
          free(od);
          break;
@@ -1148,76 +1539,64 @@ static int wl_ioready(int fd, int flags, int timeoutMS)
    return result;
 }
 
-static ssize_t wl_read_pipe(int fd, void** buffer, size_t* total_length,
-      bool null_terminate)
+/* Reads the pipe to its end straight into one allocation, grown by
+ * doubling, so the bytes land where the caller gets them; a stall,
+ * an error or a failed growth ends it with what has arrived. Returns
+ * NULL with *len 0 when nothing did. */
+static void *wl_read_pipe_all(int fd, size_t *len, bool null_terminate, bool require_eof)
 {
-   char temp[PIPE_BUF];
-   void* output_buffer = NULL;
-   size_t _len         = 0;
-   ssize_t bytes_read  = 0;
-   size_t pos          = 0;
-   int ready           = wl_ioready(fd, IOR_READ, PIPE_MS_TIMEOUT);
+   char  *buf = NULL;
+   size_t cap = 0;
+   size_t pos = 0;
+   bool eof = false;
 
-   if (ready == 0)     /* Pipe timeout? */
-      bytes_read = -1;
-   else if (ready < 0) /* Pipe select error? */
-      bytes_read = -1;
-   else
+   for (;;)
    {
-      if ((bytes_read = read(fd, temp, sizeof(temp))) > 0)
+      ssize_t got;
+      /* A whole pipe's worth of room, and one byte for the end */
+      if (cap - pos < PIPE_BUF + 1)
       {
-         pos              = *total_length;
-         *total_length   += bytes_read;
-
-         if (null_terminate)
-            _len          = *total_length + 1;
-         else
-            _len          = *total_length;
-
-         if (*buffer == NULL)
-            output_buffer = malloc(_len);
-         else
-            output_buffer = realloc(*buffer, _len);
-
-         if (output_buffer)
-         {
-            memcpy((uint8_t*)output_buffer + pos, temp, bytes_read);
-
-            if (null_terminate)
-               memset((uint8_t*)output_buffer + (_len - 1), 0, 1);
-
-            *buffer = output_buffer;
-         }
-         else
-         {
-            /* Allocation failed.  Previously this branch silently
-             * dropped the bytes_read data, left *total_length
-             * incremented (so the caller thought the buffer had
-             * grown), and returned a positive bytes_read - the
-             * caller's 'while (wl_read_pipe(...) > 0)' loop then
-             * continued and the next iteration wrote at offset
-             * 'pos = *total_length' which sat past the end of the
-             * still-unchanged *buffer, corrupting whatever lived
-             * there.  On realloc failure *buffer is also left
-             * pointing at the old (smaller) allocation, so the
-             * old data is still valid, but the length accounting
-             * is a lie.
-             *
-             * Restore the invariant by rewinding *total_length
-             * and reporting -1 to the caller so its while-loop
-             * terminates. */
-            *total_length = pos;
-            bytes_read    = -1;
-         }
+         size_t ncap = cap ? cap * 2 : PIPE_BUF * 2;
+         char *nbuf;
+         if (require_eof && !null_terminate && ncap > 64u * 1024u * 1024u)
+            break;
+         nbuf = (char*)realloc(buf, ncap);
+         if (!nbuf)
+            break;
+         buf         = nbuf;
+         cap         = ncap;
       }
+      if (wl_ioready(fd, IOR_READ, require_eof ? 500 : PIPE_MS_TIMEOUT) <= 0)
+         break;
+      if ((got = read(fd, buf + pos, cap - pos - 1)) < 0)
+      {
+         if (errno == EINTR)
+            continue;
+         break;
+      }
+      if (!got)
+      {
+         eof = true;
+         break;
+      }
+      pos += (size_t)got;
    }
 
-   return bytes_read;
+   if (require_eof ? !eof : !pos)
+   {
+      free(buf);
+      *len = 0;
+      return NULL;
+   }
+   if (null_terminate)
+      buf[pos] = '\0';
+   *len = pos;
+   return buf;
 }
 
 static void *wayland_data_offer_receive(
       struct wl_display *display, struct wl_data_offer *offer,
-      size_t *length, const char* mime_type, bool null_terminate)
+      size_t *length, const char* mime_type, bool null_terminate, bool require_eof)
 {
    int pipefd[2];
    void *buffer = NULL;
@@ -1232,11 +1611,14 @@ static void *wayland_data_offer_receive(
       wl_data_offer_receive(offer, mime_type, pipefd[1]);
 
       /* Wait for sending client to transfer */
-      wl_display_roundtrip(display);
+      if (require_eof)
+         wl_display_flush(display);
+      else
+         wl_display_roundtrip(display);
 
       close(pipefd[1]);
 
-      while (wl_read_pipe(pipefd[0], &buffer, length, null_terminate) > 0);
+      buffer = wl_read_pipe_all(pipefd[0], length, null_terminate, require_eof);
       close(pipefd[0]);
    }
    return buffer;
@@ -1272,6 +1654,7 @@ static void wl_data_device_handle_enter(void *data,
 {
    data_offer_ctx *offer_data;
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   enum wl_data_device_manager_dnd_action preferred = DND_ACTION;
    enum wl_data_device_manager_dnd_action dnd_action =
       WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
 
@@ -1280,13 +1663,35 @@ static void wl_data_device_handle_enter(void *data,
 
    offer_data             = wl_data_offer_get_user_data(offer);
    wl->current_drag_offer = offer_data;
+   if (!offer_data)
+      return;
+   offer_data->surface = surface;
+   offer_data->x = x;
+   offer_data->y = y;
 
-   wl_data_offer_accept(offer, serial,
-      offer_data->is_file_mime_type ? FILE_MIME : NULL);
+   offer_data->accepted_mime = offer_data->is_file_mime_type ? FILE_MIME : NULL;
+#ifdef HAVE_MENU
+   if (menu_driver_accepts_drop_text())
+   {
+      offer_data->accepted_mime = offer_data->text_mime;
+      preferred = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+   }
+   else if (offer_data->image_mime)
+   {
+      offer_data->accepted_mime = offer_data->image_mime;
+      preferred = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+   }
+   else if (!offer_data->accepted_mime && offer_data->text_mime)
+   {
+      offer_data->accepted_mime = offer_data->text_mime;
+      preferred = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+   }
+#endif
+   wl_data_offer_accept(offer, serial, offer_data->accepted_mime);
 
-   if (     offer_data->is_file_mime_type
-         && offer_data->supported_actions & DND_ACTION)
-      dnd_action = DND_ACTION;
+   if (     offer_data->accepted_mime
+         && (offer_data->supported_actions & preferred))
+      dnd_action = preferred;
 
    if (     wl_data_offer_get_version(offer)
          >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION)
@@ -1310,7 +1715,15 @@ static void wl_data_device_handle_leave(void *data,
 
 static void wl_data_device_handle_motion(void *data,
       struct wl_data_device *data_device, uint32_t time,
-      wl_fixed_t x, wl_fixed_t y) { }
+      wl_fixed_t x, wl_fixed_t y)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   if (wl->current_drag_offer)
+   {
+      wl->current_drag_offer->x = x;
+      wl->current_drag_offer->y = y;
+   }
+}
 
 static void wl_data_device_handle_drop(void *data,
       struct wl_data_device *data_device)
@@ -1324,33 +1737,127 @@ static void wl_data_device_handle_drop(void *data,
       return;
 
    offer_data->dropped        = true;
-   buffer                     = (char*)wayland_data_offer_receive(
-         wl->input.dpy, offer_data->offer, &_len, FILE_MIME, true);
+   if (offer_data->accepted_mime)
+   {
+      bool image = offer_data->accepted_mime == offer_data->image_mime;
+      buffer = (char*)wayland_data_offer_receive(
+            wl->input.dpy, offer_data->offer, &_len, offer_data->accepted_mime,
+            !image, image);
+   }
 
    wl->current_drag_offer = NULL;
-   if (wl_data_offer_get_version(offer_data->offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
+   if (offer_data->accepted_mime && wl_data_offer_get_version(offer_data->offer)
+         >= WL_DATA_OFFER_FINISH_SINCE_VERSION)
       wl_data_offer_finish(offer_data->offer);
    wl_data_offer_destroy(offer_data->offer);
-   free(offer_data);
-
 #ifdef HAVE_MENU
    if (buffer)
-      menu_driver_drop_uri_list(buffer);
+   {
+      unsigned window, generation;
+      uint32_t pos = wl_pointer_place(wl, offer_data->surface,
+            offer_data->x, offer_data->y, &window, &generation);
+      if (offer_data->text_mime && offer_data->accepted_mime == offer_data->text_mime)
+      {
+         if (!window)
+            menu_driver_drop_text(buffer, _len, VIDEO_POS_X(pos), VIDEO_POS_Y(pos));
+      }
+      else if (offer_data->accepted_mime == offer_data->image_mime)
+      {
+         if (!window)
+            menu_driver_drop_image(buffer, _len, VIDEO_POS_X(pos), VIDEO_POS_Y(pos));
+      }
+      else
+         menu_driver_drop_uri_list(buffer, window ? -1 : VIDEO_POS_X(pos),
+               window ? -1 : VIDEO_POS_Y(pos));
+   }
 #endif
+   free(offer_data);
    free(buffer);
 }
 
 static void wl_data_device_handle_selection(void *data,
-      struct wl_data_device *data_device, struct wl_data_offer *offer) { }
+      struct wl_data_device *data_device, struct wl_data_offer *offer)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wayland_clipboard_clear_offer(wl);
+   if (offer)
+      wl->clipboard_offer = wl_data_offer_get_user_data(offer);
+}
+
+char *wayland_clipboard_get(void)
+{
+   gfx_ctx_wayland_data_t *wl = clipboard_wl;
+   size_t len;
+   if (!wl)
+      return NULL;
+   if (wl->clipboard_source)
+      return wl->clipboard_text ? strdup(wl->clipboard_text) : NULL;
+   if (!wl->clipboard_offer || !wl->clipboard_offer->text_mime)
+      return NULL;
+   return (char*)wayland_data_offer_receive(wl->input.dpy, wl->clipboard_offer->offer,
+         &len, wl->clipboard_offer->text_mime, true, true);
+}
+
+bool wayland_clipboard_read(frontend_clipboard_reader_t reader, void *userdata)
+{
+   char *text;
+   bool ok;
+   if (clipboard_wl && clipboard_wl->clipboard_source)
+      return clipboard_wl->clipboard_text && reader(clipboard_wl->clipboard_text, strlen(clipboard_wl->clipboard_text), userdata);
+   if (!(text = wayland_clipboard_get()))
+      return false;
+   ok = reader(text, strlen(text), userdata);
+   free(text);
+   return ok;
+}
+
+bool wayland_clipboard_read_format(const char *mime, frontend_clipboard_reader_t reader, void *userdata)
+{
+   gfx_ctx_wayland_data_t *wl = clipboard_wl;
+   data_offer_ctx *offer = wl ? wl->clipboard_offer : NULL;
+   size_t len;
+   char *data;
+   bool ok;
+#if defined(HAVE_CLIPBOARD_PNG_WRITE) && defined(HAVE_THREADS)
+   if (wl && wl->clipboard_source && !wl->clipboard_text && !strcmp(mime, "image/png"))
+   {
+      struct clipboard_png *png = (struct clipboard_png*)wl->clipboard_owner;
+      return reader((const char*)png->data, png->size, userdata);
+   }
+#endif
+   if (!offer || wl->clipboard_source ||
+         !(string_is_equal(mime, FILE_MIME) ? offer->is_file_mime_type :
+           string_is_equal(mime, "image/png") ? string_is_equal(mime, offer->image_mime) :
+           offer->is_gnome_files))
+      return false;
+   data = (char*)wayland_data_offer_receive(wl->input.dpy, offer->offer, &len, mime, false, true);
+   ok = data && reader(data, len, userdata);
+   free(data);
+   return ok;
+}
 
 static void wl_data_offer_handle_offer(void *data, struct wl_data_offer *offer,
       const char *mime_type)
 {
    data_offer_ctx *offer_data = data;
 
-   /* TODO: Keep list of mime types for offer if beneficial */
+
    if (string_is_equal(mime_type, FILE_MIME))
       offer_data->is_file_mime_type = true;
+   else if (string_is_equal(mime_type, "x-special/gnome-copied-files"))
+      offer_data->is_gnome_files = true;
+   else if (string_is_equal(mime_type, "image/png"))
+      offer_data->image_mime = "image/png";
+   else if (!offer_data->image_mime && string_is_equal(mime_type, "image/jpeg"))
+      offer_data->image_mime = "image/jpeg";
+   else if (!offer_data->image_mime && string_is_equal(mime_type, "image/webp"))
+      offer_data->image_mime = "image/webp";
+   else if (!offer_data->image_mime && string_is_equal(mime_type, "image/gif"))
+      offer_data->image_mime = "image/gif";
+   else if (string_is_equal(mime_type, TEXT_MIME))
+      offer_data->text_mime = TEXT_MIME;
+   else if (!offer_data->text_mime && string_is_equal(mime_type, "text/plain"))
+      offer_data->text_mime = "text/plain";
 }
 
 static void wl_data_offer_handle_source_actions(void *data,

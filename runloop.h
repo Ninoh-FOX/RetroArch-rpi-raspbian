@@ -24,6 +24,7 @@
 #include <boolean.h>
 #include <retro_inline.h>
 #include <retro_common_api.h>
+#include "subsystem_paths.h"
 #include <libretro.h>
 #include <dynamic/dylib.h>
 #include <queues/message_queue.h>
@@ -138,6 +139,14 @@ enum runloop_flags
     * writes of this word would race that read.  Bit left reserved. */
 };
 
+/* runloop_state_t::consoles_wrapped: why calls into a console go through
+ * core_session_console_enter and leave; none on a normal launch */
+enum runloop_consoles_wrapped
+{
+   RUNLOOP_CONSOLES_SESSION = (1 << 0), /* a session pending */
+   RUNLOOP_CONSOLES_LINK    = (1 << 1)  /* its link alive */
+};
+
 /* Whether retroarch_main_init() has completed.  Written on the main
  * thread, readable from any thread. */
 void runloop_is_inited_set(void);
@@ -145,6 +154,41 @@ void runloop_is_inited_set(void);
 void runloop_core_options_save(void);
 void runloop_is_inited_clear(void);
 bool runloop_is_inited(void);
+
+/* Appends ": <date>", the slot's save state modification time, or
+ * nothing for an empty slot. Main thread. */
+size_t runloop_state_slot_append_date(
+      char *s, size_t len, const char *name_savestate, int state_slot,
+      const settings_t *settings);
+
+/* Writes ": <date>", the modification time of the state at @path, at
+ * @s; nothing and 0 when there is no file. Not kept: for a list. */
+size_t runloop_state_path_append_date(char *s, size_t len,
+      const char *path, const settings_t *settings);
+
+/* The same for a modification time already read, e.g. by
+ * command_event_savestate_slot_mtimes(). */
+size_t runloop_state_mtime_append_date(char *s, size_t len,
+      int64_t mtime, const settings_t *settings);
+
+/* Every slot's modification time, -1 (Auto) to @count - 1, at
+ * [slot + 1], 0 for an empty slot; @found is how many have a file.
+ * Lent, not copied: valid until the next call. The state folder is
+ * walked again only after a state was written or deleted, the state
+ * name changed or more slots are asked for. Main thread. */
+const int64_t *runloop_state_slot_mtimes(const char *name_savestate,
+      int count, size_t *found);
+
+/* Whether the last folder walk of runloop_state_slot_mtimes() saw
+ * @state_slot's thumbnail, in *@present; false when that walk is no
+ * longer current for this state name or did not cover the slot, so
+ * only the disk can say. No disk access. Main thread. */
+bool runloop_state_slot_thumbnail_known(const char *name_savestate,
+      int state_slot, bool *present);
+
+/* A save state file was written or deleted: the dates
+ * runloop_state_slot_append_date() keeps are read again. Any thread. */
+void runloop_savestate_files_changed(void);
 
 /* Contains the current retro_fastforwarding_override
  * parameters along with any pending updates triggered
@@ -161,7 +205,7 @@ typedef struct
    unsigned priority;
    float duration;
    char str[128];
-   bool set;
+   uint8_t len; /* Stored bytes, zero when inactive */
 } runloop_core_status_msg_t;
 
 /* Contains all callbacks associated with
@@ -178,12 +222,78 @@ typedef struct core_options_callbacks
    retro_core_options_update_display_callback_t update_display;
 } core_options_callbacks_t;
 
+/* Records for a session's consoles. Record 0 holds only what every
+ * console has; console 0's other state is runloop_state's own. A zeroed
+ * record is an unloaded console. */
+#define RUNLOOP_CONSOLES 4
+
+struct save_console;
+
+typedef struct runloop_console
+{
+   struct retro_core_t core;                     /* uint64_t alignment */
+   uint64_t serialization_quirks;
+   struct retro_system_av_info av_info;          /* double alignment */
+   struct retro_frame_time_callback frame_time;  /* int64_t alignment */
+   struct retro_callbacks callbacks;             /* ptr alignment */
+   rarch_system_info_t system;                   /* ptr alignment */
+   struct retro_audio_buffer_status_callback audio_buffer_status;
+   struct retro_netpacket_callback netpacket;
+   core_option_manager_t *core_options;
+   core_options_callbacks_t core_options_callback;
+   content_file_list_t *content;
+   struct save_console *save;
+   char *library_path;
+   char *savefile;
+   char *savefile_dir;
+   dylib_t lib_handle;
+   retro_keyboard_event_t key_event;
+   unsigned port_base;
+   unsigned port_count;
+   bool has_netpacket;
+   bool failed;
+} runloop_console_t;
+
+/* A console's .srm, its GET_SAVE_DIRECTORY answer and the root they
+ * were made from */
+typedef struct runloop_console_save
+{
+   char savefile[PATH_MAX_LENGTH];
+   char savefile_dir[DIR_MAX_LENGTH];
+   char save_root[DIR_MAX_LENGTH];
+} runloop_console_save_t;
+
+/* The legacy OSD shows 255 bytes; promotion to a widget accepts 1023. */
+#define RUNLOOP_NOTICE_CAPACITY 8
+struct runloop_notice
+{
+   char msg[1024];
+   size_t len;
+   unsigned duration;
+   unsigned priority;
+   enum message_queue_category category;
+};
+
+struct runloop_notices
+{
+   struct runloop_notice *entries;
+   /* Active indices form a max-heap. The unused tail holds free indices. */
+   uint8_t order[RUNLOOP_NOTICE_CAPACITY];
+   unsigned count;
+};
+
 struct runloop
 {
 #if defined(HAVE_CG) || defined(HAVE_GLSL) || defined(HAVE_SLANG) || defined(HAVE_HLSL)
    rarch_timer_t shader_delay_timer;            /* int64_t alignment */
 #endif
+   /* The iteration's one cpu_features_get_time_usec() reading, taken as
+    * runloop_iterate() starts, and its CPU_FEATURES_MARK_WITH(): every
+    * later "now" of the iteration is RUNLOOP_NOW() of them */
+   retro_time_t      iter_time;
+   retro_perf_tick_t iter_mark;
    retro_time_t core_runtime_last;
+   retro_time_t core_runtime_credit;
    retro_time_t core_runtime_usec;
    retro_time_t core_run_time;
    /* GPU device-loss recovery: when the driver may next be rebuilt,
@@ -252,8 +362,13 @@ struct runloop
    uint64_t runahead_last_frame_count;          /* uint64_t alignment */
 #if defined(HAVE_DYNAMIC) || defined(HAVE_DYLIB)
    struct retro_core_t secondary_core;          /* uint64_t alignment */
+   runloop_console_t consoles[RUNLOOP_CONSOLES]; /* uint64_t alignment */
+   /* What console 0's frame-time callback got this iteration, which the
+    * other consoles get too */
+   retro_usec_t consoles_frame_time;             /* int64_t alignment */
 #endif
-   retro_ctx_load_content_info_t *load_content_info;
+   const struct retro_game_info *secondary_game_info;
+   bool secondary_load_with_info;
 #if defined(HAVE_DYNAMIC) || defined(HAVE_DYLIB)
    char    *secondary_library_path;
 #endif
@@ -272,10 +387,10 @@ struct runloop
 #endif
    struct retro_perf_counter *perf_counters_libretro[MAX_COUNTERS];
    bool    *load_no_content_hook;
-   struct string_list *subsystem_fullpaths;
+   struct subsystem_paths *subsystem_fullpaths;
    struct retro_subsystem_info subsystem_data[SUBSYSTEM_MAX_SUBSYSTEMS];
    struct retro_callbacks retro_ctx;                     /* ptr alignment */
-   msg_queue_t msg_queue;                                /* ptr alignment */
+   struct runloop_notices notices;
    /* Messages pushed off the main thread wait here until the main
     * thread's iterate drains them: the push itself renders widgets and
     * reads settings, which are the main thread's. A lock-free stack -
@@ -319,7 +434,6 @@ struct runloop
    dylib_t secondary_lib_handle;                         /* ptr alignment */
 #endif
 #endif
-   size_t msg_queue_size;
    /* The thread runloop_msg_queue_init() ran on: everything else is a
     * worker to the message push. */
    uintptr_t msg_queue_main_id;
@@ -356,6 +470,7 @@ struct runloop
    char current_valid_extensions[256];
    char subsystem_path[256];
    char current_library_version[64];
+   uint8_t perf_slot_libretro[MAX_COUNTERS];
 
    struct
    {
@@ -380,6 +495,14 @@ struct runloop
    /* The auto state was asked for by name (Load State > Auto), so it
     * loads whatever Auto Load State says. */
    bool auto_state_load_asked;
+#ifdef HAVE_RUNAHEAD
+   bool runahead_state_owned;
+#if defined(HAVE_DYNAMIC) || defined(HAVE_DYLIB)
+   /* consoles_frame_time is this iteration's */
+   bool consoles_frame_timed;
+   uint8_t consoles_wrapped;
+#endif
+#endif
 
    bool perfcnt_enable;
    bool paused_hotkey;
@@ -405,9 +528,10 @@ struct runloop
     * presents the last frame and runs nothing else until it is through.
     * Main-thread only. */
    bool quit_pending;
-   /* The core running behind the menu was not due a frame this
-    * iteration (see menu_core_due_ns), so nothing that counts the
-    * core's frames - achievements - steps either. Main thread only. */
+   /* The core running behind the menu did not advance this iteration:
+    * not due a frame (see menu_core_due_ns) or core_run() ran nothing,
+    * so nothing that counts the core's frames - achievements - steps
+    * either. Main thread only. */
    bool menu_core_skipped;
    /* The core uses a tracking headset: a tracked map was accepted or it
     * asked for a pose. It is sampled before each run until it unloads. */
@@ -572,6 +696,25 @@ static INLINE int64_t runloop_content_frame_time_ns(float core_hz)
    return period;
 }
 
+/* One period on for a schedule kept in microseconds: the whole
+ * microseconds of @period_ns, and one more whenever the parts under a
+ * microsecond, carried in @carry_ns, add up to one. The steps then sum
+ * to the period exactly over any span - 16666 us a frame for a 60 fps
+ * core is 40 parts in a million fast, which nothing but the audio's
+ * queue takes up. */
+static INLINE retro_time_t runloop_content_step_us(int64_t period_ns,
+      unsigned *carry_ns)
+{
+   retro_time_t step = (retro_time_t)(period_ns / 1000);
+   *carry_ns        += (unsigned)(period_ns % 1000);
+   if (*carry_ns >= 1000)
+   {
+      *carry_ns -= 1000;
+      step++;
+   }
+   return step;
+}
+
 /* The gap limiter's schedule, in nanoseconds so that a period that is
  * not a whole number of microseconds - 16683.35 us at 59.94 Hz - is
  * kept exactly over any span. @anchor_ns is where the last frame was
@@ -640,6 +783,24 @@ static INLINE retro_time_t runloop_pace_margin_update(retro_time_t margin,
 static INLINE bool runloop_pace_sample_usable(retro_time_t delta_us)
 {
    return delta_us > 0 && delta_us < 250000;
+}
+
+/* A core running faster than real time must count only real time.
+ * Up to four frames of wall time bank in @credit, so frames that come
+ * unevenly but keep up - two at a time under audio sync - count in full. */
+static INLINE retro_time_t runloop_core_runtime_step(retro_time_t frame,
+      retro_time_t since, retro_time_t *credit)
+{
+   retro_time_t cap = 4 * frame;
+   retro_time_t tick;
+   if (since < 0)
+      since = 0;
+   *credit += since;
+   if (*credit > cap)
+      *credit = cap;
+   tick     = (frame < *credit) ? frame : *credit;
+   *credit -= tick;
+   return tick;
 }
 
 /* The swap interval 'Auto' derives for a display/content pair: the
@@ -734,6 +895,31 @@ static INLINE unsigned runloop_sync_plan_for(float display_hz,
    return plan;
 }
 
+/* Whether audio takes the core's own sample rate, unskewed: the content
+ * runs at its own rate rather than the display's.
+ *
+ * Under the threaded video wrapper with Display Pacing (@hold) the core
+ * is released on the clock at the content's own period, whatever the
+ * display's rate, so it keeps that rate wherever the display does not
+ * hold it back: under what the display presents, or with @vsync off,
+ * where a frame too many replaces the one before it and nothing waits. A
+ * rate skewed to the display there is a rate the core never runs at,
+ * and the difference - a part in a thousand for 119.88 fps content on
+ * a 120 Hz panel - comes out of the audio as gaps. */
+static INLINE bool runloop_sync_audio_exact(float display_hz,
+      float input_fps, float multiple, float max_timing_skew, bool vrr,
+      bool hold, bool vsync)
+{
+   if (runloop_sync_plan_for(display_hz, input_fps, multiple,
+            max_timing_skew, vrr) & RUNLOOP_SYNC_EXACT_RATE)
+      return true;
+   if (!hold)
+      return false;
+   return   !vsync
+         || (runloop_sync_plan_for(display_hz, input_fps, multiple,
+                  max_timing_skew, true) & RUNLOOP_SYNC_EXACT_RATE) != 0;
+}
+
 /* Everything the pace decision reads, gathered once per iteration into
  * one word. Each bit is one fact about this iteration, named for what
  * it means rather than where it lives: fast-forward is NONBLOCKING
@@ -767,9 +953,12 @@ enum runloop_pace_fact
    PACE_FACT_DRIVER_PACING   = (1 << 18), /* the driver's low-latency backend
                                              is up and took the mode */
    PACE_FACT_CORE_RAN        = (1 << 19), /* this iteration ran the core */
-   PACE_FACT_DRIVER_PACING_MISSING = (1 << 20) /* Driver Pacing is on, but
+   PACE_FACT_DRIVER_PACING_MISSING = (1 << 20),/* Driver Pacing is on, but
                                              the driver has no backend
                                              that took it */
+   PACE_FACT_DUPE_SKIP       = (1 << 21)  /* Skip Duplicate Frames is
+                                             leaving the core's repeats
+                                             unpresented */
 };
 
 typedef unsigned runloop_pace_facts_t;
@@ -803,6 +992,7 @@ static INLINE bool runloop_pace_driver_owns(runloop_pace_facts_t f,
 {
    return    (f & PACE_FACT_DRIVER_PACING)
           && (f & PACE_FACT_CORE_RAN)
+          && !(f & PACE_FACT_DUPE_SKIP)
           && (f & PACE_FACT_FOCUSED)
           && !(f & PACE_FACT_NONBLOCKING)
           && !(f & PACE_FACT_FASTMOTION)
@@ -838,6 +1028,23 @@ static INLINE bool runloop_pace_driver_fallback(runloop_pace_facts_t f,
    return    (f & PACE_FACT_DRIVER_PACING_MISSING)
           && pace == RUNLOOP_PACE_NONE
           && runloop_pace_driver_owns(f | PACE_FACT_DRIVER_PACING, pace);
+}
+
+/* A repeat left unpresented by Skip Duplicate Frames reaches no present,
+ * so neither VSync nor the threaded hold can keep the loop on it, and the
+ * presents between repeats come at the content's rate, which a swapchain
+ * queues without blocking. Where audio, a scanline or the timer do not
+ * already hold the loop, the timer holds it to the content's period for
+ * as long as repeats are being skipped. The driver's release waits on a
+ * present, so it stands aside for that time (runloop_pace_driver_owns). */
+static INLINE bool runloop_pace_dupe_skip_engages(runloop_pace_facts_t f,
+      unsigned pace)
+{
+   return    (f & PACE_FACT_DUPE_SKIP)
+          && !(f & PACE_FACT_NONBLOCKING)
+          && !(f & PACE_FACT_FASTMOTION)
+          && !(pace & (RUNLOOP_PACE_AUDIO | RUNLOOP_PACE_SCANLINE
+                     | RUNLOOP_PACE_TIMER | RUNLOOP_PACE_NOWINDOW));
 }
 
 static INLINE unsigned runloop_pace_sources(runloop_pace_facts_t f)
@@ -913,9 +1120,17 @@ static INLINE unsigned runloop_pace_decide(runloop_pace_facts_t f)
       pace |= RUNLOOP_PACE_TIMER;
    else if (runloop_pace_driver_fallback(f, pace))
       pace |= RUNLOOP_PACE_TIMER;
+   else if (runloop_pace_dupe_skip_engages(f, pace))
+      pace |= RUNLOOP_PACE_TIMER;
    return pace;
 }
 
+
+/* An instant on cpu_features_get_time_usec()'s clock: the iteration's
+ * own reading moved on to @mark, a CPU_FEATURES_MARK() - no clock read
+ * where the perf counter is cheap */
+#define RUNLOOP_NOW(st, mark) ((st)->iter_time \
+      + CPU_FEATURES_MARK_TO_USEC((mark) - (st)->iter_mark))
 
 typedef struct runloop runloop_state_t;
 
@@ -929,7 +1144,8 @@ enum runloop_frame_work
    RUNLOOP_WORK_CHEEVOS  = (1 << 4),  /* achievements attached to content */
    RUNLOOP_WORK_RUN_FRAMES = (1 << 5), /* RUN_FRAMES is advancing frames */
    RUNLOOP_WORK_PAUSE_LOADED = (1 << 6), /* pause once the content has run */
-   RUNLOOP_WORK_FREE_FRAME = (1 << 7) /* a frame with no job to tell of */
+   RUNLOOP_WORK_FREE_FRAME = (1 << 7), /* a frame with no job to tell of */
+   RUNLOOP_WORK_CORE_PARK  = (1 << 8)  /* a core load the check parked */
 };
 
 /* Raise or drop one frame_work bit from the product that owns it.
@@ -946,6 +1162,15 @@ void runloop_msg_queue_drain_deferred(void);
 
 RETRO_BEGIN_DECLS
 
+bool runloop_notices_init(struct runloop_notices *notices);
+void runloop_notices_deinit(struct runloop_notices *notices);
+/* Borrowed until the next push or teardown. A frame consumes one unit
+ * of duration; a widget takes the whole notice in a single call. */
+const struct runloop_notice *runloop_notice_take(struct runloop_notices *notices,
+      bool whole);
+const char *runloop_notice_frame(struct runloop_notices *notices);
+
+
 void runloop_path_fill_names(void);
 
 /**
@@ -959,6 +1184,12 @@ void runloop_path_fill_names(void);
  * be performed, otherwise false (0).
  **/
 bool runloop_environment_cb(unsigned cmd, void *data);
+/* For the instance in @slot (core_instance.h); runloop_environment_cb
+ * is slot 0's. */
+bool runloop_environment_inst(unsigned slot, unsigned cmd, void *data);
+/* SET_SYSTEM_AV_INFO's body: takes @info into the driver's av_info,
+ * reinitialising what it has to. */
+bool runloop_set_system_av_info(const struct retro_system_av_info *info);
 
 void runloop_msg_queue_push(const char *msg, size_t len,
       unsigned prio, unsigned duration,
@@ -1006,12 +1237,20 @@ bool libretro_get_system_info(
  * previous core is closed; the core stage then takes the handle.
  * begin returns false when there is no worker to open it on (the core
  * stage opens it itself), ready is true once no open is in flight,
- * cancel drops an untaken handle. */
+ * cancel drops an untaken handle. With a trust store the stage is the
+ * core's check, worker or not (core_load_check_stage_begin). */
 bool runloop_core_preload_begin(void);
 bool runloop_core_preload_ready(void);
 void runloop_core_preload_cancel(void);
 
 #ifdef HAVE_DYNAMIC
+/* dylib_load() for a core; on Android only from the app's own folders.
+ * Main thread only: the load check comes first. */
+dylib_t runloop_core_dylib_load(const char *path, bool quiet);
+/* As above, unchecked, on any thread.
+ * @quiet: a worker's open, whose refusal the main thread's open logs */
+dylib_t runloop_core_dylib_open(const char *path, bool quiet);
+
 /* Frees the records libretro_get_system_info() keeps of the cores it
  * has asked; the next question reads them back from disk. */
 void runloop_core_probe_cache_free(void);
@@ -1022,10 +1261,55 @@ void runloop_core_probe_cache_free(void);
  * been asked this session, or its overrides are not known. */
 bool runloop_core_probe_need_fullpath(const char *core_path,
       const char *ext, bool *need_fullpath);
+
+/* Whether the last libretro_get_system_info() asked the running core:
+ * its load_no_content is read back from the running state */
+bool runloop_core_probe_live(void);
 #endif
 
 void runloop_performance_counter_register(
       struct retro_perf_counter *perf);
+
+/* Drops what the instance in @slot registered: its perf counters and,
+ * on iOS, its EXEC_MEM blocks. Call it after that instance's deinit
+ * and before its library is closed. */
+void runloop_instance_release(unsigned slot);
+
+/* As core_get_memory, for a session's console */
+bool core_get_memory_console(unsigned console,
+      retro_ctx_memory_info_t *info);
+
+#if defined(HAVE_RUNAHEAD) && (defined(HAVE_DYNAMIC) || defined(HAVE_DYLIB))
+/* Each console's input callbacks, by console. */
+extern const retro_input_state_t core_input_state_console[RUNLOOP_CONSOLES];
+extern const retro_input_poll_t core_input_poll_console[RUNLOOP_CONSOLES];
+
+/* Gives console 0 the input_state and input_poll for its port layout:
+ * the session's while consoles[0].port_count is set, else the plain
+ * ones. */
+void runloop_session_input_state(void);
+
+/* A console's options, @defs as SET_* command @kind carries them, read
+ * from instance 0's option files. Never written: free it with
+ * core_option_manager_free. */
+core_option_manager_t *runloop_core_options_new(const void *defs,
+      unsigned kind);
+
+/* Console @console's save names as a single game of @content_path would
+ * have them from @save_root; a name console 0 or a lower console has
+ * takes the console's suffix. Reads no settings. False when the save
+ * folder cannot be made, or the suffixed name is taken too. */
+bool runloop_path_console_save(unsigned console, const char *content_path,
+      const char *save_root, bool sort_by_content, bool sort_by_core,
+      runloop_console_save_t *out);
+#endif
+
+void runloop_runtime_log_save_state_slot(runloop_state_t *runloop_st,
+      settings_t *settings);
+
+int runloop_runtime_log_state_slot(settings_t *settings,
+      const char *content_path, const char *core_path,
+      const char *name_savestate);
 
 void runloop_runtime_log_deinit(
       runloop_state_t *runloop_st,
@@ -1087,9 +1371,10 @@ void runloop_task_msg_queue_push(
 
 /* Status of the asynchronous secondary-core binary copy. Only
  * RUNAHEAD_COPY_READY means the secondary instance exists and its
- * function pointers are safe to call; PENDING means the copy task
- * is still running (callers should skip quietly and retry later,
- * NOT tear the secondary state down). */
+ * function pointers are safe to call; PENDING means it cannot be
+ * made yet, with the copy task running or no core up (callers
+ * should skip quietly and retry later, NOT tear the secondary
+ * state down). */
 enum runahead_copy_status
 {
    RUNAHEAD_COPY_UNAVAILABLE = 0,
@@ -1099,6 +1384,19 @@ enum runahead_copy_status
 
 enum runahead_copy_status secondary_core_ensure_exists(void *data,
       settings_t *settings);
+
+/* A session console's core for slot (2 and up), on the copy task with
+ * a result per slot: the first call pushes the task, PENDING until it
+ * lands. READY hands over the opened library and the copy's path (NULL
+ * for an instance of the core's own file); UNAVAILABLE sets
+ * *gnu_unique when the core was refused for a GNU-unique symbol. */
+enum runahead_copy_status runahead_console_load(unsigned slot,
+      const char *core_path, const char *dir_libretro,
+      function_t primary_run, char **out_path, dylib_t *out_lib,
+      bool *gnu_unique);
+/* Drops slot's result, deleting its copy, and makes one still loading
+ * drop itself */
+void runahead_console_load_cancel(unsigned slot);
 
 void runloop_log_counters(
       struct retro_perf_counter **counters, unsigned num);
@@ -1134,13 +1432,28 @@ bool runloop_get_current_savestate_path(char *path, size_t len);
 
 bool runloop_get_savestate_path(char *path, size_t len, int slot);
 
+bool runloop_savestate_exists(int slot);
+
+bool runloop_savestate_name_exists(const char *name_savestate, int slot);
+
+size_t runloop_savestate_name_slot_path(char *s, size_t len,
+      const char *name_savestate, int state_slot);
+
+/* Where @content_path's states would be named, as a load resolves
+ * it with the current core; changes no state and creates nothing. */
+void runloop_savestate_name_for_content(settings_t *settings,
+      const char *content_path, char *s, size_t len);
+
 bool runloop_get_replay_path(char *path, size_t len, int slot);
 
 void runloop_state_free(runloop_state_t *runloop_st);
 
 void runloop_path_set_redirect(settings_t *settings, const char *a, const char *b);
 
-void runloop_path_set_special(char **argv, unsigned num_content);
+void runloop_path_set_special(const char *const *argv, unsigned num_content);
+
+void runloop_path_set_session_names(const char *const *roms,
+      unsigned count);
 
 void runloop_path_deinit_subsystem(void);
 
@@ -1155,11 +1468,9 @@ void runloop_path_deinit_subsystem(void);
  * @return true on success, or false if symbols could not be loaded.
  **/
 bool runloop_init_libretro_symbols(
-      void *data,
       enum rarch_core_type type,
-      struct retro_core_t *current_core,
-      const char *lib_path,
-      void *_lib_handle_p);
+      struct retro_core_t *inst,
+      const char *lib_path);
 
 runloop_state_t *runloop_state_get_ptr(void);
 

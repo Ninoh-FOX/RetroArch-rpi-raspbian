@@ -294,7 +294,6 @@ static bool pipeline_up(size_t ring_bytes)
    st->buffer_size          = scripted_driver.buffer_size(st->context_audio_data);
    st->output_samples_buf   = (float*)malloc(65536);
    st->pipe_scratch         = (uint8_t*)malloc(65536);
-   st->pipe_conv            = (uint8_t*)malloc(65536);
    st->pipe_pass_frames     = 800;
    st->pipe_float           = dev_float;
    st->pipe_frame_bytes     = dev_float ? 2 * sizeof(float) : 2 * sizeof(int16_t);
@@ -400,6 +399,12 @@ int main(int argc, char **argv)
        * kept, delivers the next two as soon as it can. */
       if (jitter && i % 120 == 60)
          sleep_until(t0 + (double)i / 60.0 + 0.060);
+      /* The catch-up a couple of milliseconds apart, as a core runs
+       * its frames: the consumer wakes on the first, before the rest
+       * are published. */
+      else if (jitter && i % 120 > 60 && i % 120 <= 63)
+         sleep_until(t0 + (double)(i - (i % 120 - 60)) / 60.0 + 0.060
+               + 0.002 * (i % 120 - 60));
       else if (stall && i % 300 == 299)
          sleep_until(t0 + (double)i / 60.0 + 0.004);
       else
@@ -434,6 +439,7 @@ int main(int argc, char **argv)
          dbg_eff   += (double)retro_atomic_load_acquire_int(&audio_driver_st.pipe_ctrl_avail) / 4.0;
          dbg_n++;
       }
+      retro_atomic_store_release_int(&audio_driver_st.pipe_first_publish, 1);
       if (dev_float)
          audio_driver_submit(&audio_driver_st, 3.0f, frame_audio_f,
                sizeof(frame_audio_f) / sizeof(float), true, false, false, true);
@@ -508,6 +514,12 @@ int main(int argc, char **argv)
       if (!sync_on)
          CHECK(mean - 1.0 > -4000e-6,
                "rate control pinned against a backlog of late audio: %+.0f ppm", (mean - 1.0) * 1e6);
+      /* The backlog itself: kept catch-up sits in the pipe a publish
+       * and more over its target for the whole run. */
+      if (!sync_on && dbg_n)
+         CHECK(dbg_pipe / dbg_n < (double)audio_driver_pipe_target_frames(&audio_driver_st) + 400.0,
+               "the pipe held a backlog of late audio: %.0f frames against a target of %u",
+               dbg_pipe / dbg_n, (unsigned)audio_driver_pipe_target_frames(&audio_driver_st));
       else
          CHECK(dev_took >= produced * 0.995,
                "with audio sync on, late audio was dropped: %.2f%%", 100.0 * dev_took / produced);

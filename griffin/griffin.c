@@ -186,6 +186,7 @@ PERFORMANCE
 ============================================================ */
 #include "../libretro-common/features/features_cpu.c"
 #include "../libretro-common/memory/mem_stats.c"
+#include "../libretro-common/memory/memdesc.c"
 
 /*============================================================
 CONFIG FILE
@@ -229,18 +230,16 @@ ACHIEVEMENTS
 #define RC_CLIENT_SUPPORTS_HASH 1
 
 #include "../libretro-common/formats/cdfs/cdfs.c"
+#include "../libretro-common/streams/cdfs_file.c"
 
 #include "../cheevos/cheevos.c"
 #include "../cheevos/cheevos_client.c"
 #include "../cheevos/cheevos_menu.c"
 #include "../cheevos/cheevos_badge.c"
+#include "../cheevos/cheevos_ciso.c"
 
 #if defined(HAVE_CHEEVOS_RVZ) && defined(HAVE_RZSTD)
 #include "../libretro-common/formats/rvz/rvz.c"
-#ifndef HAVE_CRYPTO
-/* its AES, without the rest of the crypto library */
-#include "../libretro-common/crypto/crypto.c"
-#endif
 #ifndef HAVE_7ZIP
 /* its LZMA and LZMA2, without the 7z backend */
 #include "../libretro-common/formats/7z/r7z_lzma_stream.c"
@@ -269,12 +268,13 @@ ACHIEVEMENTS
 #include "../deps/rcheevos/src/rcheevos/runtime_progress.c"
 #include "../deps/rcheevos/src/rcheevos/trigger.c"
 #include "../deps/rcheevos/src/rcheevos/value.c"
-/* the hashes' AES: the crypto library's wherever it is built */
-#if defined(HAVE_CRYPTO) || (defined(HAVE_CHEEVOS_RVZ) && defined(HAVE_RZSTD))
-#include "../cheevos/cheevos_aes.c"
-#else
-#include "../deps/rcheevos/src/rhash/aes.c"
+#ifndef HAVE_CRYPTO
+#ifndef CRYPTO_AES_ONLY
+#define CRYPTO_AES_ONLY
 #endif
+#include "../libretro-common/crypto/crypto.c"
+#endif
+#include "../cheevos/cheevos_aes.c"
 #include "../deps/rcheevos/src/rhash/cdreader.c"
 #include "../deps/rcheevos/src/rhash/hash.c"
 #include "../deps/rcheevos/src/rhash/hash_rom.c"
@@ -310,6 +310,8 @@ CRYPTO
 #include "../gfx/video_driver.c"
 #include "../gfx/common/video_mode_select.c"
 #include "../gfx/video_views.c"
+#include "../gfx/video_session_hw.c"
+#include "../gfx/video_screen_prefs.c"
 #if defined(HAVE_VIDEO_WINDOWS)
 #include "../gfx/video_windows.c"
 #endif
@@ -352,14 +354,17 @@ VIDEO CONTEXT
 #if defined(ANDROID)
 #include "../gfx/common/android_windows.c"
 #include "../gfx/drivers_context/android_ctx.c"
-#if defined(HAVE_OPENXR)
-#if defined(HAVE_OPENGLES3)
+#if defined(HAVE_OPENXR) && defined(HAVE_OPENGLES3)
 #include "../gfx/drivers_context/gl_android_openxr_ctx.c"
-#endif
-#include "../deps/openxr/src/xr_generated_dispatch_table_core.c"
 #endif
 #if defined(HAVE_VULKAN)
 #include "../gfx/drivers_context/android_vk_ctx.c"
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER)
+#include "../gfx/common/vulkan_custom_driver.c"
+#include "../gfx/common/vulkan_custom_driver_glue.c"
+#include "../gfx/common/vulkan_custom_driver_android.c"
+#include "../gfx/common/vulkan_custom_driver_linker.c"
+#endif
 #if defined(HAVE_OPENXR)
 #include "../gfx/drivers_context/android_vk_openxr_ctx.c"
 #endif
@@ -399,16 +404,10 @@ VIDEO CONTEXT
 #if defined(ANDROID) \
       && (defined(HAVE_RMP4) || defined(HAVE_RVP9) || defined(HAVE_RAV1) \
             || defined(HAVE_RECORD_MEDIACODEC))
-#include "../gfx/common/vulkan_android_device.c"
+#include "../gfx/common/vulkan_android.c"
 #include "../gfx/common/android_image_queue.c"
 #include "../gfx/common/android_frame.c"
-#include "../gfx/common/vulkan_android_image.c"
-#include "../gfx/common/vulkan_android_sync.c"
-#include "../gfx/common/vulkan_android_pipeline.c"
-#include "../gfx/common/vulkan_android_submit.c"
 #include "../gfx/common/vulkan_android_queue.c"
-#include "../gfx/common/vulkan_android_cache_entry.c"
-#include "../gfx/common/vulkan_android_cache.c"
 #ifdef HAVE_THREADS
 #include "../gfx/common/mediacodec_inventory.c"
 #include "../gfx/common/android_image_ndk.c"
@@ -416,17 +415,13 @@ VIDEO CONTEXT
 #include "../gfx/common/mediacodec_color.c"
 #include "../gfx/common/mediacodec_frame_export.c"
 #ifdef HAVE_RMP4
-#include "../gfx/common/mediacodec_hevc_packet.c"
-#include "../gfx/common/mediacodec_hevc_decoder.c"
-#include "../gfx/common/mediacodec_hevc_backend.c"
+#include "../gfx/common/mediacodec_hevc.c"
 #endif
 #ifdef HAVE_RVP9
-#include "../gfx/common/mediacodec_vp9_decoder.c"
-#include "../gfx/common/mediacodec_vp9_backend.c"
+#include "../gfx/common/mediacodec_vp9.c"
 #endif
 #ifdef HAVE_RAV1
-#include "../gfx/common/mediacodec_av1_decoder.c"
-#include "../gfx/common/mediacodec_av1_backend.c"
+#include "../gfx/common/mediacodec_av1.c"
 #endif
 #endif
 #endif
@@ -434,7 +429,14 @@ VIDEO CONTEXT
 #include "../record/record_android_capture_device.c"
 #endif
 #include "../gfx/common/vulkan_common.c"
+#include "../gfx/video_session_vulkan.c"
+#include "../gfx/common/vulkan_encode_device.c"
 #include "../libretro-common/vulkan/vulkan_symbol_wrapper.c"
+#if defined(HAVE_VULKAN_CUSTOM_DRIVER) && !defined(ANDROID)
+#include "../gfx/common/vulkan_custom_driver.c"
+#include "../gfx/common/vulkan_custom_driver_glue.c"
+#include "../gfx/common/vulkan_custom_driver_desktop.c"
+#endif
 #ifdef HAVE_RMP4
 #include "../gfx/common/vulkan_video_decode.c"
 #endif
@@ -449,13 +451,9 @@ VIDEO CONTEXT
 #ifdef HAVE_OPENXR
 /* The headset's units that name no graphics API. */
 #include "../gfx/video_xr.c"
-#include "../gfx/common/openxr_runtime.c"
-#include "../gfx/common/openxr_session.c"
-#include "../gfx/common/openxr_tracking.c"
-#include "../gfx/common/openxr_host.c"
-#include "../gfx/common/openxr_swapchain.c"
-#include "../gfx/common/openxr_frame.c"
+#include "../gfx/common/openxr.c"
 #include "../input/common/input_openxr.c"
+#include "../deps/openxr/src/openxr_loader.c"
 #if defined(ANDROID) && defined(HAVE_OPENGLES3)
 #include "../gfx/common/openxr_binding_gles.c"
 #endif
@@ -491,6 +489,7 @@ VIDEO CONTEXT
 
 #if defined(HAVE_X11)
 #include "../gfx/common/x11_common.c"
+#include "../gfx/common/x11_monitors.c"
 #include "../gfx/common/xinerama_common.c"
 #include "../gfx/display_servers/dispserv_x11.c"
 
@@ -569,6 +568,7 @@ VIDEO IMAGE
 ============================================================ */
 
 #include "../libretro-common/formats/image_texture.c"
+#include "../libretro-common/streams/image_texture_file.c"
 #include "../libretro-common/formats/image/image_yuv_blit.c"
 #include "../libretro-common/formats/image_texture_scale.c"
 #include "../libretro-common/formats/image_texture_set.c"
@@ -576,7 +576,16 @@ VIDEO IMAGE
 #ifdef HAVE_RTGA
 #include "../libretro-common/formats/tga/rtga.c"
 #endif
+#ifdef HAVE_RGIF
+#include "../libretro-common/formats/gif/rgif.c"
+#endif
 
+#include <formats/rpdf.h>
+#if HAVE_RPDF && (defined(HAVE_MENU) || defined(HAVE_IMAGEVIEWER))
+#include "../libretro-common/formats/jbig2/rjbig2.c"
+#include "../libretro-common/formats/jpeg2000/rjp2.c"
+#include "../libretro-common/formats/pdf/rpdf.c"
+#endif
 #ifdef HAVE_IMAGEVIEWER
 #include "../cores/libretro-imageviewer/image_core.c"
 #endif
@@ -604,17 +613,24 @@ VIDEO IMAGE
 #include "../libretro-common/formats/image_transfer.c"
 #include "../libretro-common/formats/video_player.c"
 #include "../libretro-common/formats/data_transfer.c"
+#include "../libretro-common/streams/data_transfer_file.c"
 #ifdef HAVE_RPNG
 #include "../libretro-common/formats/png/rpng.c"
 #include "../libretro-common/formats/png/rpng_apng.c"
 #include "../libretro-common/formats/png/rpng_encode.c"
 #include "../libretro-common/file/rpng_file.c"
 #endif
-#ifdef HAVE_RJPEG
+#if defined(HAVE_RJPEG) \
+      || (HAVE_RPDF && (defined(HAVE_MENU) || defined(HAVE_IMAGEVIEWER)))
 #include "../libretro-common/formats/jpeg/rjpeg.c"
 #endif
 #ifdef HAVE_RBMP
 #include "../libretro-common/formats/bmp/rbmp.c"
+#endif
+#if defined(HAVE_RPNG) || defined(HAVE_RJPEG) || defined(HAVE_RBMP) \
+      || defined(HAVE_RWEBP) \
+      || (HAVE_RPDF && (defined(HAVE_MENU) || defined(HAVE_IMAGEVIEWER)))
+#include "../libretro-common/formats/image/image_cms.c"
 #endif
 #ifdef HAVE_RWEBP
 #include "../libretro-common/formats/webp/rwebp.c"
@@ -654,6 +670,21 @@ VIDEO IMAGE
 #ifdef HAVE_RMPEG1
 #include "../libretro-common/formats/mpeg1/rmpeg1_ps.c"
 #include "../libretro-common/formats/mpeg1/rmpeg1_video.c"
+#include "../libretro-common/formats/dvd/rdvd.c"
+#include "../libretro-common/formats/dvd/rdvd_decoder.c"
+#include "../libretro-common/formats/dvd/rdvd_css.c"
+#include "../libretro-common/formats/dvd/rdvd_keycheck.c"
+#include "../libretro-common/formats/dvd/rdvd_vm.c"
+#include "../libretro-common/formats/dvd/rdvd_nav.c"
+#include "../libretro-common/formats/dvd/rdvd_overlay.c"
+#include "../libretro-common/streams/rdvd_css_disc.c"
+#include "../libretro-common/streams/rdvd_stream.c"
+#include "../libretro-common/streams/rdvd_vfs.c"
+#ifndef HAVE_CHEEVOS
+#include "../libretro-common/formats/cdfs/cdfs.c"
+#include "../libretro-common/streams/cdfs_file.c"
+#endif
+#include "../libretro-common/streams/rdvd_disc.c"
 #endif
 #if defined(HAVE_RVP9) || defined(HAVE_RMP4) || defined(HAVE_RWEBM)
 #include "../libretro-common/formats/image/image_hdr_blit.c"
@@ -674,6 +705,17 @@ VIDEO IMAGE
 #include "../libretro-common/formats/ac3/rac3_decode.c"
 #include "../libretro-common/formats/ac3/rac3_encode.c"
 #include "../libretro-common/formats/iec61937/iec61937.c"
+#elif defined(__MACH__) && defined(HAVE_COREAUDIO) && !TARGET_OS_IPHONE
+#include <AvailabilityMacros.h>
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1050
+/* The Xcode unity builds do not consume the Makefile's RAC3 objects. */
+#define HAVE_COREAUDIO_AC3 1
+#include "../libretro-common/formats/ac3/rac3_frame.c"
+#include "../libretro-common/formats/ac3/rac3_encode.c"
+#define put16 coreaudio_iec61937_put16
+#include "../libretro-common/formats/iec61937/iec61937.c"
+#undef put16
+#endif
 #endif
 
 #ifdef HAVE_RLPCM
@@ -683,9 +725,8 @@ VIDEO IMAGE
 #ifdef HAVE_RDTS
 #include "../libretro-common/formats/dts/rdts.c"
 #endif
-
-#if defined(HAVE_RDTS) || defined(HAVE_RAC3)
-#include "../audio/audio_bitstream.c"
+#ifdef HAVE_RDTS_DECODER
+#include "../libretro-common/formats/dts/rdts_decode.c"
 #endif
 
 #ifdef HAVE_RWAV
@@ -754,26 +795,45 @@ VIDEO DRIVER
 
 #if defined(HAVE_D3D12)
 #include "../gfx/common/nvenc_d3d12.c"
+#ifndef HAVE_PYROWAVE
 #include "../record/record_gpu_queue.c"
-#include "../record/record_gpu_capture_d3d12.c"
-#include "../record/record_gpu_worker_d3d12.c"
+#endif
+/* The output, session and dispatch pieces need the AC3 encoder. */
+#ifndef HAVE_RAC3
+#define RECORD_GPU_D3D12_ONLY
+#define RECORD_GPU_D3D12_WITH_CAPTURE
+#define RECORD_GPU_D3D12_WITH_WORKER
+#endif
+#include "../record/record_gpu_d3d12.c"
 #ifndef HAVE_RAC3
 #include "../libretro-common/formats/ac3/rac3_frame.c"
 #endif
 #include "../record/record_mux_mp4.c"
 #include "../record/record_file_win32.c"
-#ifdef HAVE_RAC3
-#include "../record/record_gpu_output_d3d12.c"
-#include "../record/record_gpu_session_d3d12.c"
-#include "../record/record_gpu_dispatch_d3d12.c"
-#endif
 #include "../gfx/drivers/d3d12.c"
+#endif
+
+#ifdef HAVE_MF_AUDIO
+#include "../record/record_mf_audio.c"
+#if (defined(HAVE_D3D12) || defined(HAVE_RECORD_VULKAN)) && defined(HAVE_RTMP) && defined(HAVE_RFLV)
+#include "../record/record_aac_audio.c"
+#include "../record/record_stream_gpu.c"
+#ifdef HAVE_D3D12
+#include "../record/record_stream_d3d12.c"
+#endif
+#ifdef HAVE_RECORD_VULKAN
+#include "../record/record_stream_vulkan.c"
+#endif
+#endif
 #endif
 
 #if defined(HAVE_D3D10)
 #include "../gfx/drivers/d3d10.c"
 #endif
 
+#if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12)
+#include "../gfx/common/d3d_builtin.c"
+#endif
 #if defined(HAVE_D3D10) || defined(HAVE_D3D11) || defined(HAVE_D3D12) \
  || (defined(HAVE_D3D9) && defined(HAVE_HLSL))
 #include "../gfx/common/d3dcompiler_common.c"
@@ -820,7 +880,7 @@ VIDEO DRIVER
 #include "../gfx/common/spirv_shaders.c"
 #endif
 
-#ifdef HAVE_VULKAN
+#if defined(HAVE_VULKAN) && !defined(HAVE_VULKAN_GRIFFIN_SEPARATE)
 #include "../gfx/drivers/vulkan.c"
 #endif
 
@@ -899,6 +959,7 @@ FONTS
 
 #include "../gfx/font_driver.c"
 
+#include "../libretro-common/gfx/font/rtt.c"
 #include "../gfx/drivers_font_renderer/stb.c"
 
 #if defined(HAVE_FREETYPE)
@@ -938,6 +999,11 @@ INPUT
 
 #ifdef HAVE_OVERLAY
 #include "../led/drivers/led_overlay.c"
+#include "../input/overlay_v2_builtin.c"
+#include "../input/overlay_v2_art.c"
+#ifdef HAVE_MENU
+#include "../input/overlay_editor.c"
+#endif
 #include "../tasks/task_overlay.c"
 #endif
 
@@ -986,7 +1052,6 @@ INPUT
 #include "../input/drivers_joypad/wiiu/hidpad_driver.c"
 #include "../input/drivers_joypad/wiiu/kpad_driver.c"
 #include "../input/drivers_joypad/wiiu/wpad_driver.c"
-#include "../input/drivers_joypad/wiiu/pad_functions.c"
 #elif defined(_XBOX)
 #include "../input/drivers/xdk_xinput_input.c"
 #ifdef _XBOX1
@@ -1139,10 +1204,13 @@ FIFO BUFFER
 ============================================================ */
 #include "../libretro-common/queues/fifo_queue.c"
 #include "../libretro-common/queues/retro_spsc.c"
-/* Native Windows audio workers also need rthreads and eventcounts. */
-#if defined(HAVE_THREADS) || (defined(_WIN32) && !defined(_XBOX) \
+/* Native audio workers and V4L2 capture may need synchronization
+ * even when frontend threading is disabled. */
+#if defined(HAVE_THREADS) || (defined(HAVE_VIDEOPROCESSOR) && defined(HAVE_ALSA)) \
+      || (defined(_WIN32) && !defined(_XBOX) \
       && (defined(HAVE_DSOUND) || defined(HAVE_XAUDIO) || defined(HAVE_WAVEOUT) \
       || defined(HAVE_ASIO)))
+#define GRIFFIN_NEEDS_RTHREADS
 #include "../libretro-common/rthreads/retro_eventcount.c"
 #endif
 #if defined(HAVE_THREADS)
@@ -1231,8 +1299,6 @@ AUDIO
 #include "../audio/audio_upmix.c"
 #include "../audio/audio_stretch.c"
 #include "../audio/audio_speed_lpf.c"
-#include "../audio/audio_pipeline_stretch.c"
-#include "../audio/audio_binaural.c"
 #if defined(__PS3__) || defined (__PSL1GHT__)
 #include "../audio/drivers/ps3_audio.c"
 #elif defined(XENON)
@@ -1363,11 +1429,7 @@ MIDI
 DRIVERS
 ============================================================ */
 #ifdef HAVE_MODELINE
-#include "../gfx/modeline/modeline_core.c"
-#include "../gfx/modeline/modeline_monitor.c"
-#include "../gfx/modeline/modeline_list.c"
-#include "../gfx/modeline/modeline_ini.c"
-#include "../gfx/modeline/modeline_edid.c"
+#include "../gfx/modeline/modeline.c"
 #include "../gfx/video_crt_switch.c"
 #ifdef _WIN32
 #include "../gfx/display_servers/win32_modeline_resync.c"
@@ -1380,12 +1442,12 @@ DRIVERS
 #include "../gfx/gfx_display.c"
 #include "../gfx/gfx_instrument.c"
 #include "../gfx/gfx_surface.c"
-#include "../gfx/gfx_surface_player.c"
+#include "../gfx/video_screen_images.c"
+#include "../gfx/video_screen_shaders.c"
 #include "../gfx/gfx_thumbnail.c"
-#include "../gfx/gfx_media_controls.c"
-#include "../gfx/gfx_media_display.c"
-#include "../gfx/gfx_media_player.c"
-#include "../gfx/gfx_media_cpu.c"
+#include "../gfx/gfx_thumbnail_match.c"
+#include "../gfx/gfx_thumbnail_results.c"
+#include "../gfx/gfx_media.c"
 #include "../gfx/gfx_anim_preview.c"
 
 /* rflac is used by the audio mixer (HAVE_RFLAC) and by the CHD FLAC
@@ -1485,10 +1547,25 @@ DYNAMIC
 /*============================================================
 CORES
 ============================================================ */
-#ifdef HAVE_FFMPEG
+#if defined(HAVE_MENU) && defined(HAVE_AUDIOMIXER)
+#if !defined(HAVE_FILTERS_BUILTIN) || !defined(HAVE_DSP_FILTER)
+/* The built-in equalizer already includes the FFT implementation. */
+#include "../libretro-common/audio/dsp_filters/fft/fft.c"
+#endif
+#include "../gfx/gfx_music_visualizer.c"
+#include "../gfx/gfx_music_player.c"
+#include "../gfx/gfx_music_gpu.c"
+#endif
+#ifdef HAVE_FFMPEG_CORE
 #include "../cores/libretro-ffmpeg/ffmpeg_core.c"
 #endif
 
+#ifdef HAVE_RDVDPLAYER
+#include "../libretro-common/media/dvd_media.c"
+#endif
+#ifdef HAVE_MENU_DVD
+#include "../gfx/gfx_dvd_player.c"
+#endif
 #ifdef HAVE_WEBMPLAYER
 #include "../cores/libretro-media/media_core.c"
 #endif
@@ -1508,10 +1585,10 @@ FILE
 #include "../libretro-common/file/file_path_io.c"
 #include "../file_path_special.c"
 #include "../libretro-common/lists/dir_list.c"
+#include "../libretro-common/lists/retro_msort.c"
 #include "../libretro-common/lists/string_list.c"
-#include "../libretro-common/lists/nested_list.c"
 #include "../libretro-common/memory/mempool.c"
-#include "../libretro-common/lists/file_list.c"
+#include "../menu/menu_rows.c"
 #include "../libretro-common/file/retro_dirent.c"
 #include "../libretro-common/file/file_watch.c"
 #include "../libretro-common/streams/file_stream.c"
@@ -1559,6 +1636,8 @@ FRONTEND
 ============================================================ */
 
 #include "../frontend/frontend_driver.c"
+#include "../frontend/clipboard.c"
+#include "../frontend/drivers/clipboard_desktop.c"
 
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
 #include "../frontend/drivers/platform_win32.c"
@@ -1617,6 +1696,20 @@ FRONTEND
 
 #include "../core_info.c"
 #include "../core_backup.c"
+#ifdef HAVE_CORE_SIGNATURES
+/* Signatures verify with crypto/pk.c */
+#ifndef HAVE_CRYPTO
+#error "HAVE_CORE_SIGNATURES needs HAVE_CRYPTO"
+#endif
+#include "../core_signature.c"
+#include "../core_signature_io.c"
+#include "../core_trust_runtime.c"
+#include "../core_install_check.c"
+#ifdef HAVE_CORE_LOAD_CHECK
+#include "../core_load_file.c"
+#include "../core_load_check.c"
+#endif
+#endif
 #include "../core_option_manager.c"
 
 #if defined(HAVE_NETWORKING)
@@ -1644,6 +1737,20 @@ RETROARCH
 ============================================================ */
 #include "../retroarch.c"
 #include "../runloop.c"
+#include "../core_instance.c"
+#ifdef HAVE_LINK
+/* macOS CarbonCore declares crash; libco's amd64.c defines its own */
+#define crash libco_crash
+#include "../libretro-common/libco/libco.c"
+#undef crash
+#endif
+#include "../core_session.c"
+#ifdef HAVE_LINK
+#include "../libretro-common/link/link_bus.c"
+#include "../libretro-common/link/link_sched.c"
+#include "../core_session_bus.c"
+#endif
+#include "../calendar_time.c"
 #ifdef HAVE_RUNAHEAD
 #include "../runahead.c"
 #endif
@@ -1656,6 +1763,8 @@ RETROARCH
 #include "../ui/companion/companion_core.c"
 #include "../ui/companion/companion_thumbs.c"
 #include "../ui/companion/companion_dock.c"
+#include "../ui/companion/companion_controls.c"
+#include "../ui/companion/companion_cheats.c"
 #endif
 #include "../libretro-common/queues/task_queue.c"
 
@@ -1704,39 +1813,84 @@ RECORDING
 #include "../record/record_audio_tap.c"
 #include "../record/record_aac_probe.c"
 #include "../record/record_mp4_audio_edit.c"
-#include "../record/record_mediacodec_encoder.c"
+#include "../record/record_mediacodec.c"
 #include "../record/record_mux_mediacodec.c"
-#include "../record/record_mediacodec_worker.c"
-#include "../record/record_mediacodec_surface.c"
 #include "../record/record_mediacodec_file.c"
-#include "../record/record_mediacodec_file_edit.c"
 #include "../record/record_session_mediacodec.c"
 #include "../record/record_dispatch_mediacodec.c"
 #include "../record/record_gpu_dispatch_mediacodec.c"
-#include "../record/record_mediacodec_gpu_worker.c"
-#include "../record/record_android_capture_config.c"
-#include "../record/record_android_capture_request.c"
-#include "../record/record_android_capture_images.c"
-#include "../record/record_android_capture_submit.c"
-#include "../record/record_android_capture_pipe.c"
-#include "../record/record_android_capture_pool.c"
-#include "../record/record_android_capture_ops.c"
-#include "../record/record_android_capture_egl.c"
-#include "../record/record_android_capture_gl.c"
-#include "../record/record_android_capture_draw.c"
+#include "../record/record_android_capture.c"
+#ifndef HAVE_PYROWAVE
 #include "../record/record_gpu_queue.c"
+#endif
 #include "../record/record_audio_queue.c"
 #endif
 #ifdef HAVE_RECORD_METAL
+#ifndef HAVE_PYROWAVE
 #include "../record/record_gpu_queue.c"
+#endif
 #include "../record/record_audio_queue.c"
 #include "../record/record_gpu_worker_vt.c"
 #include "../record/record_avfoundation_worker.c"
 #include "../record/record_avfoundation_session.c"
 #include "../libretro-common/formats/h265/rh265_sps_crop.c"
+#if defined(HAVE_NETWORKING) && defined(HAVE_RTMP) && defined(HAVE_RFLV)
+#include "../record/record_stream_vt.c"
+#include "../record/record_stream_output_vt.c"
+#include "../record/record_vt_packet.c"
+#include "../libretro-common/net/net_wake.c"
+#endif
 #endif
 #ifdef HAVE_FFMPEG
 #include "../record/drivers/record_ffmpeg.c"
+#endif
+
+#ifdef HAVE_PYROWAVE
+#ifndef HAVE_NETWORKING
+#error PyroWave streaming requires networking
+#endif
+#include "../libretro-common/formats/pyrowave/rpyrowave.c"
+#include "../libretro-common/formats/pyrowave/rpyrowave_image.c"
+#include "../libretro-common/formats/pyrowave/rpyrowave_gpu.c"
+#include "../libretro-common/formats/pyrowave/rpyrowave_stream.c"
+#include "../libretro-common/net/rpyrowave_socket.c"
+#include "../record/record_gpu_queue.c"
+#include "../record/record_pyrowave_core.c"
+#include "../record/record_pyrowave_source.c"
+#include "../record/record_pyrowave_source_d3d12.c"
+#include "../record/record_pyrowave_source_d3d11.c"
+#ifndef HAVE_RECORD_MEDIACODEC
+#include "../record/record_audio_tap.c"
+#endif
+#include "../record/record_pyrowave_video_link.c"
+#include "../record/drivers/record_pyrowave.c"
+#include "../record/record_pyrowave_receiver.c"
+#ifndef HAVE_MDNS
+#define HAVE_MDNS 1
+#endif
+#include "../libretro-common/net/net_mdns.c"
+#include "../libretro-common/net/net_mdns_socket.c"
+#include "../record/record_pyrowave_lan.c"
+#if (!defined(HAVE_OPENGLES) && (defined(HAVE_OPENGL) || defined(HAVE_OPENGL_CORE))) || defined(HAVE_OPENGLES3)
+#include "../record/record_pyrowave_gl.c"
+#ifdef HAVE_OPENGL_CORE
+#include "../record/record_pyrowave_source_gl.c"
+#endif
+#endif
+#ifdef HAVE_VULKAN
+#include "../record/record_pyrowave_vulkan.c"
+#include "../record/record_pyrowave_source_vulkan.c"
+#endif
+#ifdef HAVE_D3D12
+#include "../record/record_pyrowave_d3d12.c"
+#endif
+#ifdef HAVE_D3D11
+#include "../record/record_pyrowave_d3d11.c"
+#endif
+#ifdef HAVE_METAL
+#include "../record/record_pyrowave_metal.c"
+#include "../record/record_pyrowave_metal_runtime.c"
+#endif
 #endif
 
 /*============================================================
@@ -1762,9 +1916,7 @@ THREAD
 #include "../frontend/thread_elevation/rtkit.c"
 #include "../frontend/thread_elevation/eevdf.c"
 #endif
-#elif defined(_WIN32) && !defined(_XBOX) \
-      && (defined(HAVE_DSOUND) || defined(HAVE_XAUDIO) || defined(HAVE_WAVEOUT) \
-      || defined(HAVE_ASIO))
+#elif defined(GRIFFIN_NEEDS_RTHREADS)
 #include "../libretro-common/rthreads/rthreads.c"
 #endif
 
@@ -1781,17 +1933,10 @@ NETPLAY
 #include "../network/netplay/netplay_room_parse.c"
 #include "../libretro-common/net/net_compat.c"
 #include "../libretro-common/net/net_socket.c"
+#include "../libretro-common/net/net_resolve.c"
 #include "../libretro-common/net/net_http.c"
 #ifdef HAVE_RTMP
-#include "../libretro-common/net/net_rtmp_chunk.c"
-#include "../libretro-common/net/net_rtmp_command.c"
-#include "../libretro-common/net/net_rtmp_control.c"
-#include "../libretro-common/net/net_rtmp_handshake.c"
-#include "../libretro-common/net/net_rtmp_publish.c"
-#include "../libretro-common/net/net_rtmp_receive.c"
-#include "../libretro-common/net/net_rtmp_reply.c"
-#include "../libretro-common/net/net_rtmp_session.c"
-#include "../libretro-common/net/net_rtmp_socket.c"
+#include "../libretro-common/net/net_rtmp.c"
 #endif
 #ifdef HAVE_IFINFO
 #include "../libretro-common/net/net_ifinfo.c"
@@ -1835,16 +1980,25 @@ DATA RUNLOOP
 #include "../tasks/task_file_transfer.c"
 #include "../tasks/task_nbio_slice.c"
 #include "../tasks/task_playlist_manager.c"
+#include "../tasks/task_pl_thumbnail_match.c"
 #include "../tasks/task_core_backup.c"
 #ifdef HAVE_TRANSLATE
 #include "../tasks/task_translation.c"
 #endif
 #ifdef HAVE_COMPRESSION
+#include "../tasks/task_decompress_manifest.c"
 #include "../tasks/task_decompress.c"
 #endif
 #include "../tasks/task_database.c"
 #ifdef HAVE_LIBRETRODB
 #include "../tasks/task_database_cue.c"
+#include "../libretro-common/formats/xdvdfs/xdvdfs.c"
+#include "../libretro-common/formats/zar/zar.c"
+#include "../libretro-common/formats/wux/wux.c"
+#include "../libretro-common/formats/zip/rzip_archive.c"
+#endif
+#if defined(HAVE_LIBRETRODB) || defined(HAVE_CHEEVOS)
+#include "../libretro-common/formats/ciso/ciso.c"
 #endif
 #if defined(HAVE_NETWORKING) && defined(HAVE_MENU)
 #include "../tasks/task_core_updater.c"
@@ -1871,6 +2025,7 @@ MENU
 #include "../gfx/widgets/gfx_widget_screenshot.c"
 #endif
 #include "../gfx/widgets/gfx_widget_volume.c"
+#include "../gfx/widgets/gfx_widget_camera_pip.c"
 #include "../gfx/widgets/gfx_widget_generic_message.c"
 #include "../gfx/widgets/gfx_widget_libretro_message.c"
 #include "../gfx/widgets/gfx_widget_progress_message.c"
@@ -1884,16 +2039,17 @@ MENU
 #ifdef HAVE_MENU
 #include "../menu/menu_str.c"
 #include "../menu/menu_driver.c"
+#include "../menu/menu_timedate.c"
 #include "../libretro-common/formats/subtitle/rsubtitle_vtt.c"
-#include "../libretro-common/formats/subtitle/rsubtitle_vtt_css.c"
-#include "../libretro-common/formats/subtitle/rsubtitle_vtt_css_tree.c"
-#include "../libretro-common/formats/subtitle/rsubtitle_vtt_selector.c"
+#include "../libretro-common/formats/subtitle/rsubtitle_ass.c"
 #include "../libretro-common/formats/subtitle/rsubtitle_srt.c"
 #include "../tasks/task_subtitle.c"
 #include "../gfx/gfx_media_subtitle.c"
 #include "../menu/menu_media_controls.c"
 #include "../menu/menu_media_browser.c"
+#ifndef GRIFFIN_SPLIT_MENU
 #include "../menu/menu_setting.c"
+#endif
 #if defined(HAVE_MATERIALUI) || defined(HAVE_XMB) || defined(HAVE_OZONE)
 #include "../menu/menu_screensaver.c"
 #endif
@@ -1926,16 +2082,22 @@ MENU
 #endif
 #endif
 
-#ifdef HAVE_RGUI
+#if defined(HAVE_RGUI) || (defined(HAVE_PIX16) && defined(HAVE_LANGEXTRA))
 #include "../menu/drivers/rgui_bitmapfont.c"
+#endif
+#if defined(HAVE_RGUI) && !defined(GRIFFIN_SPLIT_MENU)
 #include "../menu/drivers/rgui.c"
 #endif
 
-#ifdef HAVE_XMB
+#if defined(HAVE_XMB) && !defined(GRIFFIN_SPLIT_MENU)
 #include "../menu/drivers/xmb.c"
 #endif
 
-#ifdef HAVE_OZONE
+#ifdef HAVE_PIX16
+#include "../menu/drivers/pix16.c"
+#endif
+
+#if defined(HAVE_OZONE) && !defined(GRIFFIN_SPLIT_MENU)
 #include "../menu/drivers/ozone.c"
 #endif
 
@@ -1959,9 +2121,29 @@ DEPENDENCIES
 /* The built-in reader, and the codecs it calls directly. Huffman is not
  * optional: a version 5 map is Huffman-coded, so it is needed to open
  * an image at all. libchdr's own huffman is a different interface and
- * does not serve -- it exports huffman_*, this wants rhuff_*. */
+ * does not serve -- it exports huffman_*, this wants rhuff_*.
+ *
+ * Every codec rchd can call is already in this unit -- deflate and crc32
+ * always, rflac whenever HAVE_CHD is, rzstd with HAVE_RZSTD, r7z_lzma
+ * just below -- so the codecs are switched on here rather than in each
+ * console Makefile, which then needs only HAVE_CHD and HAVE_RCHD. */
+#ifndef HAVE_RCHD_DEFLATE
+#define HAVE_RCHD_DEFLATE 1
+#endif
+#ifndef HAVE_RCHD_LZMA
+#define HAVE_RCHD_LZMA 1
+#endif
+#ifndef HAVE_RCHD_FLAC
+#define HAVE_RCHD_FLAC 1
+#endif
+#if defined(HAVE_RZSTD) && !defined(HAVE_RCHD_ZSTD)
+#define HAVE_RCHD_ZSTD 1
+#endif
 #include "../libretro-common/encodings/encoding_huffman.c"
 #include "../libretro-common/formats/chd/rchd.c"
+/* rchd's LZMA codec, built here whether or not the 7z backend is. */
+#define GRIFFIN_HAVE_R7Z_LZMA 1
+#include "../libretro-common/formats/7z/r7z_lzma.c"
 #else
 #include "../libretro-common/formats/libchdr/libchdr_zlib.c"
 #include "../libretro-common/formats/libchdr/libchdr_bitstream.c"
@@ -2142,6 +2324,10 @@ CLOUD SYNC
 #include "../network/cloud_sync/nfs.c"
 #endif
 #ifdef HAVE_S3
+/* SigV4 signs with crypto/kdf.c's SHA-256 and HMAC */
+#ifndef HAVE_CRYPTO
+#error "HAVE_S3 needs HAVE_CRYPTO"
+#endif
 #include "../network/cloud_sync/s3.c"
 #endif
 #endif

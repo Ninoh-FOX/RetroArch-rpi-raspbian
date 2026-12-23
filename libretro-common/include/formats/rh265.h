@@ -1,20 +1,31 @@
 /* rh265 -- self-contained H.265/HEVC decoder for libretro-common.
  *
- * Main and Main 10 profile, 4:2:0 at 8 and 10 bits: I, P and B slices
+ * Software reconstruction of monochrome, 4:2:0, 4:2:2 and jointly coded
+ * 4:4:4 at 8 through 16 bits: I, P and B slices
  * with the full intra toolset, merge and AMVP with temporal
  * candidates, weighted prediction, the 4x4 DST and 4/8/16/32 inverse
  * DCTs, transform skip, sign-data hiding, cu_qp_delta quantisation
- * groups, explicit scaling lists, transquant bypass, constrained intra
- * prediction, multiple slices, wavefront-coded pictures, the in-loop
+ * groups, explicit scaling lists, PCM, transquant bypass, constrained intra
+ * prediction, independent and dependent slice segments, uniform and nonuniform tiles,
+ * wavefront-coded pictures, the in-loop
  * deblocking filter and sample-adaptive offset. Short- and long-term
  * reference pictures are supported. Pictures decode
- * concurrently on a thread pool (rh265_video_set_thread_pool). Every
- * supported fixture is checked against FFmpeg to the sample by the
- * oracle in samples/formats/h265.
+ * concurrently on a thread pool (rh265_video_set_thread_pool).
+ * Main/Main10 tile fixtures are checked against FFmpeg to the sample;
+ * combined tiles+WPP uses the test encoder's reconstruction as its oracle.
+ *
+ * Range extensions supported in software include extended-precision
+ * transforms, implicit intra and explicit inter residual DPCM, separate
+ * luma/chroma SAO offset scales, and joint 4:4:4 cross-component
+ * prediction. Transform skip supports 4x4 blocks. The remaining SPS
+ * range extension tools and chroma QP offset lists are refused when
+ * signalled.
  *
  * Out-of-scope streams are refused at the parameter-set or slice level
- * rather than decoded wrongly: 4:2:2/4:4:4/monochrome, other bit
- * depths, tiles, dependent slice segments and PCM.
+ * rather than decoded wrongly: separate-colour-plane 4:4:4, other bit
+ * depths and unequal component depths. The common hardware wrapper
+ * accepts 8- and 10-bit 4:2:0 and refuses PCM-enabled streams and tiled pictures.
+ * Monochrome software output shares a neutral plane between the U and V views.
  *
  * The persistent video API mirrors rh264_video/rvp8_video so a demuxer
  * (e.g. the MP4 glue in rmp4_video.c) can dispatch H.265 the same way:
@@ -38,6 +49,7 @@
 #include <formats/video_hw_frame.h>
 
 #include <retro_common_api.h>
+#include <retro_inline.h>
 
 RETRO_BEGIN_DECLS
 
@@ -144,7 +156,7 @@ typedef struct rh265_slice_info
 {
    size_t header_bytes, header_bits;
    int nal_type, temporal_id, reference, irap, idr;
-   int first_slice_in_pic, no_output_of_prior_pics, pps_id;
+   int first_slice_in_pic, dependent_segment, no_output_of_prior_pics, pps_id;
    int slice_segment_address, slice_type, pic_output_flag, poc_lsb;
    int short_term_rps_sps_idx, predictor_delta_pocs;
    unsigned short_term_rps_bits;
@@ -160,9 +172,37 @@ typedef struct rh265_slice_info
  * bytes; header bits count unescaped syntax including byte alignment.
  * Headers over 64 KiB are refused. Return 0, -1 malformed/missing input,
  * or -2 unsupported syntax. Failure clears out; payload validity is not
- * established. Long-term metadata includes SPS and slice-signaled entries. */
+ * established. Long-term metadata includes SPS and slice-signaled entries.
+ * Parse segments in bitstream order: dependent headers inherit the preceding
+ * slice header on this owner thread. A first segment starts new history; a
+ * failed header invalidates it. Repeating an access unit from its first
+ * segment is safe. Prediction/CABAC state belongs to the decode path. */
 int rh265_video_get_slice(rh265_video *v, const uint8_t *nal, size_t len,
       rh265_slice_info_t *out);
+
+#define RH265_SLICE_ENTRY_POINTS_MAX 1056
+
+typedef struct rh265_slice_decode
+{
+   rh265_slice_info_t picture;
+   int qp, cb_qp_offset, cr_qp_offset;
+   int deblocking_filter_disabled, beta_offset_div2, tc_offset_div2;
+   int loop_filter_across_slices, sao_luma, sao_chroma, temporal_mvp;
+   int num_refs[2], list_modified[2], mvd_l1_zero, cabac_init;
+   int collocated_from_l0, collocated_ref_idx, max_merge;
+   int weighted, luma_log2_denom, chroma_log2_denom;
+   unsigned num_entry_points;
+   int16_t luma_weight[2][16], luma_offset[2][16];
+   int16_t chroma_weight[2][16][2], chroma_offset[2][16][2];
+   uint8_t list_entry[2][16];
+} rh265_slice_decode_t;
+
+/* Owner-thread slice metadata; no allocation, pixels or DPB advancement.
+ * Outputs must not overlap the NAL or each other. Entry values are escaped-byte
+ * lengths between substreams. Same status as get_slice: failure clears out and
+ * leaves entries unchanged. Header validity does not validate CABAC payload. */
+int rh265_video_get_slice_decode(rh265_video *v, const uint8_t *nal, size_t len,
+      rh265_slice_decode_t *out, uint32_t *entries, unsigned capacity);
 
 typedef struct rh265_nal
 {
@@ -183,6 +223,7 @@ typedef struct rh265_access_unit
    size_t coded_bytes;
    unsigned num_slices;
    int intra;
+   unsigned slice_types; /* Bit 0 B, bit 1 P, bit 2 I; all slices. */
 } rh265_access_unit_t;
 
 /* Describe one picture on the decoder owner thread without advancing its
@@ -242,6 +283,17 @@ int rh265_video_drain(rh265_video *v);
 int rh265_video_decode_timed(rh265_video *v, const uint8_t *data, size_t len,
       int64_t timestamp, int64_t *output_timestamp);
 int rh265_video_drain_timed(rh265_video *v, int64_t *output_timestamp);
+/* Opt-in input pipelining: hardware 0 also consumes accepted input while
+ * output is not ready. 2/3 still require an identical-packet retry.
+ * Timestamp and software behavior follow decode_timed. */
+int rh265_video_decode_timed_ahead(rh265_video *v, const uint8_t *data,
+      size_t len, int64_t timestamp, int64_t *output_timestamp);
+/* Timed decode/drain without exporting a hardware output lease. The display
+ * timestamp still advances; CPU decoding and busy retry rules are unchanged. */
+int rh265_video_decode_timed_discard(rh265_video *v, const uint8_t *data,
+      size_t len, int64_t timestamp, int64_t *output_timestamp);
+int rh265_video_drain_timed_discard(rh265_video *v, int64_t *output_timestamp);
+
 
 typedef struct rh265_output_timing
 {
@@ -259,7 +311,7 @@ int rh265_video_output_timing_advance(const rh265_video *v,
       int64_t timestamp, int64_t after);
 
 /* Borrow a decoded plane (0=Y, 1=U, 2=V). Valid until the next decode call. */
-/* Active luma bit depth of the stream (8 or 10).  At 10 bits the
+/* Active luma bit depth of the stream (8 through 16). Above 8 bits the
  * plane pointers reference uint16_t samples: cast the returned byte
  * pointer and index with the sample stride. */
 /* While @skip is set, a sub-layer non-reference picture (TRAIL_N and
@@ -278,6 +330,13 @@ unsigned rh265_video_reorder_depth(const rh265_video *v);
 
 const uint8_t *rh265_video_plane(const rh265_video *v, int plane,
       int *stride, int *width, int *height);
+
+/* Acquire on the decode owner thread after a software picture is emitted.
+ * Planes stay immutable through later decoding, reset and decoder close.
+ * Release each successful lease exactly once, on any thread. Hardware output
+ * cannot be retained through this CPU-plane API. */
+void *rh265_video_retain_planes(const rh265_video *v);
+void rh265_video_release_planes(void *owner);
 
 void rh265_video_close(rh265_video *v);
 
@@ -324,6 +383,14 @@ int rh265_video_set_hw(rh265_video *v, int enable);
 int rh265_video_is_hw(const rh265_video *v);
 /* Transfer the displayed lease once; caller imports or abandons it. */
 int rh265_video_hw_frame(rh265_video *v, video_hw_frame_t *out);
+
+/* Whether an hvcC record (ISO/IEC 14496-15) describes 8-bit 4:2:0
+ * pictures: its chromaFormat and both bit depths. */
+static INLINE int rh265_hvcc_is_420_8bit(const uint8_t *b, size_t size)
+{
+   return b && size >= 23 && b[0] == 1 && (b[16] & 3) == 1
+      && !(b[17] & 7) && !(b[18] & 7);
+}
 
 RETRO_END_DECLS
 

@@ -312,20 +312,12 @@ MSG_HASH(
    "cb_core_system_files_list"
    )
 MSG_HASH(
-   MENU_ENUM_LABEL_CB_CORE_THUMBNAILS_DOWNLOAD,
-   "cb_core_thumbnails_download"
-   )
-MSG_HASH(
    MENU_ENUM_LABEL_CB_CORE_UPDATER_DOWNLOAD,
    "cb_core_updater_download"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_CB_CORE_UPDATER_LIST,
    "cb_core_updater_list"
-   )
-MSG_HASH(
-   MENU_ENUM_LABEL_CB_DOWNLOAD_URL,
-   "cb_download_url"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_CB_LAKKA_DOWNLOAD,
@@ -681,6 +673,14 @@ MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_SELECT_RESERVED_DEVICE,
    "deferred_dropdown_box_list_input_select_reserved_device"
    )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS,
+   "deferred_dropdown_box_list_input_plays_as"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_PLAYS_AS_ADD,
+   "deferred_dropdown_box_list_input_plays_as_add"
+   )
 #ifdef ANDROID
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_DROPDOWN_BOX_LIST_INPUT_SELECT_PHYSICAL_KEYBOARD,
@@ -740,6 +740,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_LIST,
    "deferred_video_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_LIST,
+   "deferred_cheat_file_load_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_CHEAT_FILE_LOAD_APPEND_LIST,
+   "deferred_cheat_file_load_append_list"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_EXPLORE_LIST,
@@ -894,6 +902,14 @@ MSG_HASH(
    "deferred_input_retropad_binds"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_INPUT_CONTROLLERS_LIST,
+   "deferred_input_controllers_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_INPUT_HEADSET_CONTROLS_LIST,
+   "deferred_input_headset_controls_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_INPUT_HOTKEY_BINDS_LIST,
    "deferred_input_hotkey_binds"
    )
@@ -1000,6 +1016,14 @@ MSG_HASH(
    "deferred_subsystem_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_SESSION_SETUP,
+   "deferred_session_setup"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_SESSION_CORE_LIST,
+   "deferred_session_core_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_NETWORK_HOSTING_SETTINGS_LIST,
    "deferred_network_hosting_settings_list"
    )
@@ -1036,6 +1060,10 @@ MSG_HASH(
    "deferred_overlay_lightgun_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_OVERLAY_EDITOR_LIST,
+   "deferred_overlay_editor_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_OVERLAY_MOUSE_SETTINGS_LIST,
    "deferred_overlay_mouse_settings_list"
    )
@@ -1070,6 +1098,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_MIDI_SETTINGS_LIST,
    "deferred_midi_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_CAMERA_SETTINGS_LIST,
+   "deferred_camera_settings_list"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_RDB_ENTRY_DETAIL,
@@ -1128,6 +1160,10 @@ MSG_HASH(
    "deferred_user_binds_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_INPUT_PORT_CONTROLLERS_LIST,
+   "deferred_input_port_controllers_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_USER_INTERFACE_SETTINGS_LIST,
    "deferred_user_interface_settings_list"
    )
@@ -1156,6 +1192,10 @@ MSG_HASH(
    "deferred_video_output_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_THREADING_SETTINGS_LIST,
+   "deferred_video_threading_settings_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_SCALING_SETTINGS_LIST,
    "deferred_video_scaling_settings_list"
    )
@@ -1164,20 +1204,104 @@ MSG_HASH(
    "deferred_video_hdr_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+   "deferred_video_hdr_display_settings_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_STEREO_SETTINGS_LIST,
    "deferred_video_stereo_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_GAME_SCREENS_SETTINGS_LIST,
+   "deferred_video_game_screens_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_HEADSET_SETTINGS_LIST,
+   "deferred_video_headset_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SETTINGS_LIST,
+   "deferred_video_screen_settings_list"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_VIDEO_SCREEN_SHADER_LIST,
+   "deferred_video_screen_shader_list"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_DLSS_NR_SETTINGS_LIST,
    "deferred_video_dlss_nr_settings_list"
    )
 MSG_HASH(
-   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MODE,
-   "video_screen%u_window_mode"
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS,
+   "video_hdr_display%u_settings"
    )
 MSG_HASH(
-   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_MONITOR,
-   "video_screen%u_window_monitor"
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MODE,
+   "video_hdr_display_mode"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_PAPER_WHITE_NITS,
+   "video_hdr_display_paper_white_nits"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_MENU_NITS,
+   "video_hdr_display_menu_nits"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS,
+   "video_screen%u_settings"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY,
+   "video_screen%u_display"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER,
+   "video_screen%u_corner"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_SIZE,
+   "video_screen%u_size"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_OPACITY,
+   "video_screen%u_opacity"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_SHADER,
+   "video_screen%u_shader"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_FILTER,
+   "video_screen%u_filter"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_INTEGER,
+   "video_screen%u_integer"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN,
+   "video_screen%u_window_fullscreen"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X,
+   "video_screen%u_window_x"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y,
+   "video_screen%u_window_y"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH,
+   "video_screen%u_window_width"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT,
+   "video_screen%u_window_height"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_MENU_DISPLAY,
+   "video_menu_display"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_VIDEO_SYNCHRONIZATION_SETTINGS_LIST,
@@ -1220,6 +1344,10 @@ MSG_HASH(
    "disk_tray_insert"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DISK_INSERT_PENDING,
+   "disk_insert_pending"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DISK_IMAGE_APPEND,
    "disk_image_append"
    )
@@ -1230,6 +1358,26 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_SUBSYSTEM_LOAD,
    "subsystem_load"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_SESSION_CORE,
+   "session_core"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_SESSION_ADD_ROM,
+   "session_add_rom"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_SESSION_CLEAR,
+   "session_clear"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_SESSION_START,
+   "session_start"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_SESSION_START_WITH_CONTENT,
+   "session_start_with_content"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_DISK_OPTIONS,
@@ -1266,6 +1414,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_CORE_OPTION_CATEGORY_ENABLE,
    "core_option_category_enable"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_CORE_FIRMWARE_NOTIFICATION_ENABLE,
+   "core_firmware_notification_enable"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_CORE_INFO_CACHE_ENABLE,
@@ -1488,6 +1640,14 @@ MSG_HASH(
    "input_device_reservation_type_p%u"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_PLAYS_AS,
+   "input_plays_as"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_PLAYS_AS_ADD,
+   "input_plays_as_add"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_INPUT_MOUSE_INDEX,
    "input_player%u_mouse_index"
    )
@@ -1564,8 +1724,16 @@ MSG_HASH(
    "overlay_show_mouse_cursor"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_ALLOW_ANIMATED_IMAGES,
+   "input_overlay_allow_animated_images"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_INPUT_OVERLAY_AUTO_ROTATE,
    "input_overlay_auto_rotate"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_INPUT_OVERLAY_TOUCH_SCREEN,
+   "input_overlay_touch_screen"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_INPUT_OSK_OVERLAY_AUTO_SCALE,
@@ -2116,6 +2284,10 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_RDB_ENTRY_VEHICULAR,
    "rdb_entry_vehicular"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_RDB_ENTRY_TAGS,
+   "rdb_entry_tags"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_RDB_ENTRY_MAX_USERS,
@@ -2931,6 +3103,10 @@ MSG_HASH(
    "video_shader_scale_pass"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_VIDEO_SHADER_SIMULATED_RES_PASS,
+   "video_shader_simulated_res_pass"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_VIDEO_SHARED_CONTEXT,
    "video_shared_context"
    )
@@ -3067,6 +3243,14 @@ MSG_HASH(
 MSG_HASH(
    MENU_ENUM_LABEL_CORE_LOCK,
    "core_lock"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_CORE_SIGNATURE_CHECK,
+   "core_signature_check"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_CORE_TRUST,
+   "core_trust"
    )
 MSG_HASH(
    MENU_ENUM_LABEL_CORE_SET_STANDALONE_EXEMPT,
@@ -3747,6 +3931,10 @@ MSG_HASH(
    "deferred_audio_output_settings_list"
    )
 MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_AUDIO_THREADING_SETTINGS_LIST,
+   "deferred_audio_threading_settings_list"
+   )
+MSG_HASH(
    MENU_ENUM_LABEL_DEFERRED_AUDIO_SYNCHRONIZATION_SETTINGS_LIST,
    "deferred_audio_synchronization_settings_list"
    )
@@ -3861,6 +4049,55 @@ MSG_HASH(
    )
 #endif
 
+MSG_HASH(
+   MENU_ENUM_LABEL_PYROWAVE_DEVICES,
+   "pyrowave_devices"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PYROWAVE_SEND,
+   "pyrowave_send"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PYROWAVE_ACCEPT,
+   "pyrowave_accept"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PYROWAVE_DECLINE,
+   "pyrowave_decline"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PYROWAVE_STOP,
+   "pyrowave_stop"
+   )
+
+MSG_HASH(
+   MENU_ENUM_LABEL_PLAYLIST_VIEW_SORT,
+   "playlist_view_sort"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PLAYLIST_VIEW_GROUP,
+   "playlist_view_group"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_PLAYLIST_VIEW_FOLDER,
+   "playlist_view_folder"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_FOLDER,
+   "deferred_playlist_view_folder"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_OPTIONS,
+   "deferred_playlist_view_options"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_SORT,
+   "deferred_playlist_view_sort"
+   )
+MSG_HASH(
+   MENU_ENUM_LABEL_DEFERRED_PLAYLIST_VIEW_GROUP,
+   "deferred_playlist_view_group"
+   )
 #ifdef HAVE_POCKET_MENU
 MSG_HASH(
    MENU_ENUM_LABEL_POCKET_MENU,

@@ -165,13 +165,13 @@ static void ctr_csnd_audio_free(void *data)
    free(ctr);
 }
 
-/* How many 1 ms polls a blocking write waits for the play position to
- * advance before giving up on it. */
+/* How many computed waits a blocking write makes for the play position
+ * to advance before giving up on it. */
 #define CTR_CSND_AUDIO_WAIT_LAPS 2000
 
 static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
 {
-   unsigned int i;
+   size_t remaining;
    const uint16_t          *src = buf;
    ctr_csnd_audio_t        *ctr = (ctr_csnd_audio_t*)data;
 
@@ -192,9 +192,12 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
          ctr->pos = (ctr->playpos + (CTR_CSND_AUDIO_COUNT >> 1)) & CTR_CSND_AUDIO_COUNT_MASK;
       else
       {
-         /* Poll the play position while CSND plays this out, capped: a
-          * position that has stopped advancing never satisfies the test
-          * below, and the write then returns having written nothing. */
+         /* Wait while CSND plays this out, capped: a position that has
+          * stopped advancing never satisfies the test below, and the
+          * write then returns having written nothing. The one timed
+          * wait in the driver, and the only way: CSND offers no
+          * interrupt, event or callback, and it is the sound a 3DS
+          * without the DSP firmware has. */
          int laps = CTR_CSND_AUDIO_WAIT_LAPS;
          do
          {
@@ -221,36 +224,25 @@ static ssize_t ctr_csnd_audio_write(void *data, const void *buf, size_t len)
       }
    }
 
-   for (i = 0; i < (len >> 1); i += 2)
+   /* Each channel has one contiguous span, or two across the wrap.
+    * Deinterleave and flush the same span before advancing the cursor. */
+   remaining = len / CTR_CSND_AUDIO_FRAME_BYTES;
+   while (remaining)
    {
-      ctr->l[ctr->pos] = src[i];
-      ctr->r[ctr->pos] = src[i + 1];
-      ctr->pos++;
-      ctr->pos &= CTR_CSND_AUDIO_COUNT_MASK;
-   }
-
-   {
-      /* Flush only the region just written (split at the ring wrap)
-       * rather than both full channel buffers on every write.  The
-       * ring is 2048 samples per channel and a typical write is a few
-       * hundred frames, so the full-buffer flush pushed ~8 KiB of
-       * lines per call where under 2 KiB carry new data. */
-      uint32_t start  = (ctr->pos - (uint32_t)(len >> 2))
-            & CTR_CSND_AUDIO_COUNT_MASK;
-      uint32_t frames = (uint32_t)(len >> 2);
-      if (start + frames > CTR_CSND_AUDIO_COUNT)
+      size_t i;
+      size_t span = CTR_CSND_AUDIO_COUNT - ctr->pos;
+      if (span > remaining)
+         span = remaining;
+      for (i = 0; i < span; i++)
       {
-         uint32_t first = CTR_CSND_AUDIO_COUNT - start;
-         GSPGPU_FlushDataCache(ctr->l + start, first * sizeof(int16_t));
-         GSPGPU_FlushDataCache(ctr->r + start, first * sizeof(int16_t));
-         GSPGPU_FlushDataCache(ctr->l, (frames - first) * sizeof(int16_t));
-         GSPGPU_FlushDataCache(ctr->r, (frames - first) * sizeof(int16_t));
+         ctr->l[ctr->pos + i] = src[i * 2];
+         ctr->r[ctr->pos + i] = src[i * 2 + 1];
       }
-      else
-      {
-         GSPGPU_FlushDataCache(ctr->l + start, frames * sizeof(int16_t));
-         GSPGPU_FlushDataCache(ctr->r + start, frames * sizeof(int16_t));
-      }
+      GSPGPU_FlushDataCache(ctr->l + ctr->pos, span * sizeof(int16_t));
+      GSPGPU_FlushDataCache(ctr->r + ctr->pos, span * sizeof(int16_t));
+      ctr->pos = (ctr->pos + span) & CTR_CSND_AUDIO_COUNT_MASK;
+      src += span * 2;
+      remaining -= span;
    }
 
    return len;

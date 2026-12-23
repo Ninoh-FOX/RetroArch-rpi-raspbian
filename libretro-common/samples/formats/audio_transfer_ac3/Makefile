@@ -35,6 +35,14 @@ OBJS := $(call sample_objs,$(SOURCES_C:.c=.o))
 
 all: $(TARGET)
 
+ifeq ($(shell uname -s),Linux)
+audio_transfer_ac3_test.o: CFLAGS += -DRAC3_TEST_ALLOCS
+$(TARGET): LDFLAGS += -Wl,--wrap=malloc
+endif
+
+audio_transfer_ac3_test.o: ../ac3/ecpl_fixture.h
+$(call sample_objs,$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.o) $(call sample_objs,$(LIBRETRO_COMM_DIR)/formats/audio_transfer.o) mp4_test$(EXE): $(LIBRETRO_COMM_DIR)/formats/ac3/rac3_output.h
+
 %.o: %.c
 	$(CC) $(INCDIRS) $(CFLAGS) $(flags) -c -o$@ $<
 
@@ -52,6 +60,15 @@ check: $(TARGET)
 clean:
 	rm -rf $(SAMPLE_OBJDIR)
 	rm -f $(OBJS)
+	rm -f mp4_test mp4_test.exe
 	rm -f $(TARGET)
 
 .PHONY: clean all check
+
+MP4_SOURCES := mp4_test.c $(filter-out audio_transfer_ac3_test.c,$(SOURCES_C)) $(LIBRETRO_COMM_DIR)/formats/mp4/rmp4.c
+mp4_test$(EXE): $(MP4_SOURCES)
+	$(CC) $(CFLAGS) $(flags) -DHAVE_RMP4 $(MP4_SOURCES) -o $@ $(LDFLAGS)
+check: mp4-check
+mp4-check: mp4_test$(EXE)
+	python3 mp4_test.py --test ./mp4_test$(EXE) --runner "$(RUNNER)"
+.PHONY: mp4-check

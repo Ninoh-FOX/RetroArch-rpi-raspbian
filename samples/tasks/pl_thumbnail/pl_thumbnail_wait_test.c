@@ -1,5 +1,5 @@
 /* The playlist thumbnail tasks waiting on their transfers, on the
- * threaded task queue.
+ * threaded task queue, and a finished one on the unthreaded queue.
  *
  * The suite includes tasks/task_pl_thumbnail_download.c so it can run
  * the per-entry handler on a handle it builds, against the real queue.
@@ -12,7 +12,11 @@
  *    transfer's callback wakes it - a few passes per thumbnail, not one
  *    per worker spin;
  *  - cancel: a task cancelled with a transfer in flight finishes only
- *    after the transfer's callback, which writes into the task's handle.
+ *    after the transfer's callback, which writes into the task's handle;
+ *  - finished: a playlist download finished with its retirement still
+ *    to come has freed its playlist but keeps the handle a push's
+ *    finder reads;
+ *  - finished, unthreaded: the same on the unthreaded queue.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,8 +72,13 @@ static void transfer_callback(retro_task_t *task, void *task_data,
       void *user_data, const char *err)
 {
    struct transfer *t = (struct transfer*)task->state;
+   pl_thumb_handle_t *handle = (pl_thumb_handle_t*)t->user_data;
+   http_transfer_data_t response;
    (void)user_data;
-   t->cb(task, task_data, t->user_data, err);
+   (void)task_data;
+   memset(&response, 0, sizeof(response));
+   response.status = handle->http_type == 2 ? 404 : 200;
+   t->cb(task, &response, t->user_data, handle->http_type == 3 ? "disk error" : err);
    retro_atomic_fetch_add_int(&transfer_callbacks, 1);
 }
 
@@ -107,14 +116,33 @@ void *task_push_http_download_file(const char *url, const char *path,
 
 /* ---- the rest of the frontend, stubbed ---- */
 
+void RARCH_DBG(const char *fmt, ...) { (void)fmt; }
 void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
 void RARCH_ERR(const char *fmt, ...) { (void)fmt; }
 const char *msg_hash_to_str(enum msg_hash_enums msg) { (void)msg; return ""; }
-bool path_is_valid(const char *path) { (void)path; return false; }
+bool path_is_valid(const char *path)
+{ return string_is_equal(path, "Lane.lpl"); }
 bool path_mkdir(const char *dir) { (void)dir; return true; }
 void net_http_urlencode_full(char *dst, const char *src, size_t len)
 { strlcpy(dst, src, len); }
 void task_window_progress_cb(retro_task_t *task) { (void)task; }
+
+static retro_atomic_int_t playlists_freed;
+playlist_parse_t *playlist_parse_begin(const playlist_config_t *config)
+{ (void)config; return (playlist_parse_t*)malloc(1); }
+int playlist_parse_step(playlist_parse_t *p,
+      bool (*budget_cb)(void *userdata), void *userdata)
+{ (void)p; (void)budget_cb; (void)userdata; return 1; }
+playlist_t *playlist_parse_end(playlist_parse_t *p)
+{ free(p); return (playlist_t*)malloc(1); }
+void playlist_parse_abort(playlist_parse_t *p) { free(p); }
+void playlist_free(playlist_t *playlist)
+{ free(playlist); retro_atomic_fetch_add_int(&playlists_freed, 1); }
+/* A lane sets these for a playlist of entries that take no transfer */
+size_t stub_playlist_entries;
+bool stub_thumbnails_resolve;
+size_t playlist_size(playlist_t *playlist)
+{ (void)playlist; return stub_playlist_entries; }
 
 /* ---- counting the handler's passes ---- */
 
@@ -134,33 +162,26 @@ uint8_t __wrap_task_get_flags(retro_task_t *task)
 static void parent_callback(retro_task_t *task, void *task_data,
       void *user_data, const char *err)
 {
-   (void)task; (void)task_data; (void)user_data; (void)err;
+   pl_thumb_handle_t *handle = (pl_thumb_handle_t*)task->state;
+   (void)task_data; (void)user_data; (void)err;
+   if (retro_atomic_load_acquire_int(&transfer_callbacks) == 3)
+      CHECK(handle->downloaded_types == pl_thumb_bit(1),
+            "missing or failed file reported as downloaded");
    retro_atomic_store_release_int(&parent_retired_after,
          retro_atomic_load_acquire_int(&transfer_callbacks));
    retro_atomic_store_release_int(&parent_retired, 1);
 }
 
-static void parent_cleanup(retro_task_t *task)
-{
-   pl_thumb_handle_t *pl_thumb = (pl_thumb_handle_t*)task->state;
-   if (pl_thumb)
-      free_pl_thumb_handle(pl_thumb);
-   task->state = NULL;
-}
-
 static retro_task_t *push_entry(void)
 {
-   retro_task_t      *task     = task_init();
-   pl_thumb_handle_t *pl_thumb = (pl_thumb_handle_t*)calloc(1,
-         sizeof(*pl_thumb));
+   retro_task_t *task = pl_thumb_task_new("/tmp/pl_thumbnail_wait_test", "Lane System");
+   pl_thumb_handle_t *pl_thumb = (pl_thumb_handle_t*)task->state;
    gfx_thumbnail_path_data_t *pd = (gfx_thumbnail_path_data_t*)calloc(1,
          sizeof(*pd));
 
    strlcpy(pd->system,           "Lane System",  sizeof(pd->system));
    strlcpy(pd->content_img_full, "entry.png",    sizeof(pd->content_img_full));
    pl_thumb->thumbnail_path_data = pd;
-   pl_thumb->system              = strdup("Lane System");
-   pl_thumb->dir_thumbnails      = strdup("/tmp/pl_thumbnail_wait_test");
    pl_thumb->type_idx            = 1;
    pl_thumb->name_flags          = PLAYLIST_THUMBNAIL_FLAG_FULL_NAME;
    pl_thumb->status              = PL_THUMB_ITERATE_TYPE;
@@ -169,8 +190,7 @@ static retro_task_t *push_entry(void)
 
    task->handler  = task_pl_entry_thumbnail_download_handler;
    task->callback = parent_callback;
-   task->cleanup  = parent_cleanup;
-   task->state    = pl_thumb;
+   task->cleanup  = task_pl_thumb_free;
    task->flags   |= RETRO_TASK_FLG_MUTE;
 
    retro_atomic_store_release_int(&transfers_pushed, 0);
@@ -258,12 +278,230 @@ static void lane_cancel(void)
       fprintf(stderr, "[pass] cancel: the task outlives its transfer's callback\n");
 }
 
+static bool download_finished(retro_task_t *task, void *user_data)
+{
+   (void)user_data;
+   return task->handler == task_pl_thumbnail_download_handler
+      && (task_get_flags(task) & RETRO_TASK_FLG_FINISHED);
+}
+
+static void lane_finished(void)
+{
+   unsigned           had = failures;
+   playlist_config_t  config;
+   task_finder_data_t find_data;
+   retro_time_t       start;
+
+   memset(&config, 0, sizeof(config));
+   strlcpy(config.path, "Lane.lpl", sizeof(config.path));
+   find_data.func     = download_finished;
+   find_data.userdata = NULL;
+   CHECK(task_push_pl_thumbnail_download("Lane System", &config,
+         "/thumbs"), "the playlist download was not pushed");
+   /* No task_queue_check(), so it finishes but is not retired */
+   start = cpu_features_get_time_usec();
+   while (!task_queue_find(&find_data)
+         && cpu_features_get_time_usec() - start < 2000000)
+      retro_sleep(1);
+   CHECK(task_queue_find(&find_data), "the playlist download did not finish");
+   /* Let the worker get past the rest of the handler */
+   retro_sleep(20);
+   CHECK(retro_atomic_load_acquire_int(&playlists_freed) == 1,
+         "the finished download's playlist waits for its retirement");
+   CHECK(!task_push_pl_thumbnail_download("Lane System", &config,
+         "/thumbs"), "a second download of the playlist was pushed");
+   task_queue_wait(NULL, NULL);
+   CHECK(retro_atomic_load_acquire_int(&playlists_freed) == 1,
+         "the playlist was freed %d times",
+         retro_atomic_load_acquire_int(&playlists_freed));
+   if (failures == had)
+      fprintf(stderr, "[pass] finished: its playlist is freed, its handle "
+            "outlives the handler\n");
+}
+
+static void finish_now(retro_task_t *task)
+{
+   task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static void lane_finished_unthreaded(void)
+{
+   unsigned           had   = failures;
+   retro_task_t      *ahead = task_init();
+   playlist_config_t  config;
+
+   CHECK(ahead, "no task to finish first");
+   if (!ahead)
+      return;
+   memset(&config, 0, sizeof(config));
+   strlcpy(config.path, "Lane.lpl", sizeof(config.path));
+   retro_atomic_store_release_int(&playlists_freed, 0);
+   task_queue_init(false, NULL);
+   ahead->handler = finish_now;
+   task_queue_push(ahead);
+   CHECK(task_push_pl_thumbnail_download("Lane System", &config,
+         "/thumbs"), "the playlist download was not pushed");
+   /* Both finish; a budget of one retires only the task ahead */
+   task_queue_set_budget(0, 1, 0);
+   task_queue_check();
+   CHECK(retro_atomic_load_acquire_int(&playlists_freed) == 1,
+         "the finished download's playlist waits for its retirement");
+   CHECK(!task_push_pl_thumbnail_download("Lane System", &config,
+         "/thumbs"), "a second download of the playlist was pushed");
+   task_queue_set_budget(0, 0, 0);
+   task_queue_check();
+   task_queue_deinit();
+   CHECK(retro_atomic_load_acquire_int(&playlists_freed) == 1,
+         "the playlist was freed %d times",
+         retro_atomic_load_acquire_int(&playlists_freed));
+   if (failures == had)
+      fprintf(stderr, "[pass] finished, unthreaded: its playlist is freed, "
+            "its handle outlives the handler\n");
+}
+
+static bool download_running(retro_task_t *task, void *data)
+{
+   (void)data;
+   return task->handler == task_pl_thumbnail_download_handler;
+}
+
+/* Entries that take no transfer (here: no thumbnail path resolves) go
+ * as many to a step as the window has room for, not a step a
+ * thumbnail type each. */
+static void lane_batched(void)
+{
+   unsigned           had    = failures;
+   unsigned           ticks  = 0;
+   task_finder_data_t find_data;
+   playlist_config_t  config;
+
+   memset(&config, 0, sizeof(config));
+   strlcpy(config.path, "Lane.lpl", sizeof(config.path));
+   stub_playlist_entries   = 1000;
+   stub_thumbnails_resolve = true;
+   retro_atomic_store_release_int(&transfers_pushed, 0);
+   task_queue_init(false, NULL);
+   CHECK(task_push_pl_thumbnail_download("Lane System", &config,
+         "/thumbs"), "the batched download was not pushed");
+   find_data.func     = download_running;
+   find_data.userdata = NULL;
+   /* A frame apart, as the main loop runs them.  The window grants 4 ms
+    * of work per 16.7 ms of wall time.  Back to back, once a step had
+    * spent it, each step to the end of the period took one entry, so a
+    * TSan build or a busy host took 200 to 400 steps; a frame apart,
+    * 1000 entries take one or two.  The 1000-step cap only stops a
+    * task that never finishes. */
+   while (task_queue_find(&find_data) && ticks < 1000)
+   {
+      task_queue_check();
+      ticks++;
+      retro_sleep(17);
+   }
+   task_queue_deinit();
+   stub_playlist_entries   = 0;
+   stub_thumbnails_resolve = false;
+   CHECK(retro_atomic_load_acquire_int(&transfers_pushed) == 0,
+         "%d transfers", retro_atomic_load_acquire_int(&transfers_pushed));
+   /* One a step was 1 + 5 a entry */
+   CHECK(ticks < 200, "1000 entries took %u steps", ticks);
+   if (failures == had)
+      fprintf(stderr, "[pass] batched: 1000 entries in %u steps\n", ticks);
+}
+
+extern char stub_entry_path[32];
+
+static void lane_entry_key(void)
+{
+   settings_t *settings = config_get_ptr();
+   playlist_t *playlist = playlist_parse_end(playlist_parse_begin(NULL));
+   task_queue_init(false, NULL);
+   stub_playlist_entries = 1;
+   stub_thumbnails_resolve = true;
+   strlcpy(settings->paths.directory_thumbnails, "/thumbs",
+         sizeof(settings->paths.directory_thumbnails));
+   strlcpy(stub_entry_path, "A.lpl", sizeof(stub_entry_path));
+   CHECK(task_push_pl_entry_thumbnail_download("Lane", playlist, 0, false, true),
+         "first entry rejected");
+   CHECK(!task_push_pl_entry_thumbnail_download("Lane", playlist, 0, false, true),
+         "duplicate entry accepted");
+   /* The queued key must survive changes to the caller's path. */
+   stub_entry_path[0] = 'B';
+   CHECK(task_push_pl_entry_thumbnail_download("Lane", playlist, 0, false, true),
+         "same index in another playlist rejected");
+   stub_entry_path[0] = 'C';
+   pl_thumb_resume = cpu_features_get_time_usec() + PL_THUMB_PAUSE_US;
+   CHECK(!task_push_pl_entry_thumbnail_download("Lane", playlist, 0, false, true),
+         "automatic download ignored backoff");
+   CHECK(task_push_pl_entry_thumbnail_download("Lane", playlist, 0, true, false),
+         "manual download blocked by backoff");
+   pl_thumb_resume = 0;
+   playlist_free(playlist);
+   stub_entry_path[0] = '\0';
+   task_queue_reset();
+   task_queue_check();
+   task_queue_deinit();
+}
+
+static void lane_automatic(void)
+{
+   static gfx_thumbnail_path_data_t pd;
+   static pl_thumb_handle_t handle;
+   gfx_thumbnail_dir_config_t cfg;
+   unsigned i;
+   retro_time_t now = cpu_features_get_time_usec();
+   memset(&cfg, 0, sizeof(cfg));
+   cfg.gfx_thumbnails = 3;
+   cfg.menu_icon_thumbnails = 2;
+   CHECK(pl_thumb_requested(&pd, &cfg, false) == (1u << 3),
+         "unused title and screenshot slots requested");
+   pd.playlist_left_mode = PLAYLIST_THUMBNAIL_MODE_SCREENSHOTS;
+   pd.playlist_right_mode = PLAYLIST_THUMBNAIL_MODE_OFF;
+   CHECK(pl_thumb_requested(&pd, &cfg, true) == ((1u << 1) | (1u << 2)),
+         "playlist overrides or icon slot ignored");
+   CHECK(pl_thumb_remote("remote-56dd9ba6", "au30sec.mp4")
+         && pl_thumb_remote("history", "HTTPS://example.org/a.mp4")
+         && !pl_thumb_remote("remote-games", "games/a.rom"),
+         "wrong remote classification");
+
+   handle.thumbnail_path_data = &pd;
+   handle.name_flags = PLAYLIST_THUMBNAIL_FLAG_STD_NAME;
+   handle.http_type = 1;
+   handle.requested_types = (1u << 1) | (1u << 3);
+   strlcpy(pd.system, "A", sizeof(pd.system));
+   strlcpy(pd.content_img, "Test.png", sizeof(pd.content_img));
+   pl_thumb_result(&handle, 404, now);
+   CHECK(pl_thumb_uncached(&handle, now) == (1u << 3), "404 affected another type");
+   pd.system[0] = 'B';
+   CHECK(pl_thumb_uncached(&handle, now) == handle.requested_types,
+         "same filename on another system suppressed");
+   pd.system[0] = 'A';
+   CHECK(pl_thumb_uncached(&handle, now + PL_THUMB_DAY_US) == handle.requested_types,
+         "cached miss did not expire");
+   pl_thumb_result(&handle, 200, now);
+   CHECK(pl_thumb_uncached(&handle, now) == handle.requested_types,
+         "success did not invalidate a miss");
+   for (i = 0; i < 12; i++)
+      pl_thumb_result(&handle, 503, now);
+   CHECK(!pl_thumb_backoff(now), "one system paused all downloads");
+   pd.system[0] = 'B';
+   pl_thumb_result(&handle, 503, now);
+   CHECK(pl_thumb_backoff(now), "repeated errors did not pause downloads");
+   CHECK(pl_thumb_uncached(&handle, now) == handle.requested_types,
+         "temporary error cached as a miss");
+   CHECK(!pl_thumb_backoff(now + PL_THUMB_PAUSE_US), "backoff did not expire");
+}
+
 int main(void)
 {
    task_queue_init(true, NULL);
    lane_waiting();
    lane_cancel();
+   lane_finished();
    task_queue_deinit();
+   lane_finished_unthreaded();
+   lane_batched();
+   lane_entry_key();
+   lane_automatic();
 
    if (failures)
    {

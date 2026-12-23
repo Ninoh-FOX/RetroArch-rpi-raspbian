@@ -16,6 +16,7 @@
  */
 
 #include <math.h>
+#include <string/stdstring.h>
 #include <string.h>
 
 #include <VG/openvg.h>
@@ -107,8 +108,8 @@ static void vg_set_nonblock_state(void *data, bool state,
 
 static INLINE bool vg_query_extension(const char *ext)
 {
-   const char *str = (const char*)vgGetString(VG_EXTENSIONS);
-   bool ret = str && strstr(str, ext);
+   bool ret = string_has_token(
+         (const char*)vgGetString(VG_EXTENSIONS), ' ', ext);
    RARCH_LOG("[VG] Querying VG extension: %s => %s.\n",
          ext, ret ? "exists" : "doesn't exist");
 
@@ -251,7 +252,7 @@ static void *vg_init(const video_info_t *video)
    if (video->font_enable)
       vg_font_init(vg, *path_font ? path_font : NULL, video_font_size);
 
-   if (vg_query_extension("KHR_EGL_image")
+   if (vg_query_extension("VG_KHR_EGL_image")
          && vg->ctx_driver->image_buffer_init
          && vg->ctx_driver->image_buffer_init(vg->ctx_data, (void*)video))
    {
@@ -382,7 +383,7 @@ static void vg_render_msg(vg_t *vg, const char *msg, size_t msg_len,
    float off_y                       = 0.0f;
    float line_x                      = 0.0f;
    float line_y                      = 0.0f;
-   float x0, y0, scale;
+   float x0, y0, scale, scale_x;
    bool atlas_ok                     = true;
    int pass;
 
@@ -391,6 +392,7 @@ static void vg_render_msg(vg_t *vg, const char *msg, size_t msg_len,
 
    font_driver_resolve_params(params, &rp);
    scale   = rp.scale;
+   scale_x = scale * rp.x_scale;
    x0      = rp.x * (float)width;
    y0      = rp.y * (float)height;
    glyph_q = get_glyph(font_data, '?');
@@ -415,7 +417,7 @@ static void vg_render_msg(vg_t *vg, const char *msg, size_t msg_len,
          color[1] = rp.color[1] * rp.drop_mod;
          color[2] = rp.color[2] * rp.drop_mod;
          color[3] = rp.color[3] * rp.drop_alpha;
-         off_x    = (float)rp.drop_x * scale;
+         off_x    = (float)rp.drop_x * scale_x;
          off_y    = (float)rp.drop_y * scale;
       }
       else
@@ -435,9 +437,9 @@ static void vg_render_msg(vg_t *vg, const char *msg, size_t msg_len,
 #define FONT_LAYOUT_LINE(line, line_width, count, bytes) \
       line_x = x0 + off_x; \
       if (rp.text_align == TEXT_ALIGN_RIGHT) \
-         line_x -= (float)(line_width) * scale; \
+         line_x -= (float)(line_width) * scale_x; \
       else if (rp.text_align == TEXT_ALIGN_CENTER) \
-         line_x -= (float)(line_width) * scale / 2.0f; \
+         line_x -= (float)(line_width) * scale_x / 2.0f; \
       line_y = y0 + off_y - (float)(line) * line_height * scale; \
       if (     atlas->dirty \
             || vg->font_atlas_dims != VIDEO_SCALE_PACK(atlas->width, \
@@ -451,9 +453,9 @@ static void vg_render_msg(vg_t *vg, const char *msg, size_t msg_len,
          { \
             vgLoadIdentity(); \
             vgTranslate( \
-                  line_x + (float)((pen_x) + (glyph)->draw_offset_x) * scale, \
+                  line_x + (float)((pen_x) + (glyph)->draw_offset_x) * scale_x, \
                   line_y - (float)((pen_y) + (glyph)->draw_offset_y) * scale); \
-            vgScale(scale, -scale); \
+            vgScale(scale_x, -scale); \
             vgDrawImage(vg_glyph_img); \
          } \
       }

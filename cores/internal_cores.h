@@ -80,7 +80,8 @@ void *libretro_dummy_retro_get_memory_data(unsigned id);
 
 size_t libretro_dummy_retro_get_memory_size(unsigned id);
 
-#ifdef HAVE_FFMPEG
+
+#ifdef HAVE_FFMPEG_CORE
 /* Internal ffmpeg core. */
 
 void libretro_ffmpeg_retro_init(void);
@@ -254,6 +255,8 @@ size_t libretro_mpv_retro_get_memory_size(unsigned id);
 #endif
 
 #ifdef HAVE_IMAGEVIEWER
+struct clipboard_image;
+bool libretro_imageviewer_load_memory(struct clipboard_image *image);
 /* Internal image viewer core. */
 
 void libretro_imageviewer_retro_init(void);

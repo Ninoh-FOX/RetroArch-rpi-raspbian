@@ -17,21 +17,22 @@ LIBRETRO_COMM_DIR := $(REPO_ROOT)/libretro-common
 UUT_SRC := $(REPO_ROOT)/gfx/gfx_thumbnail.c
 ANIM_PREVIEW_SRC := $(REPO_ROOT)/gfx/gfx_anim_preview.c
 UUT_OBJ := gfx_thumbnail_uut.o
-# The streaming surface the animation frames go through, real: its
-# video-thread edge (the post) is stubbed and parked like the loads.
+# The streaming surface the animation frames go through, real, with
+# the playback that feeds it: its video-thread edge (the post) is
+# stubbed and parked like the loads.
 SURFACE_SRC := $(REPO_ROOT)/gfx/gfx_surface.c
 SURFACE_OBJ := gfx_surface_uut.o
-# The playback the animation goes through, and its surface side.
-PLAYER_SRC := $(REPO_ROOT)/gfx/gfx_surface_player.c
-PLAYER_OBJ := gfx_surface_player_uut.o
-MEDIA_PLAYER_OBJ := gfx_media_player_uut.o
-MEDIA_CPU_OBJ := gfx_media_cpu_uut.o
+MEDIA_OBJ := gfx_media_uut.o
 # Direct-video outcomes of the surface, slot by slot; it includes
 # gfx_surface.h, so it takes the unit's flags.
 OUTCOME_OBJ := surface_outcome_test.o
+LOOKUP_OBJ := thumbnail_lookup_test.o
+TURN_OBJ := thumbnail_turn_test.o
 
 SOURCES := gfx_thumbnail_anim_test.c \
            stubs_retroarch.c \
+           $(REPO_ROOT)/gfx/gfx_thumbnail_results.c \
+           $(REPO_ROOT)/gfx/gfx_thumbnail_match.c \
            $(REPO_ROOT)/gfx/gfx_instrument.c \
            $(LIBRETRO_COMM_DIR)/compat/compat_strl.c \
            $(LIBRETRO_COMM_DIR)/compat/compat_strcasestr.c \
@@ -39,17 +40,25 @@ SOURCES := gfx_thumbnail_anim_test.c \
            $(LIBRETRO_COMM_DIR)/compat/fopen_utf8.c \
            $(LIBRETRO_COMM_DIR)/encodings/encoding_utf.c \
            $(LIBRETRO_COMM_DIR)/features/features_cpu.c \
+           $(LIBRETRO_COMM_DIR)/file/retro_dirent.c \
            $(LIBRETRO_COMM_DIR)/file/file_path.c \
            $(LIBRETRO_COMM_DIR)/file/file_path_io.c \
-           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c \
-           $(LIBRETRO_COMM_DIR)/formats/image_texture.c \
+           $(LIBRETRO_COMM_DIR)/formats/data_transfer.c $(LIBRETRO_COMM_DIR)/streams/data_transfer_file.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture.c $(LIBRETRO_COMM_DIR)/streams/image_texture_file.c \
            $(LIBRETRO_COMM_DIR)/formats/image/image_yuv_blit.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler_filter.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/scaler_int.c \
+           $(LIBRETRO_COMM_DIR)/gfx/scaler/pixconv.c \
+           $(LIBRETRO_COMM_DIR)/formats/image_texture_scale.c \
            $(LIBRETRO_COMM_DIR)/formats/image_texture_set.c \
            $(LIBRETRO_COMM_DIR)/formats/image_transfer.c \
            $(LIBRETRO_COMM_DIR)/formats/video_player.c \
            $(LIBRETRO_COMM_DIR)/formats/vp8/rvp8.c \
            $(LIBRETRO_COMM_DIR)/formats/webp/rwebp.c \
-           $(LIBRETRO_COMM_DIR)/lists/file_list.c \
+           $(LIBRETRO_COMM_DIR)/formats/image/image_cms.c \
+           $(LIBRETRO_COMM_DIR)/lists/dir_list.c \
+           $(REPO_ROOT)/menu/menu_rows.c \
            $(LIBRETRO_COMM_DIR)/lists/string_list.c \
            $(LIBRETRO_COMM_DIR)/memmap/memmap.c \
            $(LIBRETRO_COMM_DIR)/memory/mem_stats.c \
@@ -67,7 +76,7 @@ SOURCES := gfx_thumbnail_anim_test.c \
 # HAVE_GFX_INSTRUMENT has none of them, which is the point of the
 # define, so the sample names it for itself.
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
-           -DHAVE_RWEBP -DHAVE_THREADS -D_GNU_SOURCE \
+           -DHAVE_RWEBP -DHAVE_RPDF=0 -DHAVE_THREADS -D_GNU_SOURCE \
            -DHAVE_GFX_INSTRUMENT \
            -I$(REPO_ROOT) \
            -I$(LIBRETRO_COMM_DIR)/include
@@ -97,9 +106,9 @@ endif
 
 all: $(TARGET)
 
-$(UUT_OBJ): $(UUT_SRC)
-	$(CC) -c -o $@.tmp.o $< $(UUT_CFLAGS)
-	objcopy --globalize-symbol=gfx_thumbnail_anim_open $@.tmp.o $@
+$(UUT_OBJ): $(UUT_SRC) Makefile
+	$(CC) -Dpath_is_valid=gt_lookup_path_is_valid -c -o $@.tmp.o $< $(UUT_CFLAGS)
+	objcopy --globalize-symbol=gfx_thumbnail_anim_open --globalize-symbol=gfx_thumbnail_init_fade $@.tmp.o $@
 	rm -f $@.tmp.o
 
 %.o: %.c
@@ -118,20 +127,21 @@ $(ANIM_PREVIEW_OBJ): $(ANIM_PREVIEW_SRC)
 $(SURFACE_OBJ): $(SURFACE_SRC)
 	$(CC) -c -o $@ $< $(UUT_CFLAGS)
 
-$(PLAYER_OBJ): $(PLAYER_SRC)
-	$(CC) -c -o $@ $< $(UUT_CFLAGS)
-
-$(MEDIA_PLAYER_OBJ): $(REPO_ROOT)/gfx/gfx_media_player.c
-	$(CC) -c -o $@ $< $(UUT_CFLAGS)
-
-$(MEDIA_CPU_OBJ): $(REPO_ROOT)/gfx/gfx_media_cpu.c
-	$(CC) -c -o $@ $< $(UUT_CFLAGS)
+# The player and CPU pieces of gfx_media.c
+$(MEDIA_OBJ): $(REPO_ROOT)/gfx/gfx_media.c
+	$(CC) -c -o $@ $< $(UUT_CFLAGS) -DGFX_MEDIA_ONLY -DGFX_MEDIA_WITH_PLAYER -DGFX_MEDIA_WITH_CPU
 
 $(OUTCOME_OBJ): surface_outcome_test.c
 	$(CC) -c -o $@ $< $(UUT_CFLAGS)
 
+$(LOOKUP_OBJ): thumbnail_lookup_test.c
+	$(CC) -c -o $@ $< $(UUT_CFLAGS)
+
+$(TURN_OBJ): thumbnail_turn_test.c
+	$(CC) -c -o $@ $< $(UUT_CFLAGS)
+
 $(TARGET): $(OBJS) $(UUT_OBJ) $(ANIM_PREVIEW_OBJ) $(SURFACE_OBJ) \
-      $(PLAYER_OBJ) $(MEDIA_PLAYER_OBJ) $(MEDIA_CPU_OBJ) $(OUTCOME_OBJ)
+      $(MEDIA_OBJ) $(OUTCOME_OBJ) $(LOOKUP_OBJ) $(TURN_OBJ)
 	$(CC) -o $@ $^ $(LDFLAGS)
 
 # ASan and TSan are mutually exclusive, hence separate passes.
@@ -145,8 +155,8 @@ sweep:
 	@echo "sweep clean"
 
 clean:
-	rm -rf $(SAMPLE_OBJDIR)
+	rm -rf $(SAMPLE_OBJDIR) lookup-fixture
 	rm -f $(TARGET) $(OBJS) $(UUT_OBJ) $(ANIM_PREVIEW_OBJ) $(SURFACE_OBJ) \
-	   $(PLAYER_OBJ) $(MEDIA_PLAYER_OBJ) $(MEDIA_CPU_OBJ) $(OUTCOME_OBJ)
+	   $(MEDIA_OBJ) $(OUTCOME_OBJ) $(LOOKUP_OBJ) $(TURN_OBJ)
 
 .PHONY: all sweep clean

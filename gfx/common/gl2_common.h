@@ -34,6 +34,18 @@
 
 #include "../video_driver.h"
 #include "gl_common.h"
+#if defined(HAVE_SHADERPIPELINE) && defined(HAVE_GLSL)
+#include "../drivers_shader/shader_glsl.h"
+#endif
+/* The menu effects: made from GLSL, or from Cg where the build has no
+ * GLSL or an effect's GLSL will not build */
+#if defined(HAVE_SHADERPIPELINE) && defined(HAVE_CG) && !defined(HAVE_OPENGLES)
+#define GL2_EFFECT_CG
+#include "../drivers_shader/shader_gl_cg.h"
+#endif
+#if defined(HAVE_SHADERPIPELINE) && (defined(HAVE_GLSL) || defined(GL2_EFFECT_CG))
+#define GL2_EFFECTS
+#endif
 
 /* A software core's frames sampled where it writes them, on KMS */
 #if defined(HAVE_KMS) && defined(HAVE_EGL) && !defined(HAVE_PSGL)
@@ -63,12 +75,16 @@ typedef struct gl2 gl2_t;
 /* How many of each view's copies a preset can read: the newest and
  * up to seven before it */
 #define GL2_VIEWS_HISTORY 8
+/* A view's copies, earlier frames and feedback by its index; an image
+ * screen's drawn through a chain after the views' */
+#define GL2_VIEWS_SLOTS (RETRO_VIDEO_VIEWS_MAX + RETRO_VIDEO_SCREENS_MAX)
 
 /* A render target views draw into: a texture and its framebuffer */
 struct gl2_views_fbo
 {
    GLuint fbo;
    GLuint tex;
+   bool   low_bpc;
 };
 
 /* A program views draw with, and where its uniforms are */
@@ -79,6 +95,8 @@ struct gl2_views_prog
    GLint  loc_tex;
    GLint  loc_clamp;
    GLint  loc_height;
+   GLint  loc_tex_size;
+   GLint  loc_compose;
 };
 
 /* A window of screens' own: the context's record, which stays put
@@ -86,11 +104,12 @@ struct gl2_views_prog
 struct gl2_window
 {
    video_window_native_t native;
-   /* As last drawn and published */
-   video_views_layout_t  layout;
    /* Anaglyph and interlaced draw both eyes into it first */
    struct gl2_views_fbo  canvas;
    video_views_target_t  canvas_target;
+   unsigned              compose_failed_dims;
+   bool                  compose_failed;
+   bool                  compose_failed_stock;
 };
 
 enum gl2_flags
@@ -118,6 +137,7 @@ enum gl2_flags
    GL2_FLAG_MENU_TEXTURE_FULLSCREEN= (1 << 20),
    GL2_FLAG_NONE                   = (1 << 21),
    GL2_FLAG_FRAME_DUPE_LOCK        = (1 << 22),
+   GL2_FLAG_ICON_STORAGE           = (1 << 23),
    /* Latched at init: the wrapper was active and the driver
     * configuration allowed a hw ring when this context came up.
     * core_context_is_mains() reads this instead of consulting the
@@ -149,6 +169,14 @@ enum gl2_flags
 
 struct gl2
 {
+   struct gl_media_shader *media_shader;
+   struct gl_media_pool *media_pool;
+   unsigned media_pool_capabilities;
+   /* 1 << TEXTURE_GPU_FORMAT_BCn for each one uploadable as-is */
+   uint16_t texture_bc_formats;
+   uintptr_t media_last_texture;
+   uint64_t media_shader_frame;
+   bool media_shader_enabled;
    /* gfx_display meshes kept on the GPU, by mesh id: vertices, and
     * indices where the mesh has them. GL retires a deleted buffer once
     * nothing in flight reads it, so the one drawn longest ago simply
@@ -161,6 +189,31 @@ struct gl2
       uint32_t id;
    } meshes[8];
    uint64_t mesh_draws;
+   struct
+   {
+      GLuint vbo;
+      void *fence;
+      unsigned capacity;
+      bool busy;
+   } mesh_stream[3];
+#ifdef GL2_EFFECTS
+   /* The menu effects' programs, as installed: GLSL, or Cg when cg */
+   struct gl2_effect
+   {
+#ifdef HAVE_GLSL
+      gl_glsl_effect_t glsl;
+#endif
+#ifdef GL2_EFFECT_CG
+      gl_cg_effect_t cg;
+#endif
+      unsigned flags;
+      bool is_cg;
+   } effects[16];
+   unsigned effect_count;
+#endif
+#ifdef HAVE_GL_MENU_BLOOM
+   gl_menu_bloom_t *menu_bloom;
+#endif
    const shader_backend_t *shader;
    void *shader_data;
    void *renderchain_data;
@@ -250,7 +303,6 @@ struct gl2
    struct video_tex_info prev_info[GFX_MAX_TEXTURES]; /* unsigned alignment */
    struct video_fbo_rect fbo_rect[GFX_MAX_SHADERS];   /* unsigned alignment */
 
-   char device_str[128];
 #ifdef HAVE_GL_TEXTURE_LEND
    gl_texture_lend_t *lend;
 #endif
@@ -265,6 +317,14 @@ struct gl2
 #endif
 #ifdef HAVE_GL_PLANAR
    gl_planar_t planar;
+#ifdef HAVE_GL_NVDEC
+   struct gl_nvdec *nvdec;
+#endif
+   /* A movie frame shown in the core frame's place: converted from
+    * the media core's planes, drawn until a core frame comes */
+   GLuint movie_texture;
+   unsigned movie_dims;
+   bool movie_pending;  /* a frame imported since the last draw */
 #endif
    bool pbo_readback_valid[4];
    /* At init: textures take half floats (TEXTURE_GPU_FORMAT_RGBA16F) */
@@ -320,41 +380,77 @@ struct gl2
 
    /* Views, drawn straight from the frame as the stock shader draws
     * it, or with a preset through its passes, one view after another.
-    * A view's chain is the driver itself. The canvas holds both eyes
-    * for anaglyph and interlaced, the UI layer the UI drawn once for
-    * both eyes. */
+    * A view's chain is the driver itself, or its screen's own file's
+    * instance. The canvas holds both eyes for anaglyph and interlaced,
+    * the UI layer the UI drawn once for both eyes. */
    struct
    {
       video_views_chains_t  chains;
+      /* The main preset's instance, for the main thread: shader_data is
+       * a screen's own while a view is drawn through it */
+      void                 *main_shader_data;
+      /* Screens' own presets: built and not yet taken, and each slot's */
+      video_views_own_t     own;
+      /* Each slot's generation a frame may build from, held */
+      int                   own_named[RETRO_VIDEO_SCREENS_MAX];
       struct gl2_views_fbo  canvas;
+      struct gl2_views_fbo  stack_canvas;
+      struct gl2_views_fbo  member;
       struct gl2_views_fbo  ui;
       video_views_target_t  canvas_target;
+      video_views_target_t  stack_target;
+      video_views_target_t  member_target;
       video_views_target_t  ui_target;
       video_views_ui_dims_t saved;
       struct gl2_views_prog rect;
+      struct gl2_views_prog compose;
       struct gl2_views_prog layer;
       struct gl2_views_prog anaglyph;
       struct gl2_views_prog interlaced;
       /* With a preset each view is drawn from a copy of its own, the
        * last few kept for a preset that reads earlier frames: head is
        * the newest, prev what the preset reads as earlier ones. */
-      GLuint                tex[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
-      unsigned              tex_dims[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
+      GLuint                tex[GL2_VIEWS_SLOTS][GL2_VIEWS_HISTORY];
+      unsigned              tex_dims[GL2_VIEWS_SLOTS][GL2_VIEWS_HISTORY];
       /* Made for a software frame's view written straight in, as the
        * frame's textures are, not for a copy drawn into it */
-      bool                  tex_written[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
-      unsigned              head[RETRO_VIDEO_VIEWS_MAX];
-      struct video_tex_info prev[RETRO_VIDEO_VIEWS_MAX][GL2_VIEWS_HISTORY];
+      bool                  tex_written[GL2_VIEWS_SLOTS][GL2_VIEWS_HISTORY];
+      /* Its min filter and wrap as last set, wrap in the high half; 0
+       * none yet */
+      unsigned              tex_params[GL2_VIEWS_SLOTS][GL2_VIEWS_HISTORY];
+      unsigned              head[GL2_VIEWS_SLOTS];
+      /* An image screen's picture is copied only for a preset reading
+       * earlier ones, when new: the one its newest copy holds, by count
+       * and texture (each run-ahead instance counts its own) */
+      uint8_t               image_copied[RETRO_VIDEO_SCREENS_MAX];
+      GLuint                image_copied_tex[RETRO_VIDEO_SCREENS_MAX];
+      /* A picture read where it lies: its min filter and wrap as that
+       * last set them, as tex_params, on the picture image_params_gen
+       * and image_params_tex name; 0 once another draw set its filter */
+      unsigned              image_params[RETRO_VIDEO_SCREENS_MAX];
+      uint8_t               image_params_gen[RETRO_VIDEO_SCREENS_MAX];
+      GLuint                image_params_tex[RETRO_VIDEO_SCREENS_MAX];
+      /* A bit a view: written straight in this frame, which the screens'
+       * own windows then draw as they are */
+      unsigned              written;
+      struct video_tex_info prev[GL2_VIEWS_SLOTS][GL2_VIEWS_HISTORY];
       /* What a feedback pass drew for each view the frame before */
-      struct gl2_views_fbo  feedback[RETRO_VIDEO_VIEWS_MAX];
-      unsigned              feedback_dims[RETRO_VIDEO_VIEWS_MAX];
+      struct gl2_views_fbo  feedback[GL2_VIEWS_SLOTS];
+      unsigned              feedback_dims[GL2_VIEWS_SLOTS];
+      /* The chain each was made for, as chain_serial counts it */
+      unsigned              feedback_chain[GL2_VIEWS_SLOTS];
+      /* The chain being drawn: 0 the main preset's, else its own
+       * instance's serial, the last of which own_serial holds */
+      unsigned              chain_serial;
+      unsigned              own_serial;
+      unsigned              compose_output_dims;
       /* For the view being drawn: its earlier frames and feedback */
       const struct video_tex_info *prev_cur;
       struct video_tex_info feedback_cur;
       GLuint                copy_fbo;
       GLuint                vbo;
       /* For get_flags on the main thread: whether views may be drawn,
-       * and whether the last frame with a map was drawn whole. */
+       * and whether a map, sent or not, is drawn whole. */
       retro_atomic_int_t    allowed;
       retro_atomic_int_t    fallback;
       /* A shader preset is loaded */
@@ -367,10 +463,19 @@ struct gl2
       bool                  ui_pass;
       bool                  direct_seen;
       bool                  written_seen;
+      bool                  in_place_seen;
+      bool                  own_in_place_seen;
+      /* This view: the preset reads the frame where it lies, or an
+       * image's picture, in this texture, not a copy; 0 for a copy */
+      GLuint                in_place_tex;
       /* Some copy or feedback target is held */
       bool                  copies;
+      /* gl2_views_alpha's constant blend is active */
+      bool                  alpha_blend;
+      bool                  compose_failed;
+      bool                  backbuffer_low_bpc;
       /* Each view's prev is filled */
-      bool                  prev_live[RETRO_VIDEO_VIEWS_MAX];
+      bool                  prev_live[GL2_VIEWS_SLOTS];
    } views;
 
 #ifdef HAVE_VIDEO_WINDOWS
@@ -382,6 +487,23 @@ struct gl2
       video_windows_held_t  held;
       /* gl2_frame()'s, for the preset's passes in them */
       unsigned              frame_count;
+      /* The UI layers drawn in another window, in one image, only
+       * while they cannot be drawn on that window's back buffer */
+      struct gl2_views_fbo  ui;
+      video_views_target_t  ui_target;
+      /* This frame: the window the UI is still to go in, 0 for none */
+      unsigned              ui_window;
+      /* This frame: the layers drawn straight on ui_window's back
+       * buffer, 0 when the image goes there; their size and message */
+      unsigned              ui_direct;
+      unsigned              ui_dims;
+      const char           *ui_msg;
+      /* Each window's last picks: the views wanting own chains, and
+       * the image screens wanting chains */
+      unsigned              wanted[RETRO_VIDEO_VIEWS_MAX];
+      unsigned              images_wanted[RETRO_VIDEO_VIEWS_MAX];
+      /* Logged once: a window drew a view straight from the frame */
+      bool                  direct_seen;
    } windows;
 #endif
 

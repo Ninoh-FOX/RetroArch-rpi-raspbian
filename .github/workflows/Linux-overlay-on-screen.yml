@@ -24,7 +24,6 @@ on:
       - 'tasks/task_overlay.c'
       - 'led/drivers/led_overlay.c'
       - 'gfx/gfx_surface.*'
-      - 'gfx/gfx_surface_player.*'
       - 'libretro-common/formats/video_player.c'
       - 'gfx/video_driver.c'
       - 'gfx/video_thread_wrapper.*'
@@ -45,7 +44,6 @@ on:
       - 'tasks/task_overlay.c'
       - 'led/drivers/led_overlay.c'
       - 'gfx/gfx_surface.*'
-      - 'gfx/gfx_surface_player.*'
       - 'libretro-common/formats/video_player.c'
       - 'gfx/video_driver.c'
       - 'gfx/video_thread_wrapper.*'
@@ -146,7 +144,7 @@ jobs:
           make -j$(nproc)
           ccache -s
 
-      - name: Run overlay_on_screen_test (threaded video off, then on)
+      - name: Run overlay_on_screen_test (threaded video off, then on; again zipped, as BC1)
         shell: bash
         run: |
           set -eu
@@ -159,13 +157,13 @@ jobs:
           # modes.
           timeout 180 python3 samples/input/overlay_on_screen/overlay_on_screen_test.py ./retroarch
 
-      - name: Run overlay_apng_on_screen_test (an animated image plays and loops, threaded off and on)
+      - name: Run overlay_apng_on_screen_test (an animated image plays and loops, threaded off and on, and holds its first frame with animations off, and plays from a ZIP)
         shell: bash
         run: |
           set -eu
           timeout 180 python3 samples/input/overlay_on_screen/overlay_apng_on_screen_test.py ./retroarch
 
-      - name: Run overlay_apng_press_on_screen_test (a two-frame image shows its pressed frame, threaded off and on)
+      - name: Run overlay_apng_press_on_screen_test (a two-frame image shows its pressed frame, threaded off and on, stacked and uploaded per press)
         shell: bash
         run: |
           set -eu

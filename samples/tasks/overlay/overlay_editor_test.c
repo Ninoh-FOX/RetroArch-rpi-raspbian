@@ -1,0 +1,285 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <streams/image_texture_file.h>
+#include <formats/rpng.h>
+#include <string.h>
+#include <compat/strl.h>
+#include <file/config_file.h>
+#include <file/file_path.h>
+#include <queues/task_queue.h>
+
+#include "../../../input/overlay_editor.h"
+#include "../../../input/overlay_v2_art.h"
+#include "../../../input/overlay_v2_builtin.h"
+#include "../../../input/input_driver.h"
+#include "../../../configuration.h"
+#include "../../../retroarch.h"
+#include "../../../paths.h"
+
+/* Stand in for the frontend; use the real editor, CFG writer and task queue. */
+static input_driver_state_t input_state;
+static settings_t settings;
+static unsigned activated;
+static unsigned encoded;
+
+const char *config_overlay_path(void) { return settings.paths.path_overlay; }
+const char *config_overlay_directory(void) { return settings.paths.directory_overlay; }
+void config_set_overlay_path(const char *path)
+{
+   strlcpy(settings.paths.path_overlay, path, sizeof(settings.paths.path_overlay));
+}
+input_overlay_t *input_driver_editor_overlay(const char *path)
+{
+   input_overlay_t *ol = input_state.overlay_ptr;
+   return ol && (!path || !strcmp(path, ol->path)) ? ol : NULL;
+}
+bool image_texture_load(struct texture_image *img, const char *path)
+{
+   if (!path_is_valid(path) || !strstr(path, "overlay-2x1-"))
+      return false;
+   img->width = 2;
+   img->height = 1;
+   img->pixels = (uint32_t*)calloc(2, sizeof(uint32_t));
+   if (!img->pixels)
+      return false;
+   img->pixels[0] = 0x80402010;
+   return true;
+}
+bool rpng_save_image_argb(const char *path, const uint32_t *data,
+      unsigned width, unsigned height, unsigned pitch)
+{
+   FILE *fp;
+   if (width != 2 || height != 1 || pitch != 8 || data[0] != 0x80402010
+         || !(fp = fopen(path, "wb")))
+      return false;
+   encoded++;
+   return fclose(fp) == 0;
+}
+
+input_driver_state_t *input_state_get_ptr(void) { return &input_state; }
+settings_t *config_get_ptr(void) { return &settings; }
+const char *path_get(enum rarch_path_type type) { return ""; }
+void retroarch_override_setting_set(enum rarch_override_setting type, void *arg) { }
+void input_overlay_reload_preset(void) { activated++; }
+
+#define REQUIRE(expr) do { if (!(expr)) { \
+   fprintf(stderr, "editor check at %u: %s\n", (unsigned)__LINE__, #expr); \
+   return false; } } while (0)
+
+bool overlay_editor_test(const char *dir)
+{
+   struct input_overlay pack;
+   float x, y, w, h, dx, dy, dw, dh;
+   unsigned n, added, ticks;
+   char saved[PATH_MAX_LENGTH], value[64];
+   config_file_t *saved_doc;
+   memset(&pack, 0, sizeof(pack));
+   strlcpy(settings.paths.directory_overlay, dir, sizeof(settings.paths.directory_overlay));
+   REQUIRE(overlay_editor_open());
+   REQUIRE(!strcmp(overlay_editor_page_name(), "landscape-digital"));
+   n = overlay_editor_count();
+   REQUIRE(n > 14 && overlay_editor_bounds(0, true, &x, &y, &w, &h));
+   REQUIRE(overlay_editor_bounds(1, true, &dx, &dy, &dw, &dh));
+   overlay_editor_begin_gesture();
+   REQUIRE(overlay_editor_place(0, x + 0.02f, y));
+   REQUIRE(overlay_editor_place(0, x + 0.03f, y));
+   overlay_editor_end_gesture();
+   REQUIRE(overlay_editor_bounds(1, true, &x, &y, &w, &h));
+   REQUIRE(x > dx + 0.029f && x < dx + 0.031f);
+   REQUIRE(overlay_editor_undo());
+   REQUIRE(overlay_editor_bounds(1, true, &x, &y, &w, &h) && x == dx);
+   REQUIRE(overlay_editor_bounds(0, true, &x, &y, &w, &h));
+   REQUIRE(overlay_editor_resize(0, w * 1.15f, h * 1.15f));
+   REQUIRE(overlay_editor_bounds(1, true, &x, &y, &w, &h) && w > dw * 1.14f);
+   REQUIRE(overlay_editor_undo());
+   {
+      unsigned diagonal, area;
+      for (diagonal = 0; diagonal < n; diagonal++)
+         if (!strcmp(overlay_editor_value(diagonal, OVERLAY_EDIT_BINDING,
+                     value, sizeof(value)), "down|left"))
+            break;
+      REQUIRE(diagonal < n);
+      REQUIRE(overlay_editor_adjust(diagonal, OVERLAY_EDIT_BINDING, 1));
+      REQUIRE(!strcmp(overlay_editor_value(diagonal, OVERLAY_EDIT_BINDING,
+                  value, sizeof(value)), "down|right"));
+      REQUIRE(overlay_editor_undo());
+      for (area = 0; area < n; area++)
+         if (!strcmp(overlay_editor_value(area, OVERLAY_EDIT_BINDING,
+                     value, sizeof(value)), "abxy_area"))
+            break;
+      REQUIRE(area < n);
+      REQUIRE(overlay_editor_adjust(area, OVERLAY_EDIT_BINDING, -1));
+      REQUIRE(!strcmp(overlay_editor_value(area, OVERLAY_EDIT_BINDING,
+                  value, sizeof(value)), "nul"));
+      REQUIRE(overlay_editor_undo());
+      REQUIRE(!strcmp(overlay_editor_value(area, OVERLAY_EDIT_BINDING,
+                  value, sizeof(value)), "abxy_area"));
+   }
+   REQUIRE(overlay_editor_add(&added) && added == n);
+   REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_SHAPE, 1));
+   REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_FILL, 1));
+   REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_BINDING, 1));
+   REQUIRE(!strcmp(overlay_editor_value(added, OVERLAY_EDIT_BINDING,
+               value, sizeof(value)), "b"));
+   REQUIRE(overlay_editor_copy(added));
+   REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_BINDING, 1));
+   REQUIRE(overlay_editor_paste(0.2f, 0.8f, &added) && added == n + 1);
+   REQUIRE(!strcmp(overlay_editor_value(added, OVERLAY_EDIT_BINDING, value, sizeof(value)), "b"));
+   REQUIRE(overlay_editor_bounds(added, true, &x, &y, &w, &h) && x == 0.2f && y == 0.8f);
+   REQUIRE(overlay_editor_undo() && overlay_editor_count() == n + 1);
+   {
+      bool *mask = (bool*)calloc(n + 1, sizeof(*mask));
+      float parent_x, child_x, added_x, moved;
+      REQUIRE(mask);
+      mask[0] = mask[1] = mask[n] = true;
+      REQUIRE(overlay_editor_bounds(0, false, &parent_x, &y, &w, &h));
+      REQUIRE(overlay_editor_bounds(1, false, &child_x, &y, &w, &h));
+      REQUIRE(overlay_editor_bounds(n, false, &added_x, &y, &w, &h));
+      overlay_editor_begin_gesture();
+      REQUIRE(overlay_editor_move_selection(mask, n + 1, 0.02f, 0));
+      REQUIRE(overlay_editor_bounds(1, false, &x, &y, &w, &h));
+      REQUIRE(x > child_x + 0.019f && x < child_x + 0.021f);
+      REQUIRE(overlay_editor_move_selection(mask, n + 1, 2.0f, 0));
+      overlay_editor_end_gesture();
+      REQUIRE(overlay_editor_bounds(n, false, &x, &y, &w, &h) && x == 1.0f);
+      moved = x - added_x;
+      REQUIRE(overlay_editor_bounds(0, false, &x, &y, &w, &h));
+      REQUIRE(x > parent_x + moved - 0.001f && x < parent_x + moved + 0.001f);
+      REQUIRE(overlay_editor_undo());
+      REQUIRE(overlay_editor_bounds(1, false, &x, &y, &w, &h) && x == child_x);
+      REQUIRE(overlay_editor_bounds(n, false, &x, &y, &w, &h) && x == added_x);
+      REQUIRE(overlay_editor_copy_selection(mask, n + 1));
+      REQUIRE(overlay_editor_paste(1.0f, 0.5f, &added) && added == n + 1);
+      REQUIRE(overlay_editor_count() == n + 4);
+      REQUIRE(overlay_editor_group_parent(added + 1) == added);
+      REQUIRE(overlay_editor_group_parent(added + 2) == added + 2);
+      REQUIRE(overlay_editor_bounds(added + 2, false, &x, &y, &w, &h) && x == 1.0f);
+      moved = x - added_x;
+      REQUIRE(overlay_editor_bounds(added, false, &x, &y, &w, &h));
+      REQUIRE(x > parent_x + moved - 0.001f && x < parent_x + moved + 0.001f);
+      REQUIRE(overlay_editor_undo() && overlay_editor_count() == n + 1);
+      mask[1] = false;
+      REQUIRE(overlay_editor_remove_selection(mask, n + 1));
+      REQUIRE(overlay_editor_count() == n - 1);
+      REQUIRE(overlay_editor_bounds(0, false, &x, &y, &w, &h) && x == child_x);
+      REQUIRE(overlay_editor_undo() && overlay_editor_count() == n + 1);
+      REQUIRE(overlay_editor_bounds(0, false, &x, &y, &w, &h) && x == parent_x);
+      REQUIRE(overlay_editor_bounds(n, false, &x, &y, &w, &h) && x == added_x);
+      free(mask);
+   }
+   REQUIRE(overlay_editor_remove(0) && overlay_editor_count() == n);
+   REQUIRE(overlay_editor_undo() && overlay_editor_count() == n + 1);
+   REQUIRE(overlay_editor_discard() && overlay_editor_count() == n);
+   REQUIRE(overlay_editor_resize(14, 0.09f, 0.12f));
+   REQUIRE(overlay_editor_bounds(14, false, &x, &y, &w, &h) && w < 0.04f);
+   REQUIRE(overlay_editor_adjust(14, OVERLAY_EDIT_DISPLAY, 1));
+   REQUIRE(overlay_editor_adjust(14, OVERLAY_EDIT_ANIM_TRIGGER, 1));
+   REQUIRE(overlay_editor_adjust(14, OVERLAY_EDIT_ANIM_MS, 1));
+   task_queue_init(false, NULL);
+   {
+      struct texture_image images[2] = {{0}};
+      struct texture_image preview = {0};
+      unsigned i, first = overlay_editor_count();
+      for (i = 0; i < 2; i++)
+      {
+         images[i].width = 2;
+         images[i].height = 1;
+         images[i].pixels = (uint32_t*)calloc(2, sizeof(uint32_t));
+         REQUIRE(images[i].pixels);
+         images[i].pixels[0] = 0x80402010;
+      }
+      REQUIRE(overlay_editor_import(images, 2, 0.3f, 0.4f, 100, 50, false, &added));
+      REQUIRE(added == first && overlay_editor_count() == first + 2);
+      REQUIRE(!strcmp(overlay_editor_art(first), overlay_editor_art(first + 1)));
+      REQUIRE(overlay_editor_bounds(first, true, &x, &y, &w, &h));
+      REQUIRE(x == 0.3f && y == 0.4f && w == 0.01f && h == 0.01f);
+      preview.supports_rgba = true;
+      REQUIRE(overlay_editor_preview(overlay_editor_art(first), &preview));
+      REQUIRE(preview.pixels[0] == 0x80102040 && !preview.pixels[1]);
+      image_texture_free(&preview);
+      REQUIRE(overlay_editor_undo() && overlay_editor_count() == first);
+      REQUIRE(overlay_editor_redo() && overlay_editor_count() == first + 2);
+      REQUIRE(overlay_editor_bounds(0, true, &dx, &dy, &dw, &dh));
+      REQUIRE(overlay_editor_background(first));
+      REQUIRE(overlay_editor_bounds(0, true, &x, &y, &w, &h));
+      REQUIRE(x == 0.5f && y == 0.5f && w == 0.5f && h == 0.5f);
+      REQUIRE(overlay_editor_bounds(1, true, &x, &y, &w, &h));
+      REQUIRE(x == dx && y == dy && w == dw && h == dh);
+      REQUIRE(overlay_editor_undo());
+      REQUIRE(overlay_editor_rotate(first));
+      REQUIRE(overlay_editor_bounds(first, true, &x, &y, &w, &h));
+      REQUIRE(w < 0.006f && h > 0.017f);
+      REQUIRE(overlay_editor_undo());
+      REQUIRE(overlay_editor_adjust(first, OVERLAY_EDIT_BINDING, -1));
+      REQUIRE(!strcmp(overlay_editor_value(first, OVERLAY_EDIT_BINDING,
+                  value, sizeof(value)), "analog_right"));
+      REQUIRE(overlay_editor_undo());
+      REQUIRE(overlay_editor_remove(first + 1));
+      REQUIRE(overlay_editor_remove(first));
+      added = 0;
+      REQUIRE(overlay_editor_bounds(0, true, &dx, &dy, &dw, &dh));
+      REQUIRE(overlay_editor_import(&images[1], 1, 0, 0, 100, 50, true, &added));
+      REQUIRE(overlay_editor_bounds(0, true, &x, &y, &w, &h));
+      REQUIRE(x == dx && y == dy && w == dw && h == dh && !encoded);
+      image_texture_free(&images[1]);
+   }
+   {
+      struct texture_image circle = {0};
+      REQUIRE(input_overlay_v2_render_art_sized(&circle, "circle/ff8000ff/ff8000ff/0", 32, 32));
+      REQUIRE(overlay_editor_import(&circle, 1, 0.5f, 0.5f, 100, 50, false, &added));
+      REQUIRE(overlay_editor_trace(added));
+      REQUIRE(!strncmp(overlay_editor_art(added), "@shape/circle/", 14));
+      REQUIRE(overlay_editor_undo() && strstr(overlay_editor_art(added), ".png"));
+      REQUIRE(overlay_editor_redo());
+   }
+   /* Give the traced artwork a Neo-Retropad face-button chord. */
+   for (ticks = 0; ticks < 64; ticks++)
+   {
+      if (!strcmp(overlay_editor_value(added, OVERLAY_EDIT_BINDING,
+                  value, sizeof(value)), "a|b"))
+         break;
+      REQUIRE(overlay_editor_adjust(added, OVERLAY_EDIT_BINDING, 1));
+   }
+   REQUIRE(ticks < 64);
+   REQUIRE(overlay_editor_save());
+   REQUIRE(!overlay_editor_open());
+   for (ticks = 0; !activated && ticks < 1000; ticks++)
+      task_queue_check();
+   REQUIRE(activated == 1 && encoded == 1);
+   strlcpy(saved, settings.paths.path_overlay, sizeof(saved));
+   REQUIRE(path_is_valid(saved));
+   saved_doc = config_file_new_from_path_to_string(saved);
+   REQUIRE(saved_doc);
+   overlay_editor_close();
+   REQUIRE(!overlay_editor_open() && overlay_editor_loading());
+   for (ticks = 0; overlay_editor_loading() && ticks < 1000; ticks++)
+      task_queue_check();
+   REQUIRE(overlay_editor_open() && !strcmp(overlay_editor_source(), saved));
+   REQUIRE(overlay_editor_rotate(0));
+   REQUIRE(strstr(overlay_editor_art(0), "overlay-1x2-"));
+   REQUIRE(overlay_editor_undo() && strstr(overlay_editor_art(0), "overlay-2x1-"));
+   REQUIRE(!overlay_editor_trace(0));
+   REQUIRE(!overlay_editor_rotate(added));
+   REQUIRE(!strcmp(overlay_editor_value(added, OVERLAY_EDIT_BINDING,
+               value, sizeof(value)), "a|b"));
+   REQUIRE(!strcmp(overlay_editor_value(14, OVERLAY_EDIT_ANIM_TRIGGER, value, sizeof(value)), "press"));
+   overlay_editor_close();
+   pack.path = saved;
+   pack.editable_conf = saved_doc;
+   input_state.overlay_ptr = &pack;
+   REQUIRE(overlay_editor_open());
+   REQUIRE(!strcmp(overlay_editor_value(14, OVERLAY_EDIT_ANIM_TRIGGER, value, sizeof(value)), "press"));
+   REQUIRE(!strcmp(overlay_editor_value(14, OVERLAY_EDIT_ANIM_MS, value, sizeof(value)), "175 ms"));
+   REQUIRE(overlay_editor_bounds(14, true, &x, &y, &w, &h) && w > 0.089f && w < 0.091f);
+   REQUIRE(!strcmp(overlay_editor_value(14, OVERLAY_EDIT_DISPLAY, value, sizeof(value)),
+            "secondary"));
+   overlay_editor_close();
+   REQUIRE(pack.editable_conf && overlay_editor_open());
+   REQUIRE(overlay_editor_reset() && path_is_valid(saved));
+   REQUIRE(!strcmp(settings.paths.path_overlay, OVERLAY_V2_BUILTIN_PATH));
+   input_state.overlay_ptr = NULL;
+   config_file_free(pack.editable_conf);
+   overlay_editor_close();
+   task_queue_deinit();
+   return true;
+}

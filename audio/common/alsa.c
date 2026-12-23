@@ -13,9 +13,10 @@
  *  You should have received a copy of the GNU General Public License along with RetroArch.
  *  If not, see <http://www.gnu.org/licenses/>.
  */
-#include <lists/string_list.h>
+#include "../device_list.h"
 #include <string/stdstring.h>
 
+#include <limits.h>
 #include <alsa/asoundlib.h>
 
 #include "alsa.h"
@@ -75,6 +76,17 @@ static bool alsa_positions_of_chmap(snd_pcm_t *pcm, unsigned channels,
    return true;
 }
 
+static int alsa_try_format_channels(snd_pcm_t *pcm, snd_pcm_hw_params_t *candidate,
+      const snd_pcm_hw_params_t *params, snd_pcm_format_t format, unsigned channels)
+{
+   int err;
+   snd_pcm_hw_params_copy(candidate, params);
+   err = snd_pcm_hw_params_set_format(pcm, candidate, format);
+   if (err < 0)
+      return err;
+   return snd_pcm_hw_params_set_channels(pcm, candidate, channels);
+}
+
 int alsa_init_pcm(snd_pcm_t **pcm,
    const char* device,
    snd_pcm_stream_t stream,
@@ -90,10 +102,17 @@ int alsa_init_pcm(snd_pcm_t **pcm,
    snd_pcm_uframes_t buffer_size;
    snd_pcm_hw_params_t *params    = NULL;
    snd_pcm_sw_params_t *sw_params = NULL;
-   unsigned latency_usec          = latency * 1000;
+   unsigned latency_usec;
    unsigned periods               = 4;
    const char *alsa_dev           = device ? device : "default";
    int errnum                     = 0;
+
+   if (latency > UINT_MAX / 1000)
+   {
+      RARCH_ERR("[ALSA] Buffer duration %u ms exceeds the ALSA microsecond range.\n", latency);
+      return -EINVAL;
+   }
+   latency_usec = latency * 1000;
 
    RARCH_DBG("[ALSA] Requesting device \"%s\" for %s stream...\n", alsa_dev, snd_pcm_stream_name(stream));
 
@@ -107,13 +126,7 @@ int alsa_init_pcm(snd_pcm_t **pcm,
       goto error;
    }
 
-   if ((errnum = snd_pcm_hw_params_malloc(&params)) < 0)
-   {
-      RARCH_ERR("[ALSA] Failed to allocate hardware parameters: %s.\n",
-            snd_strerror(errnum));
-
-      goto error;
-   }
+   snd_pcm_hw_params_alloca(&params);
 
    if ((errnum = snd_pcm_hw_params_any(*pcm, params)) < 0)
    {
@@ -124,26 +137,6 @@ int alsa_init_pcm(snd_pcm_t **pcm,
 
       goto error;
    }
-
-   /* Honour the audio format-negotiation hint for both directions: 'Int16'
-    * skips the float request and uses S16 directly. Capture wants this as
-    * much as playback does - the libretro microphone interface is int16
-    * only, so a float capture stream is converted back to int16 before the
-    * core ever sees it. Either way we fall back to S16 if float is
-    * unavailable. */
-   if (     config_get_ptr()->uints.audio_format_negotiation
-               == AUDIO_FORMAT_NEGOTIATION_INT16)
-      format = SND_PCM_FORMAT_S16;
-   else
-      format = (snd_pcm_hw_params_test_format(*pcm, params, SND_PCM_FORMAT_FLOAT) == 0)
-            ? SND_PCM_FORMAT_FLOAT : SND_PCM_FORMAT_S16;
-   stream_info->has_float = (format == SND_PCM_FORMAT_FLOAT);
-
-   RARCH_LOG("[ALSA] Using %s sample format for %s device \"%s\".\n",
-         snd_pcm_format_name(format),
-         snd_pcm_stream_name(stream),
-         snd_pcm_name(*pcm)
-   );
 
    /* Playback for the threaded pipeline opens hw and plug PCMs for
     * mmap, so the driver can lend their buffer. An ioplug or extplug
@@ -172,48 +165,42 @@ int alsa_init_pcm(snd_pcm_t **pcm,
       goto error;
    }
 
-   if ((errnum = snd_pcm_hw_params_set_format(*pcm, params, format)) < 0)
+   /* Test format and channel count together after fixing access. Some
+    * devices offer float in stereo but need S16 for surround. */
    {
-      RARCH_ERR("[ALSA] Failed to set %s format for %s device \"%s\": %s.\n",
-            snd_pcm_format_name(format),
-            snd_pcm_stream_name(stream),
-            snd_pcm_name(*pcm),
-            snd_strerror(errnum));
-
-      goto error;
+      snd_pcm_hw_params_t *candidate;
+      unsigned requested = channels;
+      bool prefer_float = config_get_ptr()->uints.audio_format_negotiation
+            != AUDIO_FORMAT_NEGOTIATION_INT16;
+      snd_pcm_hw_params_alloca(&candidate);
+      for (;;)
+      {
+         format = prefer_float ? SND_PCM_FORMAT_FLOAT : SND_PCM_FORMAT_S16;
+         errnum = alsa_try_format_channels(*pcm, candidate, params, format, channels);
+         if (errnum < 0 && prefer_float)
+         {
+            format = SND_PCM_FORMAT_S16;
+            errnum = alsa_try_format_channels(*pcm, candidate, params, format, channels);
+         }
+         if (errnum >= 0)
+            break;
+         if (channels <= 2)
+         {
+            RARCH_ERR("[ALSA] No usable format for %u-channel %s on %s: %s.\n",
+                  channels, snd_pcm_stream_name(stream), snd_pcm_name(*pcm),
+                  snd_strerror(errnum));
+            goto error;
+         }
+         channels = channels > 6 ? 6 : channels > 4 ? 4 : 2;
+      }
+      snd_pcm_hw_params_copy(params, candidate);
+      if (channels != requested)
+         RARCH_WARN("[ALSA] %s device %s requested %u channels, opening %u.\n",
+               snd_pcm_stream_name(stream), snd_pcm_name(*pcm), requested, channels);
    }
-
-   /* A wider count than stereo is a request: a device that will not
-    * take it gets the next narrower of 6 and 4 it does take, else
-    * stereo, and the caller learns the count from
-    * stream_info->channels. Stereo itself is required. */
-   if (channels > 2)
-   {
-      unsigned want = channels;
-      while (channels > 2
-            && snd_pcm_hw_params_test_channels(*pcm, params, channels) < 0)
-         channels = (channels > 6) ? 6 : (channels > 4) ? 4 : 2;
-      if (     channels > 2
-            && (errnum = snd_pcm_hw_params_set_channels(*pcm, params, channels)) < 0)
-         channels = 2;
-      if (channels != want)
-         RARCH_WARN("[ALSA] %s device \"%s\" would not open with %u channels; opening %u.\n",
-               snd_pcm_stream_name(stream),
-               snd_pcm_name(*pcm),
-               want,
-               channels);
-   }
-   if (channels <= 2
-         && (errnum = snd_pcm_hw_params_set_channels(*pcm, params, channels)) < 0)
-   {
-      RARCH_ERR("[ALSA] Failed to set %u-channel audio for %s device \"%s\": %s.\n",
-            channels,
-            snd_pcm_stream_name(stream),
-            snd_pcm_name(*pcm),
-            snd_strerror(errnum));
-
-      goto error;
-   }
+   stream_info->has_float = format == SND_PCM_FORMAT_FLOAT;
+   RARCH_LOG("[ALSA] Using %s sample format for %s device %s.\n",
+         snd_pcm_format_name(format), snd_pcm_stream_name(stream), snd_pcm_name(*pcm));
    stream_info->frame_bits = snd_pcm_format_physical_width(format) * channels;
    stream_info->channels   = channels;
    stream_info->layout     = 0;
@@ -390,13 +377,7 @@ int alsa_init_pcm(snd_pcm_t **pcm,
    if (stream_info->mmap)
       RARCH_LOG("[ALSA] Opened for mmap: the threaded pipeline writes into the device's buffer.\n");
 
-   if ((errnum = snd_pcm_sw_params_malloc(&sw_params)) < 0)
-   {
-      RARCH_ERR("[ALSA] Failed to allocate software parameters: %s.\n",
-            snd_strerror(errnum));
-
-      goto error;
-   }
+   snd_pcm_sw_params_alloca(&sw_params);
 
    if ((errnum = snd_pcm_sw_params_current(*pcm, sw_params)) < 0)
    {
@@ -431,8 +412,6 @@ int alsa_init_pcm(snd_pcm_t **pcm,
       goto error;
    }
 
-   snd_pcm_hw_params_free(params);
-   snd_pcm_sw_params_free(sw_params);
 
    RARCH_LOG("[ALSA] Initialized %s device \"%s\".\n",
          snd_pcm_stream_name(stream),
@@ -441,12 +420,6 @@ int alsa_init_pcm(snd_pcm_t **pcm,
    return 0;
 
 error:
-   if (params)
-      snd_pcm_hw_params_free(params);
-
-   if (sw_params)
-      snd_pcm_sw_params_free(sw_params);
-
    if (*pcm)
    {
       alsa_free_pcm(*pcm);
@@ -496,6 +469,11 @@ bool alsa_start_pcm(snd_pcm_t *pcm)
             goto error;
 
          break;
+      case SND_PCM_STATE_SETUP:
+         /* A capture device that refused pause was stopped with drop. */
+         if ((errnum = snd_pcm_prepare(pcm)) < 0)
+            goto error;
+         /* fall through */
       case SND_PCM_STATE_PREPARED:
          /* If we're starting this stream for the first time... */
          if ((errnum = snd_pcm_start(pcm)) < 0) /* ..but we failed... */
@@ -544,6 +522,8 @@ bool alsa_stop_pcm(snd_pcm_t *pcm)
    pcm_state = snd_pcm_state(pcm);
    switch (pcm_state)
    {
+      case SND_PCM_STATE_SETUP:
+         return true;
       case SND_PCM_STATE_PAUSED:
          RARCH_DBG("[ALSA] %s stream \"%s\" is already paused, no action needed.\n",
             snd_pcm_stream_name(snd_pcm_stream(pcm)),
@@ -555,8 +535,8 @@ bool alsa_stop_pcm(snd_pcm_t *pcm)
             snd_pcm_name(pcm));
          return true;
       case SND_PCM_STATE_RUNNING:
-         /* If we're pausing an active stream... */
-         if ((errnum = snd_pcm_pause(pcm, true)) < 0) /* ...but we failed... */
+         /* Stop recording even when the device cannot preserve its queue. */
+         if (snd_pcm_pause(pcm, true) < 0 && (errnum = snd_pcm_drop(pcm)) < 0)
             goto error;
 
          break;
@@ -587,20 +567,47 @@ error:
    return false;
 }
 
-struct string_list *alsa_device_list_type_new(const char* type)
+#ifdef HAVE_RAC3
+/* Only digital aliases accept the IEC958 channel status arguments.
+ * The selector may supply a card and device, never another PCM chain. */
+bool alsa_ac3_device(const char *device, unsigned rate, char *out, size_t cap)
+{
+   const char *args;
+   size_t base;
+   int n;
+   if (!device || !*device)
+      device = "iec958";
+   base = strcspn(device, ":");
+   if (!((base == 6 && !strncmp(device, "iec958", 6))
+         || (base == 5 && !strncmp(device, "spdif", 5))
+         || (base == 4 && !strncmp(device, "hdmi", 4))))
+      return false;
+   args = device + base;
+   if (*args && (strspn(args + 1,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-,=")
+            != strlen(args + 1) || strstr(args, "AES")))
+      return false;
+   n = snprintf(out, cap, "%s%sAES0=0x06,AES3=0x%02x", device,
+         *args ? (args[1] ? "," : "") : ":",
+         (unsigned)(rate == 44100 ? IEC958_AES3_CON_FS_44100 :
+                    rate == 32000 ? IEC958_AES3_CON_FS_32000 : IEC958_AES3_CON_FS_48000));
+   return n >= 0 && (size_t)n < cap;
+}
+
+#endif
+
+struct audio_device_list *alsa_device_list_type_new(const char* type)
 {
    void **hints, **n;
-   union string_list_elem_attr attr;
-   struct string_list *s = string_list_new();
+   struct audio_device_list *s = audio_device_list_new();
 
    if (!s)
       return NULL;
 
-   attr.i = 0;
 
    if (snd_device_name_hint(-1, "pcm", &hints) != 0)
    {
-      string_list_free(s);
+      audio_device_list_free(s);
       return NULL;
    }
 
@@ -608,22 +615,31 @@ struct string_list *alsa_device_list_type_new(const char* type)
 
    while (*n)
    {
-      char *name = snd_device_name_get_hint(*n, "NAME");
-      char *io   = snd_device_name_get_hint(*n, "IOID");
-      char *desc = snd_device_name_get_hint(*n, "DESC");
+      char *io = snd_device_name_get_hint(*n, "IOID");
 
-      /* description of device IOID - input / output identification
-       * ("Input" or "Output"), NULL means both) */
-
-      if (!io || (string_is_equal(io, type)))
-         string_list_append(s, name, attr);
-
-      if (name)
-         free(name);
-      if (io)
-         free(io);
-      if (desc)
-         free(desc);
+      /* A missing direction means the PCM supports both. */
+      if (!io || string_is_equal(io, type))
+      {
+         char *name = snd_device_name_get_hint(*n, "NAME");
+         if (name)
+         {
+            audio_device_list_append(s, name, 0);
+#ifdef HAVE_RAC3
+            if (*name && string_is_equal(type, "Output"))
+            {
+               char device[256];
+               if (alsa_ac3_device(name, 48000, device, sizeof(device)))
+               {
+                  /* The validated carrier name includes longer AES arguments. */
+                  snprintf(device, sizeof(device), "ac3:%s", name);
+                  audio_device_list_append(s, device, 0);
+               }
+            }
+#endif
+            free(name);
+         }
+      }
+      free(io);
 
       n++;
    }

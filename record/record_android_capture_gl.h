@@ -2,7 +2,7 @@
  * GPL-3.0-or-later */
 #ifndef RECORD_ANDROID_CAPTURE_GL_H
 #define RECORD_ANDROID_CAPTURE_GL_H
-#include <EGL/egl.h>
+#include "record_egl.h"
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <boolean.h>
@@ -13,7 +13,7 @@ typedef void(GL_APIENTRYP record_capture_gl_image_target_t)(
       GLenum target, void *image);
 typedef struct record_android_capture_gl_ops
 {
-   PFNEGLQUERYSTRINGPROC query_string;
+   record_egl_query_string_t query_string;
    PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC native_buffer;
    PFNEGLCREATEIMAGEKHRPROC create_image;
    PFNEGLDESTROYIMAGEKHRPROC destroy_image;
@@ -55,6 +55,10 @@ bool record_android_capture_gl_end(
  * context retirement proves completion. */
 int record_android_capture_gl_poll(
       record_android_capture_gl_t *capture, unsigned slot);
+/* Blocks until the slot's GPU read completes or @timeout_ns passes; the
+ * next poll consumes it. False, without waiting, with no read to wait for. */
+bool record_android_capture_gl_wait(record_android_capture_gl_t *capture,
+      unsigned slot, uint64_t timeout_ns);
 /* Terminal worker recovery, same context current, no more source draws.
  * A fresh fence covers every preceding command, including failed slot fences.
  * One creation/flush or one zero-timeout query per call. 1 proves all reads

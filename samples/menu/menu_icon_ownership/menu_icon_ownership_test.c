@@ -16,6 +16,8 @@
  *
  *   xmb         The same fixture against the other horizontal list;
  *               the explore view's node no longer aliases the cursor.
+ *               The fixture playlist's list-owned caption must appear
+ *               and its owner must be freed by deinit.
  *
  *   materialui  An icon whose decode is still queued when the playlist
  *               icon array is freed and rebuilt (RESET_HORIZONTAL_LIST
@@ -29,7 +31,12 @@
  *               fallback icon and the core's own; both are freed at
  *               deinit.
  *
- * Usage: menu_icon_ownership_test ozone|xmb|materialui|contentless
+ *   rgui        The framebuffer RGUI uploads is held by the video
+ *               driver. A video reinit with the menu up starts a
+ *               driver without it, and nothing in the menu changes to
+ *               redraw it: the next upload must still reach the new one.
+ *
+ * Usage: menu_icon_ownership_test ozone|xmb|materialui|contentless|rgui
  *
  * Requires a completed non-Qt build, same as the other menu harnesses:
  *
@@ -57,6 +64,7 @@
 #include "../../../menu/menu_displaylist.h"
 #include "../../../gfx/gfx_display.h"
 #include "../../../gfx/video_driver.h"
+#include "../../../frontend/frontend.h"
 #include "../../../frontend/frontend_driver.h"
 
 static unsigned failures = 0;
@@ -71,6 +79,62 @@ static unsigned failures = 0;
          failures++; \
       } \
    } while (0)
+
+/* --- the string accounting ----------------------------------------- */
+
+/* Watch the fixture caption after the real setter installs it. Track
+ * the string store when it owns the caption, or the standalone string
+ * when the setter used its fallback. A store can own several rows. */
+#define WATCH_MAX 64
+
+void __real_menu_displaylist_set_playlist_name(menu_rows_t *list,
+      size_t index, bool truncate, bool utf8);
+void  __real_free(void *p);
+
+static const char *watch_text;
+static void       *watched[WATCH_MAX];
+static unsigned    watched_count;
+static unsigned    watched_overflow;
+static unsigned    watched_seen;
+
+void __wrap_menu_displaylist_set_playlist_name(menu_rows_t *list,
+      size_t index, bool truncate, bool utf8)
+{
+   char *caption;
+   void *owner;
+   unsigned i;
+   __real_menu_displaylist_set_playlist_name(list, index, truncate, utf8);
+   caption = list->list[index].alt;
+   if (!watch_text || !caption || strcmp(caption, watch_text))
+      return;
+   watched_seen++;
+   owner = menu_string_store_has(list->strings, caption)
+         ? (void*)list->strings : (void*)caption;
+   for (i = 0; i < watched_count; i++)
+      if (watched[i] == owner)
+         return;
+   if (watched_count < WATCH_MAX)
+      watched[watched_count++] = owner;
+   else
+      watched_overflow++;
+}
+
+void __wrap_free(void *p)
+{
+   if (p && watched_count)
+   {
+      unsigned i;
+      for (i = 0; i < watched_count; i++)
+      {
+         if (watched[i] == p)
+         {
+            watched[i] = watched[--watched_count];
+            break;
+         }
+      }
+   }
+   __real_free(p);
+}
 
 /* --- the accounting driver ----------------------------------------- */
 
@@ -120,6 +184,19 @@ static void harness_unload_texture(void *data, bool threaded, uintptr_t id)
    fprintf(stderr, "unload of a handle not live: %p\n", (void*)id);
 }
 
+static unsigned frame_uploads;
+
+static void harness_set_texture_frame(void *data, const void *frame,
+      bool rgb32, unsigned dims, float alpha)
+{
+   (void)data;
+   (void)frame;
+   (void)rgb32;
+   (void)dims;
+   (void)alpha;
+   frame_uploads++;
+}
+
 static const video_poke_interface_t harness_poke = {
    NULL, /* get_flags */
    harness_load_texture,
@@ -134,7 +211,7 @@ static const video_poke_interface_t harness_poke = {
    NULL, /* get_proc_address */
    NULL, /* set_aspect_ratio */
    NULL, /* apply_state_changes */
-   NULL, /* set_texture_frame */
+   harness_set_texture_frame,
    NULL, /* set_texture_enable */
    NULL, /* set_osd_msg */
    NULL, /* show_mouse */
@@ -258,6 +335,7 @@ static bool fixture_make(const char *menu_driver)
     * contentless lane runs on ozone */
    const char *ident = string_is_equal(menu_driver, "materialui") ? "glui"
          : string_is_equal(menu_driver, "contentless") ? "ozone"
+         : string_is_equal(menu_driver, "rgui") ? "rgui"
          : "xmb";
    if (string_is_equal(menu_driver, "ozone"))
       ident = "ozone";
@@ -448,6 +526,50 @@ static void run_tasks(void)
 /* A context reset with no destroy before it loads the icon sets again
  * into the surfaces they are in, which retire the textures they had:
  * the header must not go on drawing the logo it was given before. */
+static void ozone_refresh_icons(struct menu_state *menu_st)
+{
+   menu_st->driver_ctx->environ_cb(MENU_ENVIRON_RESET_HORIZONTAL_LIST,
+         NULL, menu_st->userdata);
+   run_tasks();
+   one_frame();
+}
+
+static void ozone_shared_fallback_test(struct menu_state *menu_st)
+{
+   char path[768];
+   char name[64];
+   unsigned i, had_live;
+   fill_pathname_join_special(path, icons_dir, "default.png", sizeof(path));
+   CHECK(write_file(path, png_1x1, sizeof(png_1x1)), "cannot write fallback icon");
+   fill_pathname_join_special(path, icons_dir, "default-content.png", sizeof(path));
+   CHECK(write_file(path, png_1x1, sizeof(png_1x1)), "cannot write fallback content icon");
+   ozone_refresh_icons(menu_st);
+   had_live = live_count;
+   for (i = 0; i < 31; i++)
+   {
+      snprintf(name, sizeof(name), "Fallback %02u.lpl", i);
+      fill_pathname_join_special(path, playlists_dir, name, sizeof(path));
+      CHECK(write_text(path, "{\"version\":\"1.5\",\"items\":[]}"),
+            "cannot write fallback playlist");
+   }
+   ozone_refresh_icons(menu_st);
+   CHECK(live_count == had_live,
+         "31 additional playlists added %u live textures instead of sharing fallbacks",
+         live_count - had_live);
+   fill_pathname_join_special(path, icons_dir, "Harness System.png", sizeof(path));
+   CHECK(write_file(path, png_1x1, sizeof(png_1x1)), "cannot write custom icon");
+   fill_pathname_join_special(path, icons_dir, "Harness System-content.png", sizeof(path));
+   CHECK(write_file(path, png_1x1, sizeof(png_1x1)), "cannot write custom content icon");
+   ozone_refresh_icons(menu_st);
+   CHECK(live_count == had_live + 2, "custom icons did not replace borrowed fallbacks");
+   fill_pathname_join_special(path, icons_dir, "Harness System.png", sizeof(path));
+   filestream_delete(path);
+   fill_pathname_join_special(path, icons_dir, "Harness System-content.png", sizeof(path));
+   filestream_delete(path);
+   ozone_refresh_icons(menu_st);
+   CHECK(live_count == had_live, "custom icons leaked when returning to fallbacks");
+}
+
 static void ozone_header_reset_test(struct menu_state *menu_st)
 {
    unsigned had_live = live_draws;
@@ -524,9 +646,10 @@ int main(int argc, char *argv[])
    if (     !string_is_equal(menu_driver, "ozone")
          && !string_is_equal(menu_driver, "xmb")
          && !string_is_equal(menu_driver, "materialui")
-         && !string_is_equal(menu_driver, "contentless"))
+         && !string_is_equal(menu_driver, "contentless")
+         && !string_is_equal(menu_driver, "rgui"))
    {
-      fprintf(stderr, "usage: %s ozone|xmb|materialui|contentless\n",
+      fprintf(stderr, "usage: %s ozone|xmb|materialui|contentless|rgui\n",
             argv[0]);
       return 2;
    }
@@ -546,6 +669,10 @@ int main(int argc, char *argv[])
       fprintf(stderr, "FAIL: could not write the fixture\n");
       return 1;
    }
+
+   /* The fixture playlist's console name, as XMB names its node */
+   if (string_is_equal(menu_driver, "xmb"))
+      watch_text = "Harness System";
 
    rarch_argv[rarch_argc++] = (char*)"retroarch";
    rarch_argv[rarch_argc++] = (char*)"--menu";
@@ -572,7 +699,7 @@ int main(int argc, char *argv[])
    if (string_is_equal(menu_driver, "contentless"))
    {
       /* Building the list makes the icon state and queues its decodes */
-      file_list_t list;
+      menu_rows_t list;
       unsigned count;
       unsigned had = loads;
       memset(&list, 0, sizeof(list));
@@ -580,7 +707,7 @@ int main(int argc, char *argv[])
             MENU_CONTENTLESS_CORES_DISPLAY_ALL);
       CHECK(count == 1, "fixture: %u contentless core(s) listed, want 1",
             count);
-      file_list_deinitialize(&list);
+      menu_rows_deinitialize(&list);
       run_tasks();
       CHECK(menu_contentless_cores_get_entry_icon("harness_libretro") != 0,
             "the core's icon did not land");
@@ -600,6 +727,19 @@ int main(int argc, char *argv[])
       run_tasks();
       one_frame();
    }
+   else if (string_is_equal(menu_driver, "rgui"))
+   {
+      unsigned had;
+      one_frame();
+      menu_st->driver_ctx->set_texture(menu_st->userdata);
+      driver_uninit(DRIVER_VIDEO_MASK, DRIVER_LIFETIME_RESET);
+      drivers_init(config_get_ptr(), DRIVER_VIDEO_MASK,
+            DRIVER_LIFETIME_RESET, false);
+      had = frame_uploads;
+      menu_st->driver_ctx->set_texture(menu_st->userdata);
+      CHECK(frame_uploads > had,
+            "the video driver made by the reinit never got the menu framebuffer");
+   }
    else
    {
       /* The first frame draws the sidebar with the playlist's icon
@@ -611,6 +751,7 @@ int main(int argc, char *argv[])
 
    if (string_is_equal(menu_driver, "ozone"))
    {
+      ozone_shared_fallback_test(menu_st);
       ozone_header_reset_test(menu_st);
       ozone_theme_cache_test(menu_st);
    }
@@ -621,15 +762,27 @@ int main(int argc, char *argv[])
          "%u unload(s) of a handle that was not live before deinit",
          unknown_unloads);
 
-   retroarch_ctl(RARCH_CTL_MAIN_DEINIT, NULL);
+   /* The program's own exit: the menu is not kept past it, so the
+    * driver's free() runs and everything it owns goes */
+   main_exit(NULL);
 
    CHECK(unknown_unloads == 0,
          "%u unload(s) of a handle that was not live",
          unknown_unloads);
+   if (watch_text)
+   {
+      CHECK(watched_seen > 0,
+            "fixture: playlist caption \"%s\" was never installed", watch_text);
+      CHECK(watched_count == 0 && watched_overflow == 0,
+            "%u caption owner(s) for \"%s\" still live or untracked at deinit",
+            watched_count + watched_overflow, watch_text);
+   }
    CHECK(live_count == 0,
          "%u texture(s) still live after deinit (%u loaded, %u unloaded)",
          live_count, loads, unloads);
-   CHECK(loads > 0, "fixture: the menu loaded no texture at all");
+   /* RGUI draws into its own framebuffer and loads none */
+   CHECK(loads > 0 || string_is_equal(menu_driver, "rgui"),
+         "fixture: the menu loaded no texture at all");
 
    fixture_remove();
 

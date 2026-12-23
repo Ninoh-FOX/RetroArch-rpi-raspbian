@@ -56,6 +56,8 @@ check: all
 # Under a sanitizer (SAN=thread or SAN=address, matching the tree's
 # build) the uninstrumented layer and ICD are suppressed through
 # tsan-vulkan.supp; frontend reports still fail.
+# EXPECT_LOG names a string the log must contain, FORBID_LOG one it
+# must not, or the run fails.
 check-vulkan: all
 	@if [ -z "$$DISPLAY" ] && [ "$${OS:-}" != Windows_NT ]; then echo "check-vulkan: no DISPLAY, skipping"; exit 77; fi; \
 	 HARNESS_VIDEO_DRIVER=vulkan HARNESS_VERBOSE=1 HARNESS_MENU_UPSCALE=2 \
@@ -66,8 +68,12 @@ check-vulkan: all
 	 grep -E '\[pass\]|\[baseline\]|\[info\]|\[skip\]|FAIL|all lanes|Validation Error' check.log | grep -v 'XFree86-VidMode'; \
 	 if [ $$rc -ne 0 ]; then grep -vE '^\[(INFO|DEBUG|WARN)\]|XFree86-VidMode' check.log; fi; \
 	 errs=$$(grep -c 'Validation Error' check.log); \
+	 seen=1; if [ -n "$(EXPECT_LOG)" ]; then grep -F "$(EXPECT_LOG)" check.log || seen=0; fi; \
+	 forbid=0; if [ -n "$(FORBID_LOG)" ]; then grep -F "$(FORBID_LOG)" check.log && forbid=1; fi; \
 	 rm -f check.log; \
 	 if [ "$$errs" != "0" ]; then echo "check-vulkan: $$errs validation error(s)"; exit 1; fi; \
+	 if [ "$$seen" = 0 ]; then echo "check-vulkan: the log never said \"$(EXPECT_LOG)\""; exit 1; fi; \
+	 if [ "$$forbid" = 1 ]; then echo "check-vulkan: the log said \"$(FORBID_LOG)\""; exit 1; fi; \
 	 exit $$rc
 
 # check-vulkan with a layer between the driver and the ICD that
@@ -220,9 +226,10 @@ check-hdr:
 	done
 
 clean:
-	rm -f $(TARGET) check.log harness_core.so retroarch_nomain.o retroarch_nomain.d \
+	rm -f $(TARGET) $(TARGET).objs check.log harness_core.so retroarch_nomain.o retroarch_nomain.d \
 	      harness_main.o harness_main.d harness_cocoa.o harness_cocoa.d default.metallib \
-	      rebar.log mapfail.log libfake_rebar_layer.so fake_rebar_layer.dll fake_rebar_layer.json
+	      rebar.log mapfail.log libfake_rebar_layer.so fake_rebar_layer.dll fake_rebar_layer.json \
+	      vulkan_readback_types.h vulkan_readback_types.h.tmp
 
 .PHONY: all check check-vulkan check-vulkan-rebar check-vulkan-mapfail check-vulkan-noncoherent check-driver check-movie-gpu check-still check-hdr clean
 

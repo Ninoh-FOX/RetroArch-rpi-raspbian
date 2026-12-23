@@ -13,6 +13,7 @@
 #include "../../../retroarch.h"
 #include "../../../configuration.h"
 #include "../../../command.h"
+#include "../../../paths.h"
 #include "../../../input/input_driver.h"
 #include "../../../frontend/frontend_driver.h"
 #include "../../../frontend/frontend.h"
@@ -20,6 +21,7 @@
 #include "../../../gfx/video_driver.h"
 #include "../../../network/netplay/netplay.h"
 #include "../../../menu/menu_driver.h"
+#include "../../../verbosity.h"
 static unsigned failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %u: %s\n", (unsigned)__LINE__, #c); failures++; } } while (0)
 static bool blocked;
@@ -53,9 +55,53 @@ static void receive(command_t *cmd, const char *data, size_t n)
    if (n >= sizeof(reply)) n = sizeof(reply)-1;
    memcpy(reply,data,n); reply[n]=0;
 }
+/* An interface that lends its own buffer for a reply: what it was
+ * asked for, and whether the reply came back where it was lent. */
+static char   lend_buf[65536];
+static size_t lend_asked;
+static bool   lend_in_place;
+static char *lend_room(command_t *cmd, size_t n)
+{
+   (void)cmd;
+   lend_asked = n;
+   return n <= sizeof(lend_buf) ? lend_buf : NULL;
+}
+static void lend_receive(command_t *cmd, const char *data, size_t n)
+{
+   lend_in_place = data == lend_buf && n <= lend_asked;
+   receive(cmd, data, n);
+}
+/* a whole reply, however long */
+static char   whole[65536];
+static size_t whole_len;
+static void whole_receive(command_t *cmd, const char *data, size_t n)
+{
+   if (cmd->reply_room)
+      lend_in_place = data == lend_buf && n <= lend_asked;
+   whole_len = n < sizeof(whole) ? n : sizeof(whole) - 1;
+   memcpy(whole, data, whole_len);
+   whole[whole_len] = '\0';
+}
+/* Keep the server bound while obtaining the port assigned for this run. */
+static uint16_t udp_port;
+static bool capture_udp_port;
+bool __real_socket_bind(int fd, void *data);
+bool __wrap_socket_bind(int fd, void *data)
+{
+   struct sockaddr_in addr;
+   socklen_t len = sizeof(addr);
+   if (!__real_socket_bind(fd, data))
+      return false;
+   if (capture_udp_port)
+   {
+      if (getsockname(fd, (struct sockaddr*)&addr, &len) != 0)
+         return false;
+      udp_port = ntohs(addr.sin_port);
+   }
+   return true;
+}
 /* @line sent to the network command interface as a client would, read
  * through its own parser; the reply, if any, in @out. */
-#define UDP_PORT 55437
 static void udp_line(const char *line, char *out, size_t cap)
 {
    static command_t *net;
@@ -67,8 +113,12 @@ static void udp_line(const char *line, char *out, size_t cap)
    if (!net)
    {
       network_init();
-      net = command_network_new(UDP_PORT, "127.0.0.1");
-      fd  = socket_init((void**)&to, UDP_PORT, "127.0.0.1",
+      capture_udp_port = true;
+      net = command_network_new(0, "127.0.0.1");
+      capture_udp_port = false;
+      if (!net || !udp_port)
+         return;
+      fd  = socket_init((void**)&to, udp_port, "127.0.0.1",
             SOCKET_TYPE_DATAGRAM, AF_INET);
       if (fd >= 0)
          socket_nonblock(fd);
@@ -148,7 +198,14 @@ int main(int argc, char **argv)
       settings->bools.run_ahead_enabled=false;
       settings->bools.preemptive_frames_enable=true;
       preempt_deinit(loop);
+#ifdef HAVE_REWIND
+      settings->bools.rewind_enable=true;
+      CHECK(command_event(CMD_EVENT_REWIND_INIT,NULL));
+#endif
       if (!preempt_init(loop)) return 2;
+#ifdef HAVE_REWIND
+      CHECK(loop->preempt_data->rewind_pool != NULL);
+#endif
       base=*state; before=calls; reply[0]=0;
       if (!command_run_frames(&cmd,"3")) return 2;
       for (i=0;i<3;i++) runloop_iterate();
@@ -175,13 +232,17 @@ int main(int argc, char **argv)
       }
       CHECK(command_release_input(&cmd,""));
       preempt_deinit(loop);
+#ifdef HAVE_REWIND
+      settings->bools.rewind_enable=false;
+      CHECK(command_event(CMD_EVENT_REWIND_DEINIT,NULL));
+#endif
    }
 
    /* STATE answers as STATE, not as the command it runs */
    reply[0]=0;
-   CHECK(!command_state(&cmd,"lo") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback"));
+   CHECK(!command_state(&cmd,"lo") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback|rewind"));
    reply[0]=0;
-   CHECK(!command_state(&cmd,"loads 1") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback"));
+   CHECK(!command_state(&cmd,"loads 1") && !strcmp(reply,"STATE ERROR one of save|load|checkpoint|rollback|rewind"));
    reply[0]=0;
    CHECK(!command_state(&cmd,"load") && !strcmp(reply,"STATE ERROR a slot number, not nothing"));
    strlcpy(loop->name.savestate,"command_frames_test.state",
@@ -218,6 +279,31 @@ int main(int argc, char **argv)
       snprintf(want,sizeof(want),"%u",(at + 1) & 0xff);
       CHECK(ram7(&cmd) == ((at + 1) & 0xff));
       (void)want;
+   }
+   /* checkpoints in turn, the second written beside the first and the
+    * third over it: each rolls back to its own state */
+   {
+      unsigned k, at;
+      for (k=0;k<3;k++)
+      {
+         reply[0]=0;
+         CHECK(command_state(&cmd,"checkpoint"));
+         for (i=0;i<8 && !reply[0];i++) { task_queue_check(); }
+         CHECK(!strcmp(reply,"STATE checkpoint"));
+         at=ram7(&cmd);
+         CHECK(command_run_frames(&cmd,"3"));
+         for (i=0;i<3;i++) runloop_iterate();
+         reply[0]=0;
+         CHECK(command_state(&cmd,"rollback"));
+         for (i=0;i<8 && !reply[0];i++) { task_queue_check(); }
+         CHECK(!strcmp(reply,"STATE rollback"));
+         CHECK(command_run_frames(&cmd,"1"));
+         runloop_iterate();
+         CHECK(ram7(&cmd) == ((at + 1) & 0xff));
+         /* on past it, so the next checkpoint holds another state */
+         CHECK(command_run_frames(&cmd,"2"));
+         for (i=0;i<2;i++) runloop_iterate();
+      }
    }
 #ifdef HAVE_BSV_MOVIE
    /* a recording would go on from a state it never saw: refused, as a
@@ -376,6 +462,29 @@ int main(int argc, char **argv)
    reply[0]=0;
    CHECK(command_read_memory(&cmd,"100e 8")
          && !strcmp(reply,"READ_CORE_MEMORY 100e 0E 0F 10 11 12 13 14 15\n"));
+   /* several ranges, a line each, as one range answers */
+   reply[0]=0;
+   CHECK(command_read_memory(&cmd,"1001 2 1010 3")
+         && !strcmp(reply,"READ_CORE_MEMORY 1001 0F 10\n"
+            "READ_CORE_MEMORY 1010 10 11 12\n"));
+   reply[0]=0;
+   CHECK(command_read_memory(&cmd,"101e 4  1000 1 ")
+         && !strcmp(reply,"READ_CORE_MEMORY 101e 1E 1F\nTRUNCATED 2\n"
+            "READ_CORE_MEMORY 1000 00\n"));
+   /* one nothing maps is the answer, alone */
+   reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 1 20000 1")
+         && !strncmp(reply,"READ_CORE_MEMORY 20000 -1",25));
+   cmd.error=false; reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 1 zz")
+         && strstr(reply,"READ_CORE_MEMORY ERROR"));
+   reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 1 1001")
+         && strstr(reply,"READ_CORE_MEMORY ERROR"));
+   reply[0]=0;
+   CHECK(!command_read_memory(&cmd,"1000 16384 1000 1")
+         && strstr(reply,"16384 in all"));
+   cmd.error=false;
    /* and one outside every region says so, as it always has */
    reply[0]=0;
    CHECK(!command_read_memory(&cmd,"20000 1")
@@ -388,6 +497,59 @@ int main(int argc, char **argv)
              * region where the core leaves it zero */
             "1000\t10\t1ff0\t0\tsystem\trw\tlittle\tram\n"
             "1010\t10\t1ff0\t0\tsystem\trw\tlittle\tram\n"));
+   /* where the interface lends room, a read and the map are written
+    * there and sent from it, the same bytes as from a copy */
+   cmd.replier=lend_receive; cmd.reply_room=lend_room;
+   cmd.error=false; reply[0]=0; lend_in_place=false;
+   CHECK(command_read_memory(&cmd,"1001 2 1010 3") && lend_in_place
+         && !strcmp(reply,"READ_CORE_MEMORY 1001 0F 10\n"
+            "READ_CORE_MEMORY 1010 10 11 12\n"));
+   reply[0]=0; lend_in_place=false;
+   CHECK(!command_read_memory(&cmd,"1000 1 20000 1") && lend_in_place
+         && !strncmp(reply,"READ_CORE_MEMORY 20000 -1",25));
+   cmd.error=false; reply[0]=0; lend_in_place=false;
+   CHECK(command_get_memory_map(&cmd,"") && lend_in_place
+         && !strncmp(reply,"1000\t10\t1ff0\t0\tsystem\t",22));
+   /* through a family too: the rows go on as they are, still where
+    * they were lent */
+   reply[0]=0; lend_in_place=false;
+   CHECK(command_option(&cmd,"show pause") && lend_in_place
+         && !strncmp(reply,"pause\t",6));
+   reply[0]=0; lend_in_place=false;
+   CHECK(command_option(&cmd,"show") && lend_in_place
+         && strstr(reply,"pause\t"));
+   reply[0]=0; lend_in_place=false;
+   CHECK(command_list_cores(&cmd,"") && lend_in_place
+         && (strstr(reply,"\t") || !strcmp(reply,"LIST_CORES none\n")));
+   /* the log, with lines gone before they were read, the same from
+    * lent room as from a buffer of its own */
+   {
+      static char a[sizeof(whole)];
+      char     req[32];
+      unsigned k, since = 0;
+      const char *nx;
+      bool verbose = verbosity_is_enabled();
+      verbosity_enable();
+      cmd.replier=whole_receive; cmd.reply_room=NULL;
+      CHECK(command_get_log(&cmd,"") && (nx = strstr(whole,"NEXT ")));
+      since = nx ? (unsigned)strtoul(nx + 5, NULL, 10) : 0;
+      for (k=0;k<300;k++)
+         RARCH_LOG("[Test] lent log line %u\n", k);
+      snprintf(req,sizeof(req),"%u",since);
+      CHECK(command_get_log(&cmd,req) && !strncmp(whole,"SKIPPED ",8)
+            && strstr(whole,"lent log line 299\n"));
+      memcpy(a, whole, whole_len + 1);
+      cmd.reply_room=lend_room; lend_in_place=false;
+      CHECK(command_get_log(&cmd,req) && lend_in_place && !strcmp(a, whole));
+      /* and with none gone */
+      snprintf(req,sizeof(req),"%u",since + 290);
+      lend_in_place=false;
+      CHECK(command_get_log(&cmd,req) && lend_in_place
+            && !strncmp(whole,"[",1) && strstr(whole,"lent log line 299\nNEXT "));
+      if (!verbose)
+         verbosity_disable();
+   }
+   cmd.replier=receive; cmd.reply_room=NULL;
 
    /* GET_INPUT reads what a player holds without changing it, which
     * SET_INPUT cannot do and RELEASE_INPUT undoes before answering */
@@ -432,6 +594,14 @@ int main(int argc, char **argv)
    /* asking after the core already loaded opens the same library,
     * whose retro_set_environment must not be called mid-session */
    command_load_core(&cmd,argv[1]);
+   /* the blanks a line ends with are not the core's name */
+   {
+      char req[1024];
+      snprintf(req,sizeof(req),"%s \t",argv[1]);
+      reply[0]=0;
+      command_load_core(&cmd,req);
+      CHECK(!strstr(reply,"no core at"));
+   }
    cmd.error=false; reply[0]=0;
    CHECK(command_read_memory(&cmd,"1009 1")
          && !strcmp(reply,"READ_CORE_MEMORY 1009 00\n"));
@@ -604,30 +774,42 @@ int main(int argc, char **argv)
    reply[0]=0;
    CHECK(command_run_until(&cmd,"1002 == 34") && !strcmp(reply,
          "MET 0\none\t1003\t51\ntwo\t1002\t34\nVALUE 34\n"));
-   /* RUN_UNTIL and the watches look the byte up every frame, so a
-    * core that moves its memory is followed, and one that stops mapping
-    * it is told apart from a byte that holds a value */
+   /* RUN_UNTIL and the watches follow a core that moves its memory and
+    * sets its map again, and tell one that stops mapping it apart from
+    * a byte that holds a value */
    {
       uint8_t alt[16];
-      rarch_memory_descriptor_t *d = &loop->system.mmaps.descriptors[0];
-      void *was = d->core.ptr;
+      struct retro_memory_descriptor moved[16];
+      struct retro_memory_map map;
+      unsigned n = loop->system.mmaps.num_descriptors;
+      void *was  = loop->system.mmaps.descriptors[0].ptr;
+      CHECK(n > 0 && n <= 16);
+      memcpy(moved,loop->system.mmaps.descriptors,n*sizeof(*moved));
+      map.descriptors     = moved;
+      map.num_descriptors = n;
       memcpy(alt,was,sizeof(alt));
       alt[2]=99;
       reply[0]=0;
       CHECK(command_run_until(&cmd,"1002 == 99") && !reply[0]);
-      d->core.ptr=alt;
+      /* one frame on the old map: its bytes are lent now */
       runloop_iterate();
-      CHECK(!strcmp(reply,"MET 1\none\t1003\t51\ntwo\t1002\t99\nVALUE 99\n"));
+      CHECK(!reply[0]);
+      moved[0].ptr=alt;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS,&map));
+      runloop_iterate();
+      CHECK(!strcmp(reply,"MET 2\none\t1003\t51\ntwo\t1002\t99\nVALUE 99\n"));
       reply[0]=0;
       CHECK(command_run_until(&cmd,"1002 == 1") && !reply[0]);
-      d->core.ptr=NULL;
+      moved[0].ptr=NULL;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS,&map));
       runloop_iterate();
       CHECK(!strcmp(reply,"RUN_UNTIL ERROR nothing maps the address waited on now")
             && !(loop->frame_work & RUNLOOP_WORK_RUN_FRAMES));
       reply[0]=0;
       CHECK(command_watch(&cmd,"")
             && !strcmp(reply,"one\t1003\tnone\ntwo\t1002\tnone\n"));
-      d->core.ptr=was;
+      moved[0].ptr=was;
+      CHECK(runloop_environment_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS,&map));
       /* a later RUN_FRAMES carries no VALUE of its own */
       reply[0]=0;
       CHECK(command_run_frames(&cmd,"1"));
@@ -667,6 +849,15 @@ int main(int argc, char **argv)
             && strstr(reply,"at most 16 bytes watched"));
       /* room made earlier in the same request counts */
       CHECK(command_watch(&cmd,"w15 off w16 1009 w16 off w15 100f"));
+      /* an off after it makes room as well: the limit is on the list
+       * the request leaves */
+      reply[0]=0;
+      CHECK(command_watch(&cmd,"w16 1009 w0 off")
+            && !strncmp(reply,"w1\t",3) && strstr(reply,"w16\t1009\t"));
+      reply[0]=0;
+      CHECK(!command_watch(&cmd,"w17 100a w18 100b w1 off")
+            && strstr(reply,"at most 16 bytes watched"));
+      CHECK(command_watch(&cmd,"w16 off w0 1000"));
       /* but replacing one of the sixteen still works */
       CHECK(command_watch(&cmd,"w0 1005"));
       for (w = 0; w < 16; w++)
@@ -994,6 +1185,83 @@ int main(int argc, char **argv)
       reply[0]=0;
       CHECK(!command_run_until(&cmd,"1006 & 0x+4 == 4") && strstr(reply,"a mask"));
       cmd.error=false;
+      /* how far apart two bytes are, signed: ram[5] holds 5, ram[6] 6 */
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1006 - 1005 == 1") && !strcmp(reply,"MET 0\nVALUE 1\n"));
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1005 - 1006 == -1") && !strcmp(reply,"MET 0\nVALUE -1\n"));
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1005-1006 < 0") && !strcmp(reply,"MET 0\nVALUE -1\n"));
+      reply[0]=0;
+      CHECK(command_run_until(&cmd,"1006:1007 - 1006:1007 == 0") && !strcmp(reply,"MET 0\nVALUE 0\n"));
+      {
+         char want[64];
+         int  v;
+         now=ram7(&cmd); reply[0]=0;
+         v=(int)((now + 2) & 0xff) - 6;
+         snprintf(req,sizeof(req),"1007 - 1006 == %d",v);
+         CHECK(command_run_until(&cmd,req) && !reply[0]);
+         runloop_iterate(); runloop_iterate();
+         snprintf(want,sizeof(want),"MET 2\nVALUE %d\n",v);
+         CHECK(!strcmp(reply,want));
+      }
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"until 1006 - 1005 == 1") && !strcmp(reply,"DONE 0\nSTEP 1\n"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - == 1") && strstr(reply,"after the \"-\""));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 1005 == 256") && strstr(reply,"-255 to 255"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 1005 == -256") && strstr(reply,"-255 to 255"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006:1007 - 1005 == 65536") && strstr(reply,"-65535 to 65535"));
+      /* below zero only for a difference */
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 == -1") && strstr(reply,"0 to 255"));
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 1005 & 1 == 0") && strstr(reply,"a mask"));
+      /* the second address is found before any frame runs, as the first */
+      reply[0]=0;
+      CHECK(!command_run_until(&cmd,"1006 - 99000 == 0") && strstr(reply,"RUN_UNTIL ERROR"));
+      reply[0]=0;
+      CHECK(!command_steps(&cmd,"run 1; stop 1006 - 99000 == 0") && strstr(reply,"STEPS ERROR"));
+      cmd.error=false;
+      /* a stop already holding ends the list at its first frame; one
+       * that becomes true only once it starts to */
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 3; stop 1006 == 6"));
+      runloop_iterate();
+      CHECK(!strcmp(reply,"STOPPED 1\nSTOP 1\nSTEP 1\n"));
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 3; stop becomes 1006 == 6"));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"DONE 3\nSTEP 1\n"));
+      /* spaced out all the same */
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"run 3; stop  becomes  1006 == 6"));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"DONE 3\nSTEP 1\n"));
+      now=ram7(&cmd); reply[0]=0;
+      snprintf(req,sizeof(req),"run 10; stop becomes 1007 == %u",(now + 3) & 0xff);
+      CHECK(command_steps(&cmd,req));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"STOPPED 3\nSTOP 1\nSTEP 1\n"));
+      /* true, false for a frame, then true again: it fires there */
+      now=ram7(&cmd); reply[0]=0;
+      snprintf(req,sizeof(req),"run 10; stop becomes 1007 != %u",(now + 2) & 0xff);
+      CHECK(command_steps(&cmd,req));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"STOPPED 3\nSTOP 1\nSTEP 1\n"));
+      /* so a checkpoint after a wait is kept, the stop already holding */
+      now=ram7(&cmd); reply[0]=0;
+      snprintf(req,sizeof(req),"until 1007 == %u; checkpoint; run 1; "
+            "stop becomes 1006 == 6",(now + 2) & 0xff);
+      CHECK(command_steps(&cmd,req));
+      for (i=0;i<3;i++) runloop_iterate();
+      CHECK(!strcmp(reply,"DONE 3\nSTEP 3\n"));
+      reply[0]=0;
+      CHECK(!command_steps(&cmd,"run 1; stop becomes") && strstr(reply,"STEPS ERROR"));
+      cmd.error=false;
       /* any of several stops ends the list */
       now=ram7(&cmd); reply[0]=0;
       snprintf(req,sizeof(req),"run 20; stop 1006 == 7; stop 1007 == %u",(now + 2) & 0xff);
@@ -1174,6 +1442,13 @@ int main(int argc, char **argv)
             && !(loop->frame_work & RUNLOOP_WORK_RUN_FRAMES));
       reply[0]=0;
       CHECK(command_steps(&cmd,"|on") && !strcmp(reply,"QUEUED 0\n"));
+      /* a queued list's stop that becomes true is read as that list
+       * starts, not as it is queued */
+      CHECK(command_steps(&cmd,"run 2|on"));
+      CHECK(command_steps(&cmd,"run 3; stop becomes 1006 == 6|on"));
+      for (i=0;i<6;i++) runloop_iterate();
+      reply[0]=0;
+      CHECK(command_steps(&cmd,"|on") && !strncmp(reply,"QUEUED 0\nIDLE ",14));
       /* each queued list runs with its own stops, none where it has
        * none, and counts its own frames */
       now=ram7(&cmd); reply[0]=0;
@@ -1459,13 +1734,17 @@ int main(int argc, char **argv)
    /* --command: a STEPS list's "; " is not where the host starts */
    {
       char out[256];
-      CHECK(command_network_send("STEPS run 2; run 1|on;127.0.0.1;55437"));
+      char request[80];
+      snprintf(request, sizeof(request), "STEPS run 2; run 1|on;127.0.0.1;%u",
+            (unsigned)udp_port);
+      CHECK(command_network_send(request));
       udp_line("STEPS |on", out, sizeof(out));
       CHECK(!strncmp(out, "QUEUED 2\n", 9));
       command_run_frames_cancel("tidying up");
       /* ";;port": the empty host is the default one */
       udp_line("STEPS |on", out, sizeof(out));
-      CHECK(command_network_send("STEPS run 2|on;;55437"));
+      snprintf(request, sizeof(request), "STEPS run 2|on;;%u", (unsigned)udp_port);
+      CHECK(command_network_send(request));
       udp_line("STEPS |on", out, sizeof(out));
       CHECK(!strncmp(out, "QUEUED 1\n", 9));
       command_run_frames_cancel("tidying up");
@@ -1491,29 +1770,51 @@ int main(int argc, char **argv)
    reply[0]=0;
    CHECK(command_steps(&cmd,"|on") && !strcmp(reply,"QUEUED 0\n"));
    /* LOAD_CONTENT paused from no running content: how many frames the
-    * core has run once it answers - 1007 counts them */
+    * core has run once it answers - 1007 counts them. The blanks a line
+    * ends with belong to neither the content's name nor the "on", unless
+    * a file is named with them: then that file is the content. */
    {
-      char line[1024];
-      FILE *f = fopen("command_frames_test.bin", "wb");
-      if (f) { fputs("x", f); fclose(f); }
-      snprintf(line, sizeof(line), "%s|command_frames_test.bin|on", argv[1]);
-      cmd.structured=true;
-      reply[0]=0;
-      CHECK(command_load_content(&cmd,line));
-      for (i=0;i<60 && !reply[0];i++) { runloop_iterate(); task_queue_check(); }
-      CHECK(!strncmp(reply,"LOAD_CONTENT ",13));
-      reply[0]=0;
-      CHECK(command_read_memory(&cmd,"1007 1")
-            && !strcmp(reply,"READ_CORE_MEMORY 1007 01\n"));
-      for (i=0;i<5;i++) runloop_iterate();
-      reply[0]=0;
-      /* and one more, the frame the pause waits for, as a core is
-       * only marked running once it has run one */
-      CHECK(command_read_memory(&cmd,"1007 1")
-            && !strcmp(reply,"READ_CORE_MEMORY 1007 02\n"));
-      CHECK(loop->flags & RUNLOOP_FLAG_PAUSED);
-      cmd.structured=false;
-      remove("command_frames_test.bin");
+      static const char *const forms[] = {
+         "%s|command_frames_test.bin|on",
+         "%s|command_frames_test.bin \t|on \t",
+         "%s|command_frames_test.bin |on"
+      };
+      unsigned form;
+      for (form=0;form<3;form++)
+      {
+         char line[1024];
+         const char *name = form == 2 ? "command_frames_test.bin "
+               : "command_frames_test.bin";
+         const char *loaded;
+         FILE *f = fopen(name, "wb");
+         if (f) { fputs("x", f); fclose(f); }
+         snprintf(line, sizeof(line), forms[form], argv[1]);
+         cmd.structured=true;
+         reply[0]=0;
+         CHECK(command_load_content(&cmd,line));
+         for (i=0;i<60 && !reply[0];i++) { runloop_iterate(); task_queue_check(); }
+         CHECK(!strncmp(reply,"LOAD_CONTENT ",13));
+         loaded = path_get(RARCH_PATH_CONTENT);
+         CHECK(loaded && strlen(loaded) >= strlen(name)
+               && !strcmp(loaded + strlen(loaded) - strlen(name), name));
+         reply[0]=0;
+         CHECK(command_read_memory(&cmd,"1007 1")
+               && !strcmp(reply,"READ_CORE_MEMORY 1007 01\n"));
+         for (i=0;i<5;i++) runloop_iterate();
+         reply[0]=0;
+         /* and one more, the frame the pause waits for, as a core is
+          * only marked running once it has run one */
+         CHECK(command_read_memory(&cmd,"1007 1")
+               && !strcmp(reply,"READ_CORE_MEMORY 1007 02\n"));
+         CHECK(loop->flags & RUNLOOP_FLAG_PAUSED);
+         cmd.structured=false;
+         remove(name);
+         if (form < 2)
+         {
+            command_event(CMD_EVENT_UNLOAD_CORE,NULL);
+            for (i=0;i<8;i++) { runloop_iterate(); task_queue_check(); }
+         }
+      }
    }
    main_exit(NULL); remove(cfg_path);
    printf("command_frames: %s (%u failures)\n",failures?"FAIL":"PASS",failures);

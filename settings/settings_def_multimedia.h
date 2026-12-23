@@ -57,6 +57,19 @@ S_UINT(media_player_controls_timeout, MEDIA_PLAYER_CONTROLS_TIMEOUT,
       "Controls Auto-Hide Delay (Seconds)",
       "Hide idle fullscreen playback controls after this delay. Zero keeps controls visible. Controls remain visible while paused, seeking or in use.")
 
+S_UINT(media_player_statusbars, MEDIA_PLAYER_STATUSBARS,
+      "media_player_statusbars",
+      0, SD_FLAG_NONE, SDESC_RANGE_MINMAX | SDESC_FLG_REFRESH, CMD_EVENT_NONE, 0, 2, 1, 0,
+      setting_action_ok_uint, setting_get_string_representation_uint_media_player_statusbars,
+      "Statusbars",
+      "Show the top and bottom bars while viewing movies, pictures and music. Auto-hide hides them after three seconds without input.")
+
+S_BOOL(media_player_statusbars_windowed_hide, MEDIA_PLAYER_STATUSBARS_WINDOWED_HIDE,
+      "media_player_statusbars_windowed_hide",
+      true, SD_FLAG_NONE, 0, CMD_EVENT_NONE,
+      "Windowed Mode - Never Show Statusbars",
+      "Keep status bars hidden in windowed media viewers when Statusbars is set to Auto-hide. Fullscreen viewers retain the normal auto-hide behavior.")
+
 S_BOOL(media_player_subtitles, MEDIA_PLAYER_SUBTITLES,
       "media_player_subtitles",
       true, SD_FLAG_NONE, 0, CMD_EVENT_NONE,
@@ -68,3 +81,16 @@ S_INT(media_player_subtitle_delay, MEDIA_PLAYER_SUBTITLE_DELAY,
       -600000, 600000, 100, 0, setting_action_ok_uint, NULL,
       "Subtitle Delay (Milliseconds)",
       "Positive values display subtitles later; negative values display them earlier.")
+
+S_UINT(media_player_visualizer_resolution, MEDIA_PLAYER_VISUALIZER_RESOLUTION,
+      "media_player_visualizer_resolution",
+      0, SD_FLAG_NONE, SDESC_RANGE_MINMAX, CMD_EVENT_NONE, 0, 1, 1, 0,
+      setting_action_ok_uint, setting_get_string_representation_uint_media_player_visualizer_resolution,
+      "Internal Resolution",
+      "Size the music visualizer renders at. 'Auto' renders at the size the menu is drawn at, scaled down to at most 3840x2160 pixels.")
+
+S_BOOL(media_player_visualizer_lod, MEDIA_PLAYER_VISUALIZER_LOD,
+      "media_player_visualizer_lod",
+      true, SD_FLAG_NONE, 0, CMD_EVENT_NONE,
+      "Level of Detail",
+      "Reduce music visualizer mesh and spectrum detail with distance. Disable to use the full mesh and spectrum detail. Applies while playing; disabling can increase rendering cost.")

@@ -85,6 +85,9 @@ typedef struct gfx_ctx_x_data
 #endif
 
    int interval;
+   /* Whether a swap goes past a compositor: the window asked to, or
+    * there is none (gfx_ctx_x_present_immediate) */
+   bool uncomposed;
 } gfx_ctx_x_data_t;
 
 /* TODO/FIXME - static globals */
@@ -108,39 +111,12 @@ static PFNGLXCREATECONTEXTATTRIBSARBPROC glx_create_context_attribs;
 
 static int GLXExtensionSupported(Display *dpy, const char *ext)
 {
-   size_t _len;
-   const char *ext_string;
-   const char *client_extensions;
-   const char *pos;
-
-   if (!ext || *ext == '\0')
-      return 0;
-
-   _len              = strlen(ext);
-   ext_string        = glXQueryExtensionsString(dpy, DefaultScreen(dpy));
-   client_extensions = glXGetClientString(dpy, GLX_EXTENSIONS);
-
-   if (ext_string)
-   {
-      pos = strstr(ext_string, ext);
-      if (      pos
-            && (pos       == ext_string || pos[-1]   == ' ')
-            && (pos[_len] == ' '        || pos[_len] == '\0')
-         )
-         return 1;
-   }
-
-   if (client_extensions)
-   {
-      pos = strstr(client_extensions, ext);
-      if (      pos
-            && (pos       == client_extensions || pos[-1]   == ' ')
-            && (pos[_len] == ' '               || pos[_len] == '\0')
-         )
-         return 1;
-   }
-
-   return 0;
+   /* Every occurrence is tried: a longer extension listed first that
+    * starts with @ext used to hide @ext itself */
+   return    string_has_token(glXQueryExtensionsString(dpy,
+                  DefaultScreen(dpy)), ' ', ext)
+          || string_has_token(glXGetClientString(dpy, GLX_EXTENSIONS),
+                  ' ', ext);
 }
 
 static int x_log_error_handler(Display *dpy, XErrorEvent *event)
@@ -155,8 +131,182 @@ static int x_log_error_handler(Display *dpy, XErrorEvent *event)
 
 static int x_nul_handler(Display *dpy, XErrorEvent *event) { return 0; }
 
+#if defined(HAVE_VIDEO_WINDOWS) && (defined(HAVE_OPENGL) || defined(HAVE_OPENGL1) || defined(HAVE_OPENGL_CORE))
+/* Interval 0 for a secondary's drawable, current, by
+ * gfx_ctx_x_swap_interval()'s choice of call without its logging. EXT
+ * and MESA set that drawable's own, so once is enough and the main
+ * window keeps its interval; SGI has no 0. */
+static void gfx_ctx_x_window_interval(gfx_ctx_x_data_t *x,
+      GLXDrawable drawable)
+{
+   if (!x->is_double)
+      return;
+   if (x->swap_mode && g_pglSwapInterval)
+      g_pglSwapInterval(0);
+   else if (g_pglSwapIntervalEXT)
+      g_pglSwapIntervalEXT(g_x11_dpy, drawable, 0);
+   else if (g_pglSwapInterval)
+      g_pglSwapInterval(0);
+}
+
+/* A secondary window is drawn with the main window's context, on a
+ * GLX window of the same config; NULL puts the context back on the main
+ * window. */
+static bool gfx_ctx_x_window_bind_gl(void *data,
+      video_window_native_t *window)
+{
+   GLXDrawable drawable;
+   gfx_ctx_x_data_t *x       = (gfx_ctx_x_data_t*)data;
+   x11_video_window_t *state = window
+      ? (x11_video_window_t*)window->state : NULL;
+
+   if (!x || !x->ctx || !g_x11_dpy)
+      return false;
+   if (!window)
+      return    x->glx_win
+             && glXMakeContextCurrent(g_x11_dpy, x->glx_win, x->glx_win,
+                  x->ctx);
+   if (     !state || state->common.owner != data || state->common.closed
+         || !state->drawable)
+      return false;
+   drawable = (GLXDrawable)(uintptr_t)state->drawable;
+   if (!glXMakeContextCurrent(g_x11_dpy, drawable, drawable, x->ctx))
+   {
+      /* A drawable that cannot be made current fails the window, and
+       * the main window's is current again */
+      gfx_ctx_x_window_bind_gl(data, NULL);
+      video_window_mark_closed(&state->common);
+      return false;
+   }
+   if (!state->interval_set)
+   {
+      gfx_ctx_x_window_interval(x, drawable);
+      state->interval_set = true;
+   }
+   return true;
+}
+
+static bool gfx_ctx_x_window_present_gl(void *data,
+      video_window_native_t *window)
+{
+   gfx_ctx_x_data_t *x       = (gfx_ctx_x_data_t*)data;
+   x11_video_window_t *state = window
+      ? (x11_video_window_t*)window->state : NULL;
+   if (     !x || !state || state->common.owner != data
+         || state->common.closed
+         || !state->drawable || !window->presentable)
+      return false;
+   if (x->is_double)
+      glXSwapBuffers(g_x11_dpy, (GLXDrawable)(uintptr_t)state->drawable);
+   return true;
+}
+
+/* The window's GL drawable gone, for its own teardown or a keep */
+static bool gfx_ctx_x_window_unbind(void *data,
+      video_window_native_t *window)
+{
+   x11_video_window_t *state = window
+      ? (x11_video_window_t*)window->state : NULL;
+   if (!data || !state || state->common.owner != data)
+      return false;
+   if (state->drawable)
+   {
+      GLXDrawable drawable = (GLXDrawable)(uintptr_t)state->drawable;
+      if (glXGetCurrentDrawable() == drawable)
+         gfx_ctx_x_window_bind_gl(data, NULL);
+      glXDestroyWindow(g_x11_dpy, drawable);
+   }
+   return true;
+}
+
+static void gfx_ctx_x_window_destroy(void *data,
+      video_window_native_t *window)
+{
+   if (gfx_ctx_x_window_unbind(data, window))
+      x11_video_window_destroy(data, window);
+}
+
+static void gfx_ctx_x_window_keep(void *data,
+      video_window_native_t *window)
+{
+   if (gfx_ctx_x_window_unbind(data, window))
+      x11_video_window_keep(data, window);
+}
+
+static bool gfx_ctx_x_window_create(void *data,
+      const video_window_request_t *request, video_window_native_t *window)
+{
+   XVisualInfo *vi;
+   GLXWindow drawable;
+   bool ok;
+   gfx_ctx_x_data_t *x = (gfx_ctx_x_data_t*)data;
+
+   if (!x || !x->ctx || !x->glx_win)
+      return false;
+   if (!(vi = glXGetVisualFromFBConfig(g_x11_dpy, x->fbc)))
+      return false;
+   ok = x11_video_window_create(data, request, window, vi->visual,
+         vi->depth);
+   XFree(vi);
+   if (!ok)
+      return false;
+   if (!(drawable = glXCreateWindow(g_x11_dpy, x->fbc,
+               (Window)(uintptr_t)window->surface, NULL)))
+   {
+      x11_video_window_destroy(data, window);
+      return false;
+   }
+   x11_video_window_show(window, (void*)(uintptr_t)drawable, drawable);
+   return true;
+}
+
+/* Kept by the last driver: adopted where it is on this config's visual */
+static bool gfx_ctx_x_window_take(void *data, unsigned screen,
+      video_window_native_t *window, unsigned *display)
+{
+   XVisualInfo *vi;
+   GLXWindow drawable;
+   bool ok;
+   gfx_ctx_x_data_t *x = (gfx_ctx_x_data_t*)data;
+
+   if (!x || !x->ctx || !x->glx_win)
+      return false;
+   if (!(vi = glXGetVisualFromFBConfig(g_x11_dpy, x->fbc)))
+      return false;
+   ok = x11_video_window_take(data, screen, window, display,
+         vi->visualid);
+   XFree(vi);
+   if (!ok)
+      return false;
+   if (!(drawable = glXCreateWindow(g_x11_dpy, x->fbc,
+               (Window)(uintptr_t)window->surface, NULL)))
+   {
+      x11_video_window_destroy(data, window);
+      return false;
+   }
+   x11_video_window_drawable(window, (void*)(uintptr_t)drawable, drawable);
+   x11_video_window_taken(window);
+   return true;
+}
+
+static const gfx_ctx_window_driver_t gfx_ctx_x_windows = {
+   gfx_ctx_x_window_create,
+   x11_video_window_update,
+   x11_video_window_poll,
+   gfx_ctx_x_window_bind_gl,
+   gfx_ctx_x_window_present_gl,
+   gfx_ctx_x_window_destroy,
+   gfx_ctx_x_window_keep,
+   gfx_ctx_x_window_take
+};
+#endif
+
 static void gfx_ctx_x_destroy_resources(gfx_ctx_x_data_t *x)
 {
+#if defined(HAVE_VIDEO_WINDOWS) && (defined(HAVE_OPENGL) || defined(HAVE_OPENGL1) || defined(HAVE_OPENGL_CORE))
+   if (g_x11_dpy)
+      x11_video_windows_free(x, gfx_ctx_x_window_destroy);
+#endif
    x11_input_ctx_destroy();
 
    if (g_x11_dpy)
@@ -275,6 +425,13 @@ static retro_time_t gfx_ctx_x_last_present_time(void *data)
    return (retro_time_t)ust;
 }
 #endif
+
+/* A swap with no interval tears where no compositor shows it. */
+static bool gfx_ctx_x_present_immediate(void *data)
+{
+   gfx_ctx_x_data_t *x = (gfx_ctx_x_data_t*)data;
+   return x && x->interval == 0 && x->uncomposed;
+}
 
 static void gfx_ctx_x_swap_interval(void *data, int interval)
 {
@@ -612,6 +769,8 @@ static bool gfx_ctx_x_set_video_mode(void *data,
       XChangeProperty(g_x11_dpy, g_x11_win, net_wm_bypass_compositor, cardinal, 32, PropModeReplace, (const unsigned char*)&value, 1);
    }
 
+   x->uncomposed = x11_window_uncomposed(fullscreen && disable_composition);
+
    if (opacity < (unsigned)-1)
    {
       Atom net_wm_opacity = XInternAtom(g_x11_dpy, "_NET_WM_WINDOW_OPACITY", False);
@@ -749,9 +908,8 @@ static bool gfx_ctx_x_set_video_mode(void *data,
 
                old_handler = XSetErrorHandler(x_log_error_handler);
 
-               /* In order to support the core info "required_hw_api" field correctly, we should try to init the highest available
-                * version GL context possible. This means trying successively lower versions until it works, because GL has
-                * no facility for determining the highest possible supported version.
+               /* A core is given the highest version GL context there is: successively lower versions are tried
+                * until one works, because GL has no facility for determining the highest possible supported version.
                 */
                {
                   int i;
@@ -807,7 +965,7 @@ static bool gfx_ctx_x_set_video_mode(void *data,
                            x->glx_win, x->glx_win, x->ctx);
 
                      version = (const char*)glGetString(GL_VERSION);
-                     if (strstr(version, " Mesa ") || !x->core_es)
+                     if (!version || strstr(version, " Mesa ") || !x->core_es)
                      {
                         /* we are done, break switch case */
                         XSetErrorHandler(old_handler);
@@ -1040,7 +1198,7 @@ static bool gfx_ctx_x_bind_api(void *data, enum gfx_ctx_api api,
          {
             Display     *dpy = XOpenDisplay(NULL);
             const char *exts = glXQueryExtensionsString(dpy, DefaultScreen(dpy));
-            bool ret         = exts && strstr(exts,
+            bool ret         = string_has_token(exts, ' ',
                   "GLX_EXT_create_context_es2_profile");
             XCloseDisplay(dpy);
             if (ret && g_major < 3)
@@ -1225,6 +1383,10 @@ static uint32_t gfx_ctx_x_get_flags(void *data)
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
             BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_SLANG);
 #endif
+#ifdef HAVE_GLSL
+            /* GLSL and Slang presets can share the same context. */
+            BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_GLSL);
+#endif
          }
          else
          {
@@ -1340,10 +1502,16 @@ const gfx_ctx_driver_t gfx_ctx_x = {
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGL1) || defined(HAVE_OPENGL_CORE)
    gfx_ctx_x_shared_context_new,
    gfx_ctx_x_shared_context_bind,
-   gfx_ctx_x_shared_context_free
+   gfx_ctx_x_shared_context_free,
 #else
    NULL, /* shared_context_new */
    NULL, /* shared_context_bind */
-   NULL  /* shared_context_free */
+   NULL, /* shared_context_free */
 #endif
+#if defined(HAVE_VIDEO_WINDOWS) && (defined(HAVE_OPENGL) || defined(HAVE_OPENGL1) || defined(HAVE_OPENGL_CORE))
+   &gfx_ctx_x_windows,
+#else
+   NULL, /* windows */
+#endif
+   gfx_ctx_x_present_immediate
 };

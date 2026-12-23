@@ -33,8 +33,8 @@
 
 #include <stdlib.h>
 
-#include <lists/string_list.h>
-#include <queues/fifo_queue.h>
+#include "../device_list.h"
+#include "audio/common/capture_ring.h"
 #include <retro_spsc.h>
 #include <rthreads/retro_eventcount.h>
 #include <formats/rac3.h>
@@ -57,7 +57,15 @@
 #include "../../verbosity.h"
 #include "../../configuration.h"
 
+#if defined(HAVE_PYROWAVE) && defined(HAVE_THREADS) && defined(RETRO_ATOMIC_HAS_64)
+#define WASAPI_PRESENTATION
+#include "../../record/record_pyrowave_clock.h"
+#endif
+
 #define WASAPI_TIMEOUT 256
+/* The ring room set aside for the frontend's whole-pass handover
+ * (wasapi_set_pass_bytes): a core frame of audio at 30 Hz, 48 kHz */
+#define WASAPI_PASS_FRAMES 1600
 
 #ifndef AUDCLNT_E_ENGINE_PERIODICITY_LOCKED
 #define AUDCLNT_E_ENGINE_PERIODICITY_LOCKED AUDCLNT_ERR(0x028)
@@ -107,13 +115,27 @@ typedef struct
    retro_spsc_t        ring;
    size_t              fifo_size;
    size_t engine_buffer_size;
+#ifdef WASAPI_PRESENTATION
+   record_pyrowave_clock_t *presentation;
+   retro_atomic_64_t presentation_position;
+   uint64_t presentation_end, presentation_taken, presentation_written, presentation_cursor;
+   bool presentation_failed;
+#endif
 #ifdef HAVE_THREADS
+   /* Room the writer may use past fifo_size, for the frontend's whole
+    * pass at once (wasapi_set_pass_bytes); set and read by the writer,
+    * the ring's producer, only. Left out of write_avail(). */
+   retro_atomic_size_t fifo_pass_room;
    /* Exclusive mode: the thread that owns the device's event. Each
     * period it takes one from the ring and releases it, or releases
     * silence and counts an underrun. The writer parks here when the
     * ring is full; the pump notifies each time it frees a period. See
     * wasapi_pump_thread(). */
    sthread_t          *pump;
+   /* The raw ring room a parked wait_writable() needs, 0 for any: the
+    * pump notifies only once it is there, so a writer waiting for a
+    * pass is not woken at every period to find too little. */
+   retro_atomic_size_t park_want;
    retro_eventcount_t  park;
    bool                park_inited;
    retro_atomic_int_t  pump_run;
@@ -122,27 +144,24 @@ typedef struct
     * atomic add on that path, read by the frontend's overlay. */
    retro_atomic_size_t underruns;
    /* How late the pump woke, against the period it was waiting for.
-    * Written by the pump alone, read by the frontend at teardown; a
-    * few atomic adds on a path that already takes a lock, and nothing
-    * is logged from the pump itself.
+    * Only the pump updates these counters. Teardown reads them after
+    * joining the pump.
     *
     * It exists to answer a question that cannot be answered by
     * reasoning: whether the multimedia class scheduler gets this
     * thread to its period more reliably than a time-critical priority
     * does. Both arrangements produce the same four numbers, so the
     * two runs can be put beside each other. */
-   retro_atomic_size_t late_wakes;     /* wakes measured */
-   retro_atomic_size_t late_usec_sum;  /* microseconds late, summed */
-   retro_atomic_size_t late_usec_max;
-   retro_atomic_size_t late_over_period; /* wakes a whole period late or worse */
+   size_t              late_wakes;     /* wakes measured */
+   size_t              late_usec_sum;  /* microseconds late, summed */
+   size_t              late_usec_max;
+   size_t              late_over_period; /* wakes a whole period late or worse */
    bool                mmcss;          /* the scheduler class took */
-   /* Frames the device has consumed, kept by the pump alone (load
-    * and store on the atomic; single writer):
-    * exclusive, the periods it released, each taken by the device a
-    * period after; shared, the frames released less the engine's
-    * padding. For the frontend's sink rate estimate. */
+   /* Frames the device has consumed, published by the pump alone (one store
+    * per period):
+    * exclusive counts successfully released periods, shared counts
+    * engine periods signalled. For the frontend's sink rate estimate. */
    retro_atomic_64_t   consumed;
-   retro_atomic_64_t   released;   /* shared: frames given to the engine */
    unsigned            sh_period_frames; /* shared: frames the engine takes per event */
    unsigned            rate;             /* the stream's, for the clock conversion */
    /* Read by the pump thread instead of the EXCLUSIVE bit in flags:
@@ -168,6 +187,7 @@ typedef struct
    rac3_encoder_t *ac3;
    float         *ac3_in;         /* 1536 frames of the layout */
    unsigned       ac3_in_frames;  /* collected so far */
+#ifdef HAVE_THREADS
    /* Frames the frontend has written that the device has not taken:
     * the ring's and the encoder's together, an atomic counter so
     * write_avail() reads one figure - read as two, from two threads,
@@ -222,18 +242,18 @@ typedef struct
     * bool across two threads, which TSan flagged in the pacing
     * suite. An atomic now. */
    retro_atomic_int_t fed;
+   /* Captured at wasapi_init on the main thread: the pump thread's
+    * MMCSS/priority decisions read these, never the live settings. */
+   bool mmcss_enable;
+   bool thread_priority;
+#endif
    unsigned       ac3_frame_size;
-   uint8_t        ac3_frame[RAC3_MAX_FRAME_BYTES];
-   uint8_t        ac3_burst[IEC61937_AC3_BURST_BYTES];
+   uint8_t       *ac3_frame;       /* Encoded output, allocated with ac3_in. */
    uint8_t flags;
    /* The speaker layout the stream opened with, as the frontend's
     * mask (WAVEFORMATEXTENSIBLE's bits): what the device took, which
     * for a shared-mode stream is the engine's mix format's mask. */
    uint32_t layout;
-   /* Captured at wasapi_init on the main thread: the pump thread's
-    * MMCSS/priority decisions read these, never the live settings. */
-   bool mmcss_enable;
-   bool thread_priority;
 } wasapi_t;
 
 static void wasapi_imm_stop_thread(wasapi_t *w)
@@ -292,26 +312,19 @@ static const char *wasapi_wave_format_name(const WAVEFORMATEXTENSIBLE *format)
    return "<unknown>";
 }
 
+#ifdef HAVE_THREADS
 /* bytes of the carrier left the ring for the device; atomic,
  * where there is one */
 static INLINE void wasapi_ac3_drained(wasapi_t *w, size_t bytes)
 {
    if (w->ac3)
    {
-      /* The writer's matching add precedes the ring bytes this drain
-       * covers, and the ring's release/acquire pair carries that
-       * order, so the subtract cannot underflow; the CAS loop keeps
-       * the old code's floor at zero all the same. */
-      int frames = (int)(bytes / 4);
-      for (;;)
-      {
-         int cur = retro_atomic_load_acquire_int(&w->ac3_inflight);
-         int nxt = cur > frames ? cur - frames : 0;
-         if (retro_atomic_cas_int(&w->ac3_inflight, cur, nxt))
-            break;
-      }
+      /* The writer charges the PCM frames before publishing a whole
+       * burst. Each successfully released carrier frame retires one. */
+      retro_atomic_fetch_add_int(&w->ac3_inflight, -(int)(bytes / 4));
    }
 }
+#endif
 
 #ifdef HAVE_MICROPHONE
 /* Only the microphone path reports Win32 errors through this. */
@@ -878,15 +891,9 @@ static IAudioClient *wasapi_init_client_ac3(IMMDevice *device,
    return client;
 }
 
-/* The engine period the shared stream was opened at by the
- * IAudioClient3 path, in frames; 0 when the legacy path was taken and
- * the engine runs at its default period. Read by wasapi_init() for the
- * pump's count of what the device consumes per event. */
-static unsigned wasapi_sh_engine_period = 0;
-
 static IAudioClient *wasapi_init_client_sh(IMMDevice *device,
       bool *float_fmt, unsigned *rate, unsigned latency, unsigned channels,
-      uint32_t layout, uint32_t *layout_out, bool *low_latency)
+      uint32_t layout, uint32_t *layout_out, unsigned *engine_period)
 {
    WAVEFORMATEXTENSIBLE wf;
    IAudioClient *client           = NULL;
@@ -898,10 +905,6 @@ static IAudioClient *wasapi_init_client_sh(IMMDevice *device,
    bool convert                   = false;
    HRESULT hr                     = _IMMDevice_Activate(device,
          IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&client);
-
-   /* Below the declarations, where C89 wants it (the real-flags
-    * decl gate on this file found it above them). */
-   wasapi_sh_engine_period        = 0;
 
    if (FAILED(hr))
    {
@@ -944,19 +947,17 @@ static IAudioClient *wasapi_init_client_sh(IMMDevice *device,
       stream_flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-   if (low_latency)
-      *low_latency = false;
+   if (engine_period)
+      *engine_period = 0;
 
 #ifdef __IAudioClient3_INTERFACE_DEFINED__
    /* Windows 10 1607+: ask the engine for its minimum shared-mode
     * period instead of the default 10 ms. The write event then fires
     * at that period, and a client blocking on it is released on a
     * grid several times finer - which, with audio_sync on, is the grid
-    * the whole frame loop is released on. Any failure here falls
-    * through to the IAudioClient path below on a fresh client, so a
-    * system that cannot do this behaves exactly as before. The periods
+    * the whole frame loop is released on. The periods
     * are for the engine's own format, so a converted stream skips it. */
-   if (!convert)
+   if (!convert && engine_period)
    {
       IAudioClient3 *client3 = NULL;
       hr = _IAudioClient_QueryInterface(client,
@@ -970,15 +971,15 @@ static IAudioClient *wasapi_init_client_sh(IMMDevice *device,
           * the engine buffer in the statistics overlay against what the
           * device can do needs to know why it is 10 ms and not 3. */
          if (FAILED(hr))
-            RARCH_LOG("[WASAPI] IAudioClient3::GetSharedModeEnginePeriod failed: %s; using the engine's default period.\n",
+            RARCH_DBG("[WASAPI] IAudioClient3::GetSharedModeEnginePeriod failed: %s; using the engine's default period.\n",
                   mmdevice_hresult_name(hr));
          else if (!(p_min > 0 && p_min < p_default))
-            RARCH_LOG("[WASAPI] Engine periods: default %u, fundamental %u, min %u, max %u frames; the minimum is not below the default, so the default period it is.\n",
+            RARCH_DBG("[WASAPI] Engine periods: default %u, fundamental %u, min %u, max %u frames; the minimum is not below the default, so the default period it is.\n",
                   p_default, p_fundamental, p_min, p_max);
          else
          {
             UINT32 period = p_min;
-            RARCH_LOG("[WASAPI] Engine periods: default %u, fundamental %u, min %u, max %u frames; asking for %u.\n",
+            RARCH_DBG("[WASAPI] Engine periods: default %u, fundamental %u, min %u, max %u frames; asking for %u.\n",
                   p_default, p_fundamental, p_min, p_max, period);
             hr = _IAudioClient3_InitializeSharedAudioStream(client3,
                   AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period,
@@ -1004,16 +1005,18 @@ static IAudioClient *wasapi_init_client_sh(IMMDevice *device,
             }
             if (SUCCEEDED(hr))
             {
-               if (low_latency)
-                  *low_latency = true;
-               wasapi_sh_engine_period = period;
+               *engine_period = period;
                RARCH_LOG("[WASAPI] Shared client at engine period %u frames (%.2f ms; default %u).\n",
                      period, (double)period * 1000.0 / (double)wf.Format.nSamplesPerSec,
                      p_default);
             }
             else
+            {
+               /* A failed initialization may leave the client unusable. */
+               RELEASE(client);
                RARCH_LOG("[WASAPI] IAudioClient3::InitializeSharedAudioStream at %u frames failed: %s; using the engine's default period.\n",
                      period, mmdevice_hresult_name(hr));
+            }
          }
          _IAudioClient3_Release(client3);
       }
@@ -1021,19 +1024,20 @@ static IAudioClient *wasapi_init_client_sh(IMMDevice *device,
          RARCH_LOG("[WASAPI] IAudioClient3 not offered by this endpoint (%s); using the engine's default period.\n",
                mmdevice_hresult_name(hr));
 
-      if (low_latency && *low_latency)
+      if (*engine_period)
          goto initialized;
 
-      /* Not taken, or failed partway: start again from a fresh client
-       * so the legacy path sees exactly the object it always has. */
-      RELEASE(client);
-      hr = _IMMDevice_Activate(device, IID_IAudioClient, CLSCTX_ALL, NULL,
-            (void**)&client);
-      if (FAILED(hr))
+      /* Capability queries alone leave the original client uninitialized. */
+      if (!client)
       {
-         RARCH_ERR("[WASAPI] IMMDevice::Activate failed: %s.\n",
-               mmdevice_hresult_name(hr));
-         return NULL;
+         hr = _IMMDevice_Activate(device, IID_IAudioClient, CLSCTX_ALL, NULL,
+               (void**)&client);
+         if (FAILED(hr))
+         {
+            RARCH_ERR("[WASAPI] IMMDevice::Activate failed: %s.\n",
+                  mmdevice_hresult_name(hr));
+            return NULL;
+         }
       }
    }
 #else
@@ -1088,7 +1092,8 @@ error:
 
 static IAudioClient *wasapi_init_client(IMMDevice *device, bool *exclusive,
       bool *float_fmt, unsigned *rate, unsigned latency, unsigned channels,
-      uint32_t layout, uint32_t *layout_out, bool *low_latency)
+      uint32_t layout, uint32_t *layout_out, unsigned *engine_period,
+      UINT32 *endpoint_frames, REFERENCE_TIME *playback_latency)
 {
    HRESULT hr;
    IAudioClient *client;
@@ -1098,20 +1103,21 @@ static IAudioClient *wasapi_init_client(IMMDevice *device, bool *exclusive,
    REFERENCE_TIME stream_latency    = 0;
    UINT32 buffer_length             = 0;
 
+   *endpoint_frames = 0;
    if (*exclusive)
    {
       client = wasapi_init_client_ex(device, float_fmt, rate, latency, channels, layout, layout_out);
       if (!client)
       {
          RARCH_WARN("[WASAPI] Failed to initialize exclusive client, attempting shared client.\n");
-         client = wasapi_init_client_sh(device, float_fmt, rate, latency, channels, layout, layout_out, low_latency);
+         client = wasapi_init_client_sh(device, float_fmt, rate, latency, channels, layout, layout_out, engine_period);
          if (client)
             *exclusive = false;
       }
    }
    else
    {
-      client = wasapi_init_client_sh(device, float_fmt, rate, latency, channels, layout, layout_out, low_latency);
+      client = wasapi_init_client_sh(device, float_fmt, rate, latency, channels, layout, layout_out, engine_period);
       if (!client)
       {
          RARCH_WARN("[WASAPI] Failed to initialize shared client, attempting exclusive client.\n");
@@ -1124,7 +1130,7 @@ static IAudioClient *wasapi_init_client(IMMDevice *device, bool *exclusive,
    if (!client)
       return NULL;
 
-   /* Remaining calls are for logging purposes. */
+   /* Record endpoint capacity for the caller alongside startup diagnostics. */
 
    hr = _IAudioClient_GetDevicePeriod(client, &device_period, &device_period_min);
    if (SUCCEEDED(hr))
@@ -1140,7 +1146,11 @@ static IAudioClient *wasapi_init_client(IMMDevice *device, bool *exclusive,
    {
       hr = _IAudioClient_GetStreamLatency(client, &stream_latency);
       if (SUCCEEDED(hr))
+      {
+         if (playback_latency)
+            *playback_latency = stream_latency;
          RARCH_DBG("[WASAPI] Shared stream latency is %.1fms.\n", (float)stream_latency * 100 / 1e6);
+      }
       else
          RARCH_WARN("[WASAPI] IAudioClient::GetStreamLatency failed: %s.\n",
                mmdevice_hresult_name(hr));
@@ -1151,6 +1161,7 @@ static IAudioClient *wasapi_init_client(IMMDevice *device, bool *exclusive,
    {
       size_t num_samples = buffer_length * channels;
       size_t num_bytes = num_samples * (*float_fmt ? sizeof(float) : sizeof(int16_t));
+      *endpoint_frames = buffer_length;
       RARCH_DBG("[WASAPI] Endpoint buffer size is %u frames (%u samples, %u bytes, %.1f ms).\n",
             buffer_length, num_samples, num_bytes, (float)buffer_length * 1000.0 / *rate);
    }
@@ -1200,7 +1211,7 @@ typedef struct
     * The buffer in which samples from the microphone will be read and stored
     * until the frontend fetches them.
     */
-   fifo_buffer_t       *buffer;
+   capture_ring_t       fifo;
 
    /**
     * The size of an audio frame, in bytes.
@@ -1209,6 +1220,7 @@ typedef struct
     */
    size_t frame_size;
    size_t engine_buffer_size;
+   size_t ready_bytes; /* Shared packet announced by wait_readable, still device-owned. */
    bool exclusive;
    bool running;
    /* open_mic brought COM up on its thread; close_mic releases it
@@ -1232,42 +1244,40 @@ static size_t wasapi_microphone_fifo_bytes(size_t frames, size_t frame_size,
    return bytes < engine_bytes ? engine_bytes : bytes;
 }
 
-static void wasapi_microphone_close_mic(void *driver_context, void *mic_context)
+static bool wasapi_microphone_fifo_init(wasapi_microphone_handle_t *mic,
+      size_t bytes)
 {
-   DWORD ir;
-   HANDLE write_event;
-   wasapi_microphone_t     *wasapi = (wasapi_microphone_t*)driver_context;
-   wasapi_microphone_handle_t *mic = (wasapi_microphone_handle_t*)mic_context;
+   return capture_ring_init(&mic->fifo, bytes);
+}
 
-   if (!wasapi || !mic)
-      return;
+static size_t wasapi_microphone_fifo_room(const wasapi_microphone_handle_t *mic)
+{
+   return mic->fifo.size - mic->fifo.used;
+}
 
-   write_event = mic->read_event;
-
-   if (mic->client)
-      _IAudioClient_Stop(mic->client);
-
+static void wasapi_microphone_free_handle(wasapi_microphone_handle_t *mic)
+{
    RELEASE(mic->capture);
    RELEASE(mic->client);
    RELEASE(mic->device);
    mmdevice_com_uninit(mic->com_init);
 
-   if (mic->buffer)
-      fifo_free(mic->buffer);
+   if (mic->read_event)
+      CloseHandle(mic->read_event);
+   free(mic->fifo.buffer);
    if (mic->device_name)
       free(mic->device_name);
    free(mic);
+}
 
-   ir = WaitForSingleObject(write_event, WASAPI_TIMEOUT);
-   if (ir == WAIT_FAILED)
-   {
-      RARCH_ERR("[WASAPI mic] WaitForSingleObject failed: %s.\n",
-            wasapi_error(GetLastError()));
-   }
-
-   /* If event isn't signaled log and leak */
-   if (ir == WAIT_OBJECT_0)
-      CloseHandle(write_event);
+static void wasapi_microphone_close_mic(void *driver_context, void *mic_context)
+{
+   wasapi_microphone_handle_t *mic = (wasapi_microphone_handle_t*)mic_context;
+   if (!driver_context || !mic)
+      return;
+   if (mic->client)
+      _IAudioClient_Stop(mic->client);
+   wasapi_microphone_free_handle(mic);
 }
 
 static void *wasapi_microphone_init(void)
@@ -1289,17 +1299,33 @@ static void wasapi_microphone_free(void *driver_context)
       free(wasapi);
 }
 
-/**
- * Flushes microphone's most recent input to the provided context's FIFO queue.
- * WASAPI requires that fetched input be consumed in its entirety,
- * so the returned value may be less than the queue's size
- * if the next packet won't fit in it.
- * @param microphone Pointer to the microphone context.
- * @return The number of bytes in the queue after fetching input,
- * or -1 if there was an error.
- */
-static int wasapi_microphone_fetch_fifo(wasapi_microphone_handle_t *mic)
+/* A wait can leave its final shared packet on the endpoint. Remember only
+ * its size so the read can copy directly after draining the queued prefix. */
+static bool wasapi_microphone_announce(wasapi_microphone_handle_t *mic,
+      UINT32 frames, size_t want)
 {
+   size_t avail = mic->fifo.used;
+   size_t room_frames = wasapi_microphone_fifo_room(mic) / mic->frame_size;
+   size_t bytes;
+   if (!frames || frames > mic->engine_buffer_size / mic->frame_size)
+      return false;
+   bytes = (size_t)frames * mic->frame_size;
+   if (avail > INT_MAX || bytes > INT_MAX - avail ||
+         (avail + bytes < want && frames < room_frames))
+      return false;
+   mic->ready_bytes = bytes;
+   return true;
+}
+
+/* A reader with an empty FIFO can take its prefix straight from the
+ * device packet. Queue the remainder before releasing the packet.
+ * A prefetch (NULL destination) reports queued and announced bytes. */
+static int wasapi_microphone_fetch(wasapi_microphone_handle_t *mic, uint8_t *dst, size_t len)
+{
+   size_t delivered = 0;
+   size_t committed = 0;
+   size_t room = wasapi_microphone_fifo_room(mic);
+   size_t prefetch_budget = room;
    UINT32 next_packet_size = 0;
    /* Shared-mode capture streams split their input buffer into multiple packets,
     * while exclusive-mode capture streams just use the one.
@@ -1310,6 +1336,7 @@ static int wasapi_microphone_fetch_fifo(wasapi_microphone_handle_t *mic)
 
    do
    {
+      size_t previous_used       = mic->fifo.used;
       BYTE *mic_input           = NULL;
       UINT32 frames_read        = 0;
       UINT32 bytes_read         = 0;
@@ -1318,16 +1345,40 @@ static int wasapi_microphone_fetch_fifo(wasapi_microphone_handle_t *mic)
             &mic_input, &frames_read, &buffer_status_flags, NULL, NULL);
       if (FAILED(hr))
       {
-         RARCH_ERR("[WASAPI] Failed to get capture device \"%s\"'s buffer: %s.\n",
+         RARCH_ERR("[WASAPI mic] Failed to get capture device \"%s\"'s buffer: %s.\n",
             mic->device_name, mmdevice_hresult_name(hr));
-         return -1;
+         return committed ? (int)committed : -1;
       }
-      bytes_read = frames_read * mic->frame_size;
+      if (!frames_read)
+         break;
+      bytes_read = (UINT32)(frames_read * mic->frame_size);
 
       /* If the queue has room for the packets we just got,
        * then enqueue the bytes directly from the mic's buffer */
-      if (FIFO_WRITE_AVAIL(mic->buffer) >= bytes_read && bytes_read > 0)
-         fifo_write(mic->buffer, mic_input, bytes_read);
+      if (room >= bytes_read && bytes_read > 0)
+      {
+         size_t direct = dst ? MIN(len - delivered, bytes_read) : 0;
+         prefetch_budget -= MIN(prefetch_budget, bytes_read);
+         if (direct)
+         {
+            if (buffer_status_flags & AUDCLNT_BUFFERFLAGS_SILENT)
+               memset(dst + delivered, 0, direct);
+            else
+            {
+               memcpy(dst + delivered, mic_input, direct);
+               mic_input += direct;
+            }
+            delivered += direct;
+            bytes_read -= (UINT32)direct;
+         }
+         if (bytes_read)
+         {
+            if (buffer_status_flags & AUDCLNT_BUFFERFLAGS_SILENT)
+               capture_ring_write(&mic->fifo, NULL, bytes_read);
+            else
+               capture_ring_write(&mic->fifo, mic_input, bytes_read);
+         }
+      }
       else /* Not enough space for new frames, so we can't consume this packet right now */
          frames_read = 0;
       /* If there's insufficient room in the queue, then we can't read the packet.
@@ -1336,30 +1387,39 @@ static int wasapi_microphone_fetch_fifo(wasapi_microphone_handle_t *mic)
       hr = _IAudioCaptureClient_ReleaseBuffer(mic->capture, frames_read);
       if (FAILED(hr))
       {
-         RARCH_ERR("[WASAPI] Failed to release capture device \"%s\"'s buffer after consuming %u frames: %s.\n",
+         mic->fifo.used = previous_used;
+         RARCH_ERR("[WASAPI mic] Failed to release capture device \"%s\"'s buffer after consuming %u frames: %s.\n",
             mic->device_name, frames_read, mmdevice_hresult_name(hr));
-         return -1;
+         return committed ? (int)committed : -1;
       }
+
+      committed = delivered;
+      /* While the caller still needs bytes, direct delivery leaves the
+       * FIFO available for a packet tail. Once the read is satisfied,
+       * retain the original limit on speculative packet acquisition. */
+      room = dst && delivered < len ? wasapi_microphone_fifo_room(mic) : prefetch_budget;
 
       /* If this is a shared-mode stream and
        * we didn't run out of room in the sample queue... */
-      if (!mic->exclusive && frames_read > 0)
+      if (!mic->exclusive && frames_read > 0 && room >= mic->frame_size)
       {
          hr = _IAudioCaptureClient_GetNextPacketSize(mic->capture, &next_packet_size);
          /* Get the number of frames that the mic has for us. */
          if (FAILED(hr))
          {
-            RARCH_ERR("[WASAPI] Failed to get capture device \"%s\"'s next packet size: %s.\n",
+            RARCH_ERR("[WASAPI mic] Failed to get capture device \"%s\"'s next packet size: %s.\n",
                       mic->device_name, mmdevice_hresult_name(hr));
-            return -1;
+            return committed ? (int)committed : -1;
          }
+         if (!dst && len && wasapi_microphone_announce(mic, next_packet_size, len))
+            return (int)(mic->fifo.used + mic->ready_bytes);
       }
       /* Exclusive-mode streams only deliver one packet at a time, though it's bigger. */
       else
          next_packet_size = 0;
    }
-   while (next_packet_size != 0);
-   return FIFO_READ_AVAIL(mic->buffer);
+   while (next_packet_size != 0 && next_packet_size <= room / mic->frame_size);
+   return dst ? (int)delivered : (int)mic->fifo.used;
 }
 
 /**
@@ -1380,11 +1440,11 @@ static bool wasapi_microphone_wait_for_capture_event(wasapi_microphone_handle_t 
          return true;
       case WAIT_TIMEOUT:
          /* Time out; there's nothing here for us. */
-         RARCH_ERR("[WASAPI] Failed to wait for capture device \"%s\" event: Timeout after %ums.\n",
+         RARCH_ERR("[WASAPI mic] Failed to wait for capture device \"%s\" event: Timeout after %ums.\n",
                mic->device_name, timeout);
          break;
       default:
-         RARCH_ERR("[WASAPI] Failed to wait for capture device \"%s\" event: %s.\n",
+         RARCH_ERR("[WASAPI mic] Failed to wait for capture device \"%s\" event: %s.\n",
                mic->device_name, wasapi_error(GetLastError()));
          break;
    }
@@ -1410,58 +1470,85 @@ static int wasapi_microphone_read_buffered(
    wasapi_microphone_handle_t *mic, void *s, size_t len,
    DWORD timeout)
 {
-   int bytes_read      = 0; /* Number of bytes sent to the core */
-   int bytes_available = FIFO_READ_AVAIL(mic->buffer);
-
-   /* If we don't have any queued samples to give to the core... */
-   if (!bytes_available)
+   size_t queued = mic->fifo.used;
+   size_t prefix = MIN(queued, len);
+   int fetched;
+   if (!len)
+      return 0;
+   if (prefix)
    {
-      /* If we couldn't wait for the microphone to signal a capture event... */
-      if (!wasapi_microphone_wait_for_capture_event(mic, timeout))
-         return -1;
-
-      bytes_available = wasapi_microphone_fetch_fifo(mic);
-      /* If we couldn't fetch samples from the microphone... */
-      if (bytes_available < 0)
-         return -1;
+      capture_ring_read(&mic->fifo, s, prefix);
+      if (prefix == len || !mic->ready_bytes)
+         return (int)prefix;
    }
+   if (!mic->ready_bytes && !wasapi_microphone_wait_for_capture_event(mic, timeout))
+      return -1;
 
-   /* Now that we have samples available, let's give them to the core */
-   bytes_read = MIN((int)len, bytes_available);
-   fifo_read(mic->buffer, s, bytes_read);
-   /* Read data from the sample queue and store it in the provided buffer */
-   return bytes_read;
+   mic->ready_bytes = 0;
+   fetched = wasapi_microphone_fetch(mic, (uint8_t*)s + prefix, len - prefix);
+   if (fetched < 0)
+      return prefix ? (int)prefix : -1;
+   return (int)prefix + fetched;
 }
 
-/* Sleeps until the capture queue holds len bytes, then says how many it
- * holds.
- *
- * The same two steps wasapi_microphone_read() takes - wait on the
- * device's capture event, then drain what it delivered into the fifo -
- * without the copy out. Bounded by WASAPI_TIMEOUT for the reason given
- * below: an unbounded wait parks the caller with no way out if the
- * device stops signalling, and here the caller is the capture worker.
- * Exclusive and shared differ only inside fetch_fifo, as they do for
- * the read. */
+/* Wait at most one capture event and report the readable byte count. */
 static size_t wasapi_microphone_wait_readable(void *driver_context,
       void *mic_context, size_t len)
 {
    wasapi_microphone_handle_t *mic = (wasapi_microphone_handle_t*)mic_context;
    int avail;
 
-   if (!mic || !mic->buffer)
+   if (!mic || !mic->fifo.buffer)
       return 0;
 
-   if ((avail = (int)FIFO_READ_AVAIL(mic->buffer)) >= (int)len)
+   avail = (int)mic->fifo.used;
+   if (mic->ready_bytes)
+      return (size_t)avail + mic->ready_bytes;
+   if ((size_t)avail >= len)
       return (size_t)avail;
 
    if (!wasapi_microphone_wait_for_capture_event(mic, WASAPI_TIMEOUT))
       return (avail > 0) ? (size_t)avail : 0;
 
-   if ((avail = wasapi_microphone_fetch_fifo(mic)) < 0)
-      return 0;
+   /* The queued prefix and next shared packet can satisfy one read.
+    * Keep its size across the auto-reset event, never its data pointer. */
+   if (!mic->exclusive)
+   {
+      UINT32 frames = 0;
+      if (SUCCEEDED(_IAudioCaptureClient_GetNextPacketSize(mic->capture, &frames)))
+      {
+         if (!frames)
+            return (size_t)avail;
+         if (wasapi_microphone_announce(mic, frames, len))
+            return (size_t)avail + mic->ready_bytes;
+      }
+   }
+
+   if ((avail = wasapi_microphone_fetch(mic, NULL, len)) < 0)
+      /* Earlier packets remain readable if a later acquisition fails. */
+      return mic->fifo.used;
 
    return (size_t)avail;
+}
+
+/* Only lend bytes already owned by the capture reader. Never hold a
+ * WASAPI packet open across resampling. A prior byte-granularity read
+ * can leave the cursor between samples. */
+static const void *wasapi_microphone_borrow(void *context, size_t len)
+{
+   wasapi_microphone_handle_t *mic = (wasapi_microphone_handle_t*)context;
+   capture_ring_t *q = &mic->fifo;
+   if (len > q->used || len > q->size - q->first
+         || ((uintptr_t)(q->buffer + q->first) & (mic->frame_size - 1)))
+      return NULL;
+   return q->buffer + q->first;
+}
+
+static void wasapi_microphone_release(void *context, size_t len)
+{
+   wasapi_microphone_handle_t *mic = (wasapi_microphone_handle_t*)context;
+   capture_ring_t *q = &mic->fifo;
+   capture_ring_consume(q, len);
 }
 
 static int wasapi_microphone_read(void *driver_context, void *mic_context, void *s, size_t len)
@@ -1473,6 +1560,10 @@ static int wasapi_microphone_read(void *driver_context, void *mic_context, void 
 
    if (!wasapi || !mic || !s)
       return -1;
+
+   /* The driver's read callback returns a signed byte count. */
+   if (len > INT_MAX)
+      len = INT_MAX;
 
    /* If microphones shouldn't block... */
    if (wasapi->nonblock)
@@ -1527,10 +1618,8 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
 {
    HRESULT hr;
    settings_t *settings            = config_get_ptr();
-   DWORD flags                     = 0;
    UINT32 frame_count              = 0;
    REFERENCE_TIME dev_period       = 0;
-   BYTE *dest                      = NULL;
    bool float_format               = settings->bools.microphone_wasapi_float_format;
    bool exclusive_mode             = settings->bools.microphone_wasapi_exclusive_mode;
    unsigned sh_buffer_length       = settings->uints.microphone_wasapi_sh_buffer_length;
@@ -1547,36 +1636,35 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
    /* If we requested a particular capture device, but couldn't open it... */
    if (device && !mic->device)
    {
-      RARCH_WARN("[WASAPI] Failed to open requested capture device \"%s\", attempting to open default device.\n",
+      RARCH_WARN("[WASAPI mic] Failed to open requested capture device \"%s\", attempting to open default device.\n",
             device);
       mic->device = (IMMDevice*)mmdevice_init_device(NULL, 1 /* eCapture */);
    }
 
    if (!mic->device)
    {
-      RARCH_ERR("[WASAPI] Failed to open capture device.\n");
+      RARCH_ERR("[WASAPI mic] Failed to open capture device.\n");
       goto error;
    }
 
    if (!(mic->device_name = mmdevice_name(mic->device)))
    {
-      RARCH_ERR("[WASAPI] Failed to get friendly name of capture device.\n");
+      RARCH_ERR("[WASAPI mic] Failed to get friendly name of capture device.\n");
       goto error;
    }
 
    mic->client = wasapi_init_client(mic->device,
       &mic->exclusive, &float_format, &rate, latency, 1,
-      AUDIO_LAYOUT_STEREO, NULL, NULL);
+      AUDIO_LAYOUT_STEREO, NULL, NULL, &frame_count, NULL);
    if (!mic->client)
    {
-      RARCH_ERR("[WASAPI] Failed to open client for capture device \"%s\".\n", mic->device_name);
+      RARCH_ERR("[WASAPI mic] Failed to open client for capture device \"%s\".\n", mic->device_name);
       goto error;
    }
 
-   hr = _IAudioClient_GetBufferSize(mic->client, &frame_count);
-   if (FAILED(hr))
+   if (!frame_count && FAILED(hr = _IAudioClient_GetBufferSize(mic->client, &frame_count)))
    {
-      RARCH_ERR("[WASAPI] Failed to get buffer size of IAudioClient for capture device \"%s\": %s.\n",
+      RARCH_ERR("[WASAPI mic] Failed to get buffer size of IAudioClient for capture device \"%s\": %s.\n",
           mic->device_name, mmdevice_hresult_name(hr));
       goto error;
    }
@@ -1587,14 +1675,13 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
    /* If this mic should be used *exclusively* by RetroArch... */
    if (mic->exclusive)
    {
-      mic->buffer = fifo_new(mic->engine_buffer_size);
-      if (!mic->buffer)
+      if (!wasapi_microphone_fifo_init(mic, mic->engine_buffer_size))
       {
-         RARCH_ERR("[WASAPI] Failed to initialize FIFO queue for capture device.\n");
+         RARCH_ERR("[WASAPI mic] Failed to initialize FIFO queue for capture device.\n");
          goto error;
       }
 
-      RARCH_LOG("[WASAPI] Intermediate exclusive-mode capture buffer length is %u frames (%.1fms, %u bytes).\n",
+      RARCH_LOG("[WASAPI mic] Intermediate exclusive-mode capture buffer length is %u frames (%.1fms, %u bytes).\n",
                 frame_count, (double)frame_count * 1000.0 / rate, mic->engine_buffer_size);
    }
    else
@@ -1606,7 +1693,7 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
          if (FAILED(hr))
             goto error;
 
-         sh_buffer_length = (dev_period * rate / 10000000) * 2;
+         sh_buffer_length = (unsigned)((dev_period * rate / 10000000) * 2);
          /* Default buffer seems to be too small, resulting in slowdown.
           * Doubling it seems to work okay. Dunno why. */
       }
@@ -1616,10 +1703,10 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
                mic->frame_size, mic->engine_buffer_size);
          size_t fifo_frames = fifo_bytes / mic->frame_size;
 
-         if (!(mic->buffer = fifo_new(fifo_bytes)))
+         if (!wasapi_microphone_fifo_init(mic, fifo_bytes))
             goto error;
 
-         RARCH_LOG("[WASAPI] Intermediate shared-mode capture buffer length is %u frames (%.1fms, %u bytes).\n",
+         RARCH_LOG("[WASAPI mic] Intermediate shared-mode capture buffer length is %u frames (%.1fms, %u bytes).\n",
                    (unsigned)fifo_frames, (double)fifo_frames * 1000.0 / rate,
                    (unsigned)fifo_bytes);
       }
@@ -1627,14 +1714,14 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
 
    if (!(mic->read_event = CreateEventA(NULL, FALSE, FALSE, NULL)))
    {
-      RARCH_ERR("[WASAPI] Failed to allocate capture device's event handle.\n");
+      RARCH_ERR("[WASAPI mic] Failed to allocate capture device's event handle.\n");
       goto error;
    }
 
    hr = _IAudioClient_SetEventHandle(mic->client, mic->read_event);
    if (FAILED(hr))
    {
-      RARCH_ERR("[WASAPI] Failed to set capture device's event handle: %s.\n",
+      RARCH_ERR("[WASAPI mic] Failed to set capture device's event handle: %s.\n",
             mmdevice_hresult_name(hr));
       goto error;
    }
@@ -1643,24 +1730,7 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
          IID_IAudioCaptureClient, (void**)&mic->capture);
    if (FAILED(hr))
    {
-      RARCH_ERR("[WASAPI] Failed to get capture device's IAudioCaptureClient service: %s.\n",
-            mmdevice_hresult_name(hr));
-      goto error;
-   }
-
-   /* Get and release the buffer, just to ensure that we can. */
-   hr = _IAudioCaptureClient_GetBuffer(mic->capture, &dest, &frame_count, &flags, NULL, NULL);
-   if (FAILED(hr))
-   {
-      RARCH_ERR("[WASAPI] Failed to get capture client buffer: %s.\n",
-            mmdevice_hresult_name(hr));
-      goto error;
-   }
-
-   hr = _IAudioCaptureClient_ReleaseBuffer(mic->capture, 0);
-   if (FAILED(hr))
-   {
-      RARCH_ERR("[WASAPI] Failed to release capture client buffer: %s.\n",
+      RARCH_ERR("[WASAPI mic] Failed to get capture device's IAudioCaptureClient service: %s.\n",
             mmdevice_hresult_name(hr));
       goto error;
    }
@@ -1671,18 +1741,7 @@ static void *wasapi_microphone_open_mic(void *driver_context, const char *device
    return mic;
 
 error:
-   RELEASE(mic->capture);
-   RELEASE(mic->client);
-   RELEASE(mic->device);
-   mmdevice_com_uninit(mic->com_init);
-
-   if (mic->read_event)
-      CloseHandle(mic->read_event);
-   if (mic->buffer)
-      fifo_free(mic->buffer);
-   if (mic->device_name)
-      free(mic->device_name);
-   free(mic);
+   wasapi_microphone_free_handle(mic);
    return NULL;
 }
 
@@ -1721,6 +1780,7 @@ static bool wasapi_microphone_stop_mic(void *driver_context, void *mic_context)
    }
    RARCH_LOG("[WASAPI mic] Stopped capture device \"%s\".\n", mic->device_name);
    mic->running = false;
+   mic->ready_bytes = 0;
    return true;
 }
 
@@ -1730,16 +1790,16 @@ static bool wasapi_microphone_mic_alive(const void *driver_context, const void *
    return mic && mic->running;
 }
 
-static struct string_list *wasapi_microphone_device_list_new(const void *driver_context)
+static struct audio_device_list *wasapi_microphone_device_list_new(const void *driver_context)
 {
-   return (struct string_list*)mmdevice_list_new(driver_context, 1 /* eCapture */);
+   return (struct audio_device_list*)mmdevice_list_new(driver_context, 1 /* eCapture */);
 }
 
-static void wasapi_microphone_device_list_free(const void *driver_context, struct string_list *devices)
+static void wasapi_microphone_device_list_free(const void *driver_context, struct audio_device_list *devices)
 {
-   struct string_list *sl = (struct string_list*)devices;
+   struct audio_device_list *sl = (struct audio_device_list*)devices;
    if (sl)
-      string_list_free(sl);
+      audio_device_list_free(sl);
 }
 
 static bool wasapi_microphone_use_float(const void *driver_context, const void *mic_context)
@@ -1761,7 +1821,9 @@ microphone_driver_t microphone_wasapi = {
       wasapi_microphone_start_mic,
       wasapi_microphone_stop_mic,
       wasapi_microphone_use_float,
-      wasapi_microphone_wait_readable
+      wasapi_microphone_wait_readable,
+      wasapi_microphone_borrow,
+      wasapi_microphone_release
 };
 #endif
 
@@ -1769,6 +1831,18 @@ microphone_driver_t microphone_wasapi = {
 static bool wasapi_pump_start(wasapi_t *w);
 static void wasapi_pump_stop(wasapi_t *w);
 #endif
+
+static bool wasapi_init_ring(wasapi_t *w)
+{
+   size_t pass_bytes = 0;
+#ifdef HAVE_THREADS
+   /* Only a PCM pump can accept extra space via set_pass_bytes. */
+   if (!w->ac3)
+      pass_bytes = (size_t)WASAPI_PASS_FRAMES * w->frame_size;
+#endif
+   return w->fifo_size <= SIZE_MAX - pass_bytes &&
+         retro_spsc_init_mirrored(&w->ring, w->fifo_size + pass_bytes);
+}
 
 static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
       unsigned *new_rate)
@@ -1782,10 +1856,9 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
          == AUDIO_FORMAT_NEGOTIATION_FLOAT);
    bool exclusive_mode       = settings->bools.audio_wasapi_exclusive_mode;
    bool audio_sync           = settings->bools.audio_sync;
-   bool mmcss_enable         = settings->bools.audio_wasapi_mmcss;
-   bool thread_priority      = settings->bools.audio_thread_priority;
    unsigned sh_buffer_length = settings->uints.audio_wasapi_sh_buffer_length;
-   bool low_latency          = false;
+   unsigned engine_period    = 0;
+   REFERENCE_TIME playback_latency = -1;
    uint32_t layout           = AUDIO_LAYOUT_STEREO;
    unsigned req_rate         = rate;
    wasapi_t *w               = (wasapi_t*)calloc(1, sizeof(wasapi_t));
@@ -1794,10 +1867,10 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
       return NULL;
 
 #ifdef HAVE_THREADS
+   w->mmcss_enable    = settings->bools.audio_wasapi_mmcss;
+   w->thread_priority = settings->bools.audio_thread_priority;
    retro_atomic_size_init(&w->underruns, 0);
 #endif
-   w->mmcss_enable    = mmcss_enable;
-   w->thread_priority = thread_priority;
    if (mmdevice_com_init())
       w->flags              |= WASAPI_FLG_COM;
    w->device                 = (IMMDevice*)mmdevice_init_device(dev_id, 0 /* eRender */);
@@ -1814,7 +1887,7 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
    if (layout == AUDIO_LAYOUT_STEREO)
       w->client = wasapi_init_client(w->device,
             &exclusive_mode, &float_format, &rate, latency, 2,
-            AUDIO_LAYOUT_STEREO, NULL, &low_latency);
+            AUDIO_LAYOUT_STEREO, NULL, &engine_period, &frame_count, &playback_latency);
    else
    {
       /* A wider layout, in the preferred mode first; a device that
@@ -1837,7 +1910,7 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
          w->layout     = AUDIO_LAYOUT_STEREO;
          w->client     = ex
                ? wasapi_init_client_ex(w->device, &float_format, &rate, latency, chs, lay, lo)
-               : wasapi_init_client_sh(w->device, &float_format, &rate, latency, chs, lay, lo, &low_latency);
+               : wasapi_init_client_sh(w->device, &float_format, &rate, latency, chs, lay, lo, &engine_period);
          /* A wider layout refused as PCM in exclusive mode is tried
           * as AC-3 over IEC 61937 before stereo: a TV or receiver that
           * advertises stereo PCM only, on HDMI or S/PDIF, usually
@@ -1858,17 +1931,21 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
                   enc_ch >= 5 ? 640 : enc_ch >= 3 ? 448 : 256);
             if (w->client)
             {
+               size_t pcm_samples = (size_t)1536 * enc_ch;
                w->ac3 = rac3_encoder_new(rate, enc_layout, enc_ch >= 5 ? 640 : enc_ch >= 3 ? 448 : 256);
-               w->ac3_in = (float*)calloc((size_t)1536 * enc_ch, sizeof(float));
-               if (!w->ac3 || !w->ac3_in)
+               if (w->ac3)
+                  w->ac3_in = (float*)malloc(pcm_samples * sizeof(float)
+                        + rac3_encoder_frame_bytes(w->ac3));
+               if (!w->ac3_in)
                {
-                  RELEASE(w->clock2);
-                  RELEASE(w->clock);
+                  rac3_encoder_free(w->ac3);
+                  w->ac3 = NULL;
                   RELEASE(w->client);
                   w->client = NULL;
                }
                else
                {
+                  w->ac3_frame    = (uint8_t*)(w->ac3_in + pcm_samples);
                   w->layout       = enc_layout;
                   w->ac3_frame_size = enc_ch * sizeof(float);
                   float_format    = false;   /* the carrier: 16-bit stereo */
@@ -1898,7 +1975,7 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
 #ifdef HAVE_THREADS
    w->pump_exclusive = exclusive_mode;
 #endif
-   if (low_latency)
+   if (engine_period)
       w->flags              |= WASAPI_FLG_LOWLAT;
 
 #ifdef HAVE_THREADS
@@ -1908,7 +1985,7 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
    if (!(w->flags & WASAPI_FLG_EXCLUSIVE))
    {
       REFERENCE_TIME def_period = 0;
-      w->sh_period_frames = wasapi_sh_engine_period;
+      w->sh_period_frames = engine_period;
       if (!w->sh_period_frames
             && SUCCEEDED(_IAudioClient_GetDevicePeriod(w->client, &def_period, NULL))
             && def_period > 0)
@@ -1916,8 +1993,7 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
    }
 #endif
 
-   hr = _IAudioClient_GetBufferSize(w->client, &frame_count);
-   if (FAILED(hr))
+   if (!frame_count && FAILED(_IAudioClient_GetBufferSize(w->client, &frame_count)))
       goto error;
 
    w->float_format           = float_format;
@@ -1949,8 +2025,6 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
       if (w->ac3 && fifo_bytes < (size_t)IEC61937_AC3_BURST_BYTES * 4 + 1)
          fifo_bytes     = (size_t)IEC61937_AC3_BURST_BYTES * 4 + 1;
       w->fifo_size = fifo_bytes;
-      if (!retro_spsc_init_mirrored(&w->ring, fifo_bytes))
-         goto error;
       RARCH_LOG("[WASAPI] Exclusive: %u ms setting as a %u-frame fifo (%u ms, rate control holds it about half full) in front of a %u-frame device period (%.1f ms); about %u ms from write to the device.\n",
             latency,
             (unsigned)(fifo_bytes / w->frame_size),
@@ -2009,24 +2083,20 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
                 * Periods, not engine buffers: the engine buffer is two
                 * periods on the legacy path, and a floor of two of
                 * those would swallow every setting below 44 ms. */
-               unsigned period_frames = 0;
+               unsigned period_frames = engine_period;
                unsigned floor_frames;
                bool writer_blocks_frame = audio_sync
                      && !settings->bools.audio_threaded_pipeline;
-               /* The period the engine actually runs at - the one its
-                * events follow - is what the pump counts consumed by.
-                * Under IAudioClient3 that may be below the default, and
-                * it is recorded in wasapi_sh_engine_period when that
-                * path opened the stream; GetDevicePeriod() only knows
-                * the default. */
-               if (wasapi_sh_engine_period)
-                  period_frames = wasapi_sh_engine_period;
-               else
+#ifdef HAVE_THREADS
+               period_frames = w->sh_period_frames;
+#else
+               if (!period_frames)
                {
                   hr = _IAudioClient_GetDevicePeriod(w->client, &dev_period, NULL);
                   if (SUCCEEDED(hr) && dev_period > 0)
                      period_frames = (unsigned)(dev_period * rate / 10000000);
                }
+#endif
                if (writer_blocks_frame)
                {
                   floor_frames = rate / 50 + period_frames;
@@ -2050,15 +2120,13 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
             if (FAILED(hr))
                goto error;
 
-            sh_buffer_length = dev_period * rate / 10000000;
+            sh_buffer_length = (unsigned)(dev_period * rate / 10000000);
             break;
          default:
             break;
       }
 
       w->fifo_size = sh_buffer_length * w->frame_size;
-      if (!retro_spsc_init_mirrored(&w->ring, w->fifo_size))
-         goto error;
       RARCH_LOG("[WASAPI] Shared: %u ms setting as a %u-frame fifo (%u ms) in front of a %u-frame engine buffer (%u ms) fed a %s-frame period at a time; %u ms in all, rate control holds the fifo about half full.\n",
             latency, sh_buffer_length, (unsigned)((uint64_t)sh_buffer_length * 1000 / rate),
             frame_count, (unsigned)((uint64_t)frame_count * 1000 / rate),
@@ -2066,13 +2134,16 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
             (unsigned)(((uint64_t)sh_buffer_length + frame_count) * 1000 / rate));
    }
 
+   if (!wasapi_init_ring(w))
+      goto error;
+
 #ifdef HAVE_THREADS
    /* The ring is shared between the writer and the pump, in both
     * modes: lock-free, single producer, single consumer. */
    retro_atomic_64_init(&w->consumed, 0);
-   retro_atomic_64_init(&w->released, 0);
    retro_atomic_int_init(&w->ac3_inflight, 0);
    retro_atomic_int_init(&w->fed, 0);
+   retro_atomic_size_init(&w->park_want, 0);
    w->park_inited = retro_eventcount_init(&w->park);
    if (!w->park_inited)
       goto error;
@@ -2090,6 +2161,7 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
    if (FAILED(hr))
       goto error;
 
+#ifdef HAVE_THREADS
    /* The device's own clock, where it has one. frames_consumed() is
     * specified as frames the device has consumed on its own clock,
     * and what it returned was service events counted and multiplied
@@ -2134,6 +2206,17 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
          w->clock2 ? "hardware position, in frames (IAudioClock2)"
          : w->clock ? "stream position (IAudioClock)"
          : "none; the service events are counted instead");
+#endif
+
+#ifdef WASAPI_PRESENTATION
+   if (audio_driver_presentation_requested() && w->clock && !w->clock_start && !w->ac3)
+   {
+      w->presentation = record_pyrowave_clock_new(256);
+      if (!w->presentation || !record_pyrowave_clock_reset(w->presentation, 1, 1)) goto error;
+      retro_atomic_64_init(&w->presentation_position, 0);
+      w->presentation_end = frame_count;
+   }
+#endif
 
    hr = _IAudioRenderClient_GetBuffer(w->renderer, frame_count, &dest);
    if (FAILED(hr))
@@ -2189,18 +2272,21 @@ static void *wasapi_init(const char *dev_id, unsigned rate, unsigned latency,
       size_t device_frames = 0;
       if (w->flags & WASAPI_FLG_EXCLUSIVE)
          device_frames = frame_count;
-      else
-      {
-         REFERENCE_TIME stream_latency = 0;
-         if (SUCCEEDED(_IAudioClient_GetStreamLatency(w->client, &stream_latency)))
-            device_frames = (size_t)((uint64_t)stream_latency * rate / 10000000);
-      }
+      else if (playback_latency >= 0 ||
+            SUCCEEDED(_IAudioClient_GetStreamLatency(w->client, &playback_latency)))
+         device_frames = (size_t)((uint64_t)playback_latency * rate / 10000000);
       audio_driver_set_device_latency(device_frames);
    }
 
    if (!wasapi_imm_start_thread(w))
       goto error;
 
+#ifdef HAVE_THREADS
+   /* Only the shared PCM pump has a period in these units. */
+   if (w->pump && !exclusive_mode && !w->ac3
+         && w->fifo_size >= (w->fifo_size + w->engine_buffer_size) / 4)
+      audio_driver_set_device_period(w->sh_period_frames);
+#endif
    return w;
 
 error:
@@ -2209,8 +2295,10 @@ error:
     * the event and the client it waits on go away. */
    wasapi_pump_stop(w);
 #endif
+#ifdef HAVE_THREADS
    RELEASE(w->clock2);
    RELEASE(w->clock);
+#endif
    RELEASE(w->renderer);
    RELEASE(w->client);
    RELEASE(w->device);
@@ -2219,6 +2307,9 @@ error:
    if (w->write_event)
       CloseHandle(w->write_event);
    retro_spsc_free(&w->ring);
+#ifdef WASAPI_PRESENTATION
+   record_pyrowave_clock_free(w->presentation);
+#endif
    if (w->ac3)
       rac3_encoder_free(w->ac3);
    if (w->ac3_in)
@@ -2230,15 +2321,89 @@ error:
    return NULL;
 }
 
+/* The endpoint owns dest. Keep the corresponding ring bytes available
+ * for retry until ReleaseBuffer accepts this packet. */
+static HRESULT wasapi_release_audio(wasapi_t *w, BYTE *dest, UINT32 frames, size_t bytes)
+{
+   size_t packet = (size_t)frames * w->frame_size;
+   HRESULT hr;
+   if (bytes)
+   {
+      bytes = retro_spsc_peek(&w->ring, dest, bytes);
+      if (bytes && bytes < packet)
+         memset(dest + bytes, 0, packet - bytes);
+   }
+   hr = _IAudioRenderClient_ReleaseBuffer(w->renderer, frames,
+         bytes ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+   if (SUCCEEDED(hr) && bytes)
+   {
+      retro_spsc_read_end(&w->ring, bytes);
+#ifdef HAVE_THREADS
+      wasapi_ac3_drained(w, bytes);
+#endif
+   }
+   return hr;
+}
+
 /* Producer-side room, capped to the size that was asked for:
  * retro_spsc rounds capacity up to a power of two, and the rate
  * control's latency figures assume the requested size. */
-static INLINE size_t wasapi_ring_room(wasapi_t *w)
+static INLINE size_t wasapi_room_at_capacity(wasapi_t *w, size_t capacity)
 {
-   size_t excess = w->ring.capacity - w->fifo_size;
+   size_t excess = w->ring.capacity - capacity;
    size_t room   = retro_spsc_write_avail(&w->ring);
    return room > excess ? room - excess : 0;
 }
+
+static INLINE size_t wasapi_ring_room(wasapi_t *w)
+{
+   size_t capacity = w->fifo_size;
+#ifdef HAVE_THREADS
+   capacity += retro_atomic_load_acquire_size(&w->fifo_pass_room);
+#endif
+   return wasapi_room_at_capacity(w, capacity);
+}
+
+#ifdef HAVE_THREADS
+/* How long one wait on the pump may last, in microseconds: twice what
+ * it takes the device to free @bytes, or a period where that is less,
+ * never under a millisecond. The pump notifies as it frees room, so
+ * the bound only ends a wait whose notify never came. It was a flat
+ * millisecond, which on a 3 to 10 ms period woke the writer a thousand
+ * times a second to look at a fifo that had not moved. */
+static INLINE int64_t wasapi_wait_bound_us(const wasapi_t *w, size_t bytes)
+{
+   int64_t us;
+   if (bytes < (size_t)w->engine_buffer_size)
+      bytes = (size_t)w->engine_buffer_size;
+   if (!w->frame_size || !w->rate)
+      return 1000;
+   us = (int64_t)(bytes / w->frame_size) * 2000000 / (int64_t)w->rate;
+   return us < 1000 ? 1000 : us;
+}
+
+/* The waits' lap count for that bound: the WASAPI_TIMEOUT milliseconds
+ * in all that a flat millisecond a lap gave, which is what a device
+ * that stopped answering holds the writer for. */
+static INLINE int wasapi_wait_laps(int64_t bound_us)
+{
+   int64_t laps = (int64_t)WASAPI_TIMEOUT * 1000 / bound_us;
+   return laps < 1 ? 1 : (int)laps;
+}
+
+/* The pump's notify, once a period is freed: only where a parked
+ * wait_writable() has the room it published, or where none published
+ * any. Fenced against the writer's store of what it needs and its look
+ * at the ring, so one of the two sees the other. */
+static INLINE void wasapi_park_notify(wasapi_t *w)
+{
+   size_t want;
+   retro_atomic_thread_fence_seq_cst();
+   want = retro_atomic_load_acquire_size(&w->park_want);
+   if (!want || retro_spsc_write_avail(&w->ring) >= want)
+      retro_eventcount_notify(&w->park);
+}
+#endif
 
 #ifdef HAVE_THREADS
 /* Exclusive mode, event-driven: the endpoint buffer is one period, the
@@ -2250,7 +2415,68 @@ static INLINE size_t wasapi_ring_room(wasapi_t *w)
  * all, and between its calls nothing answered. This thread answers
  * every one: a period from the fifo when one is there, silence and an
  * underrun counted when not. */
-static bool wasapi_push_sh(wasapi_t *w);
+static bool wasapi_push_sh(wasapi_t *w, size_t *engine_room);
+
+#ifdef WASAPI_PRESENTATION
+static void wasapi_presentation_fail(wasapi_t *w)
+{
+   w->presentation_failed = true;
+   retro_atomic_store_release_64(&w->presentation_position, 3);
+}
+
+/* Pump owner. Absolute stream frames, including the known initial prefill
+ * and every explicit silent packet. Never extrapolate a missed period. */
+static void wasapi_presentation_poll(wasapi_t *w)
+{
+   UINT64 raw = 0, qpc = 0, frame, whole, fraction;
+   record_pyrowave_clock_position_t position;
+   HRESULT result;
+   int64_t packed = 0;
+   if (!w->presentation || w->presentation_failed) return;
+   result = _IAudioClock_GetPosition(w->clock, &raw, &qpc);
+   if (FAILED(result)) { wasapi_presentation_fail(w); return; }
+   if (result != S_OK)
+   {
+      retro_atomic_store_release_64(&w->presentation_position, 0);
+      return;
+   }
+   whole = raw / w->clock_frequency;
+   fraction = raw % w->clock_frequency;
+   if (whole > (((uint64_t)-1) >> 3) / w->rate
+         || fraction > ((uint64_t)-1) / w->rate)
+   { wasapi_presentation_fail(w); return; }
+   frame = whole * w->rate + fraction * w->rate / w->clock_frequency;
+   if (frame > w->presentation_end || frame < w->presentation_cursor)
+   { wasapi_presentation_fail(w); return; }
+   w->presentation_cursor = frame;
+   if (record_pyrowave_clock_poll(w->presentation, frame, &position))
+      packed = (int64_t)(position.source_sample * 4 + 1);
+   else if (w->presentation_taken
+         && record_pyrowave_clock_drained(w->presentation, w->presentation_taken))
+      packed = (int64_t)(w->presentation_taken * 4 + 2);
+   retro_atomic_store_release_64(&w->presentation_position, packed);
+}
+
+static bool wasapi_presentation_room(wasapi_t *w)
+{
+   return !w->presentation || (!w->presentation_failed
+         && record_pyrowave_clock_room(w->presentation));
+}
+
+/* Commit only after ReleaseBuffer accepted the packet. */
+static void wasapi_presentation_commit(wasapi_t *w, UINT32 frames, UINT32 audio_frames)
+{
+   if (!w->presentation || w->presentation_failed) return;
+   if (w->presentation_end > (uint64_t)-1 - frames
+         || w->presentation_taken > (((uint64_t)-1) >> 3) - audio_frames
+         || (audio_frames && !record_pyrowave_clock_commit(w->presentation,
+            w->presentation_end, audio_frames, w->presentation_taken,
+            audio_frames, audio_frames, 0)))
+   { wasapi_presentation_fail(w); return; }
+   w->presentation_end += frames;
+   w->presentation_taken += audio_frames;
+}
+#endif
 
 /* The multimedia class scheduler, where the system has it: what
  * Windows offers a thread that must run inside a device period, and
@@ -2333,6 +2559,8 @@ static void wasapi_pump_thread(void *data)
          w->mmcss_enable, w->thread_priority);
    int64_t   due_usec  = 0;
    int64_t   period_us = 0;
+   /* Resume from the previous pump's final published position on restart. */
+   int64_t   consumed  = retro_atomic_load_acquire_64(&w->consumed);
 
    /* A period late is a period of silence. Under the scheduler's Pro
     * Audio class where it took, and otherwise at the priority this
@@ -2370,6 +2598,10 @@ static void wasapi_pump_thread(void *data)
       if (!retro_atomic_load_acquire_int(&w->pump_run))
          break;
 
+#ifdef WASAPI_PRESENTATION
+      wasapi_presentation_poll(w);
+#endif
+
       /* How late against the period this wake was due at. The first
        * wake has nothing to be late against and only sets the mark. */
       if (period_us > 0)
@@ -2380,12 +2612,12 @@ static void wasapi_pump_thread(void *data)
             int64_t late = woke_usec - due_usec;
             if (late < 0)
                late = 0;
-            retro_atomic_fetch_add_size(&w->late_wakes, 1);
-            retro_atomic_fetch_add_size(&w->late_usec_sum, (size_t)late);
-            if ((size_t)late > retro_atomic_load_acquire_size(&w->late_usec_max))
-               retro_atomic_store_release_size(&w->late_usec_max, (size_t)late);
+            w->late_wakes++;
+            w->late_usec_sum += (size_t)late;
+            if ((size_t)late > w->late_usec_max)
+               w->late_usec_max = (size_t)late;
             if (late >= period_us)
-               retro_atomic_fetch_add_size(&w->late_over_period, 1);
+               w->late_over_period++;
          }
          /* Due at the period after the one just served, measured from
           * when it was due rather than when it arrived, so lateness
@@ -2398,29 +2630,37 @@ static void wasapi_pump_thread(void *data)
       {
          BYTE *dest         = NULL;
          UINT32 frame_count = (UINT32)(w->engine_buffer_size / w->frame_size);
-         DWORD  flags       = 0;
+         size_t audio_bytes;
          if (FAILED(_IAudioRenderClient_GetBuffer(w->renderer, frame_count, &dest)))
+         {
+#ifdef WASAPI_PRESENTATION
+            if (w->presentation) wasapi_presentation_fail(w);
+#endif
             continue;
-         if (retro_spsc_read_avail(&w->ring) >= w->engine_buffer_size)
-         {
-            retro_spsc_read(&w->ring, dest, w->engine_buffer_size);
-            wasapi_ac3_drained(w, w->engine_buffer_size);
          }
-         else
+         audio_bytes = retro_spsc_read_avail(&w->ring);
+         if (audio_bytes > w->engine_buffer_size) audio_bytes = w->engine_buffer_size;
+#ifdef WASAPI_PRESENTATION
+         if ((!w->presentation && audio_bytes < w->engine_buffer_size)
+               || !wasapi_presentation_room(w)) audio_bytes = 0;
+#else
+         if (audio_bytes < w->engine_buffer_size) audio_bytes = 0;
+#endif
+         if (FAILED(wasapi_release_audio(w, dest, frame_count, audio_bytes)))
          {
-            memset(dest, 0, w->engine_buffer_size);
-            flags = AUDCLNT_BUFFERFLAGS_SILENT;
-            if (retro_atomic_load_acquire_int(&w->fed))
-               retro_atomic_fetch_add_size(&w->underruns, 1);
+#ifdef WASAPI_PRESENTATION
+            if (w->presentation) wasapi_presentation_fail(w);
+#endif
+            continue;
          }
+         if (!audio_bytes && retro_atomic_load_acquire_int(&w->fed))
+            retro_atomic_fetch_add_size(&w->underruns, 1);
+#ifdef WASAPI_PRESENTATION
+         wasapi_presentation_commit(w, frame_count, (UINT32)(audio_bytes / w->frame_size));
+#endif
          /* Each period released is one the device takes; silence
-          * counts too, the device's clock does not stop for it.
-          * Single writer (this thread): load and store suffice. */
-         retro_atomic_store_release_64(&w->consumed,
-               retro_atomic_load_acquire_64(&w->consumed)
-                     + (int64_t)frame_count);
-         retro_eventcount_notify(&w->park);
-         _IAudioRenderClient_ReleaseBuffer(w->renderer, frame_count, flags);
+          * counts too, the device's clock does not stop for it. */
+         consumed += frame_count;
       }
       else
       {
@@ -2430,18 +2670,17 @@ static void wasapi_pump_thread(void *data)
           * IAudioClient3 engine at 3 ms the buffer is three periods and
           * the writer's frame-sized cadence starved it - 46% of periods,
           * in the harness - so the pump feeds it here too. */
-         wasapi_push_sh(w);
+         wasapi_push_sh(w, NULL);
          /* The engine signals once per period and takes one period per
           * signal, our audio or its own silence: the event is the
           * device's clock. Released less padding stopped counting
           * during an underrun, when the engine plays silence of its
           * own, and read the same pin 400 to 1000 ppm slow that
           * exclusive read at +11. */
-         retro_atomic_store_release_64(&w->consumed,
-               retro_atomic_load_acquire_64(&w->consumed)
-                     + (int64_t)w->sh_period_frames);
-         retro_eventcount_notify(&w->park);
+         consumed += w->sh_period_frames;
       }
+      retro_atomic_store_release_64(&w->consumed, consumed);
+      wasapi_park_notify(w);
    }
 
    /* The class is the thread's, so it is given back where the thread
@@ -2481,6 +2720,12 @@ static void wasapi_pump_stop(wasapi_t *w)
 }
 #endif
 
+static bool wasapi_shared_padding(wasapi_t *w, UINT32 *padding)
+{
+   return SUCCEEDED(_IAudioClient_GetCurrentPadding(w->client, padding)) &&
+         *padding <= w->engine_buffer_size / w->frame_size;
+}
+
 /* Shared mode: move what the engine has room for from the fifo into
  * it. The writer used to do this only when the fifo was full, so a
  * fifo bigger than the writer's burst - the latency setting, against
@@ -2488,37 +2733,237 @@ static void wasapi_pump_stop(wasapi_t *w)
  * ran dry; a fifo of exactly one frame was the only size that worked
  * with audio sync off, which is what a reporter found by hand. Now on
  * every write. Returns false on a render-client failure. */
-static bool wasapi_push_sh(wasapi_t *w)
+static bool wasapi_push_sh(wasapi_t *w, size_t *engine_room)
 {
    UINT32 padding    = 0;
-   size_t read_avail, engine_free, n;
-   if (FAILED(_IAudioClient_GetCurrentPadding(w->client, &padding)))
+   size_t read_avail, engine_free, n, audio_bytes;
+#ifndef HAVE_THREADS
+   read_avail = retro_spsc_read_avail(&w->ring);
+   /* Reserving or committing a partial frame needs no device query. */
+   if (!engine_room && read_avail < w->frame_size)
+      return true;
+#endif
+   if (!wasapi_shared_padding(w, &padding))
+   {
+#ifdef WASAPI_PRESENTATION
+      if (w->presentation) wasapi_presentation_fail(w);
+#endif
       return false;
-   read_avail  = retro_spsc_read_avail(&w->ring);
+   }
+#ifdef HAVE_THREADS
+   read_avail = retro_spsc_read_avail(&w->ring);
+#endif
    engine_free = w->engine_buffer_size - padding * w->frame_size;
    n           = read_avail < engine_free ? read_avail : engine_free;
    n           = (n / w->frame_size) * w->frame_size;
+   audio_bytes = n;
+#ifdef WASAPI_PRESENTATION
+   if (w->presentation)
+   {
+      /* A drained shared endpoint can insert unaccounted engine silence.
+       * Reject that timeline rather than placing new data after a guess. */
+      if (!padding) wasapi_presentation_fail(w);
+      if (!wasapi_presentation_room(w)) audio_bytes = 0;
+      n = engine_free;
+   }
+#endif
    if (n)
    {
       BYTE *dest         = NULL;
       UINT32 frame_count = (UINT32)(n / w->frame_size);
       if (FAILED(_IAudioRenderClient_GetBuffer(w->renderer, frame_count, &dest)))
          return false;
-      retro_spsc_read(&w->ring, dest, n);
-      if (FAILED(_IAudioRenderClient_ReleaseBuffer(w->renderer, frame_count, 0)))
+      if (FAILED(wasapi_release_audio(w, dest, frame_count, audio_bytes)))
+      {
+#ifdef WASAPI_PRESENTATION
+         if (w->presentation) wasapi_presentation_fail(w);
+#endif
          return false;
-#ifdef HAVE_THREADS
-      /* Single writer (the pump, in threaded builds): load and store. */
-      retro_atomic_store_release_64(&w->released,
-            retro_atomic_load_acquire_64(&w->released)
-                  + (int64_t)frame_count);
+      }
+#ifdef WASAPI_PRESENTATION
+      wasapi_presentation_commit(w, frame_count, (UINT32)(audio_bytes / w->frame_size));
 #endif
    }
+   if (engine_room)
+      *engine_room = engine_free - n;
    return true;
 }
 
+#ifndef HAVE_THREADS
+/* Threadless shared PCM: fill one endpoint packet in playback order,
+ * then stage only the caller bytes that the endpoint could not take. */
+static ssize_t wasapi_write_shared_once(wasapi_t *w, const uint8_t *src, size_t len)
+{
+   UINT32 padding, frames;
+   size_t space, queued, prefix, accepted, packet, direct;
+   BYTE *dest;
+   queued = retro_spsc_read_avail(&w->ring);
+   accepted = queued < w->fifo_size ? w->fifo_size - queued : 0;
+   accepted = MIN(accepted, len);
+   /* No complete frame can reach the endpoint on this write. */
+   if (len < w->frame_size && queued < w->frame_size - len)
+      return accepted ? (ssize_t)retro_spsc_write(&w->ring, src, accepted) : 0;
+   if (!wasapi_shared_padding(w, &padding))
+      return -1;
+
+   space = w->engine_buffer_size - (size_t)padding * w->frame_size;
+   prefix = MIN(queued, space);
+   /* Each endpoint byte either takes caller data directly or frees a
+    * queued byte for staging. Count both parts of the writable space. */
+   accepted += MIN(space, len - accepted);
+   packet = prefix + MIN(accepted, space - prefix);
+   frames = (UINT32)(packet / w->frame_size);
+   packet = (size_t)frames * w->frame_size;
+   prefix = MIN(prefix, packet);
+   direct = packet - prefix;
+   if (frames)
+   {
+      if (FAILED(_IAudioRenderClient_GetBuffer(w->renderer, frames, &dest)))
+         return -1;
+      if (prefix)
+         retro_spsc_peek(&w->ring, dest, prefix);
+      if (direct)
+         memcpy(dest + prefix, src, direct);
+      if (FAILED(_IAudioRenderClient_ReleaseBuffer(w->renderer, frames, 0)))
+         return -1;
+      retro_spsc_read_end(&w->ring, prefix);
+   }
+   if (accepted > direct)
+      retro_spsc_write(&w->ring, src + direct, accepted - direct);
+   return (ssize_t)accepted;
+}
+
+/* The exclusive writer also serves the device in a threadless build. */
+static HRESULT wasapi_drain_exclusive(wasapi_t *w, DWORD timeout)
+{
+   BYTE *dest = NULL;
+   UINT32 frames = (UINT32)(w->engine_buffer_size / w->frame_size);
+   HRESULT hr;
+   if (retro_spsc_read_avail(&w->ring) < w->engine_buffer_size ||
+         WaitForSingleObject(w->write_event, timeout) != WAIT_OBJECT_0)
+      return S_FALSE;
+   hr = _IAudioRenderClient_GetBuffer(w->renderer, frames, &dest);
+   if (FAILED(hr))
+      return hr;
+   return wasapi_release_audio(w, dest, frames, w->engine_buffer_size);
+}
+#endif
+
 static ssize_t wasapi_write_raw(wasapi_t *w, const void *data, size_t len);
 
+
+#ifdef HAVE_THREADS
+/* Wait only on the slow path. Keep the eventcount recheck between
+ * prepare and commit so a concurrent drain cannot lose a wakeup. */
+static size_t wasapi_wait_ring_room(wasapi_t *w, size_t needed, int *laps)
+{
+   int64_t bound_us = wasapi_wait_bound_us(w, 0);
+   int laps_max = wasapi_wait_laps(bound_us);
+   size_t room;
+   while (!(w->flags & WASAPI_FLG_NONBLOCK) &&
+         retro_atomic_load_acquire_int(&w->pump_run) && ++*laps <= laps_max)
+   {
+      int key = retro_eventcount_prepare_wait(&w->park);
+      if ((room = wasapi_ring_room(w)) >= needed)
+      {
+         retro_eventcount_cancel_wait(&w->park);
+         return room;
+      }
+      retro_eventcount_commit_wait_timeout(&w->park, key, bound_us);
+      if ((room = wasapi_ring_room(w)) >= needed)
+         return room;
+   }
+   return 0;
+}
+#endif
+
+static ssize_t wasapi_write_ac3_burst(wasapi_t *w, size_t frame_bytes, bool has_room)
+{
+   void *dest;
+   size_t burst;
+#ifdef HAVE_THREADS
+   int laps = 0;
+#endif
+   if (!frame_bytes)
+      return -1;
+   /* Only this writer consumes free space during the synchronous encode. */
+   if (!has_room)
+      has_room = wasapi_ring_room(w) >= IEC61937_AC3_BURST_BYTES;
+#ifdef HAVE_THREADS
+   if (!has_room)
+      has_room = wasapi_wait_ring_room(w, IEC61937_AC3_BURST_BYTES, &laps) != 0;
+#endif
+   if (has_room &&
+         retro_spsc_write_reserve(&w->ring, &dest, IEC61937_AC3_BURST_BYTES))
+   {
+      burst = iec61937_wrap_ac3(w->ac3_frame, frame_bytes, 0,
+            (uint8_t*)dest, IEC61937_AC3_BURST_BYTES);
+      retro_spsc_write_end(&w->ring, burst);
+      if (!burst)
+         return -1;
+#ifdef HAVE_THREADS
+      retro_atomic_store_release_int(&w->fed, 1);
+#endif
+      return (ssize_t)burst;
+   }
+   if (has_room)
+   {
+      /* A physical wrap prevents packing in place. Stage just the IEC
+       * preamble and word-aligned payload, then publish the padding from
+       * shared zero storage in the same ring write. */
+      static const uint8_t padding[IEC61937_AC3_BURST_BYTES] = {0};
+      size_t prefix;
+      if (frame_bytes > IEC61937_AC3_BURST_BYTES - 8)
+         return -1;
+      prefix = 8 + frame_bytes + (frame_bytes & 1);
+      if (!iec61937_burst(IEC61937_AC3, w->ac3_frame, frame_bytes, true,
+               prefix, (uint8_t*)w->ac3_in, (size_t)1536 * w->ac3_frame_size))
+         return -1;
+      burst = retro_spsc_write_pair(&w->ring, w->ac3_in, prefix,
+            padding, IEC61937_AC3_BURST_BYTES - prefix);
+#ifdef HAVE_THREADS
+      if (burst)
+         retro_atomic_store_release_int(&w->fed, 1);
+#endif
+      return (ssize_t)burst;
+   }
+#ifndef HAVE_THREADS
+   /* The threadless writer may need to drain a period during the copy. */
+   burst = iec61937_wrap_ac3(w->ac3_frame, frame_bytes, 0,
+         (uint8_t*)w->ac3_in, (size_t)1536 * w->ac3_frame_size);
+   return burst ? wasapi_write_raw(w, w->ac3_in, burst) : -1;
+#else
+   return 0;
+#endif
+}
+
+/* Account for input already in place. A partial block needs no encode.
+ * For a complete block return the number of carrier bytes submitted. */
+static ssize_t wasapi_ac3_commit_frames(wasapi_t *w, const float *pcm,
+      unsigned frames, bool has_room)
+{
+   size_t n;
+   ssize_t written;
+   w->ac3_in_frames += frames;
+#ifdef HAVE_THREADS
+   retro_atomic_fetch_add_int(&w->ac3_inflight, (int)frames);
+#endif
+   if (w->ac3_in_frames < 1536)
+      return 0;
+   n = rac3_encode_frame(w->ac3, pcm, w->ac3_frame, rac3_encoder_frame_bytes(w->ac3));
+   written = wasapi_write_ac3_burst(w, n, has_room);
+   w->ac3_in_frames = 0;
+#ifdef HAVE_THREADS
+   if (written != IEC61937_AC3_BURST_BYTES)
+   {
+      /* The threaded writer publishes a whole burst or none. */
+      retro_atomic_fetch_add_int(&w->ac3_inflight, -1536);
+      if (written >= 0)
+         retro_atomic_fetch_add_size(&w->underruns, 1);
+   }
+#endif
+   return written;
+}
 
 /* AC-3: float frames of the layout in, bursts to the fifo. Frames are
  * collected until a syncframe's worth, encoded, wrapped, and the
@@ -2532,6 +2977,10 @@ static ssize_t wasapi_write_ac3(wasapi_t *w, const void *data, size_t len)
    size_t frames      = len / w->ac3_frame_size, done = 0;
    while (done < frames)
    {
+      const float *pcm = w->ac3_in;
+      uint8_t *slot = (uint8_t*)w->ac3_in + (size_t)w->ac3_in_frames * w->ac3_frame_size;
+      ssize_t written;
+      bool has_room = false;
       size_t take = 1536 - w->ac3_in_frames;
       if (take > frames - done)
          take = frames - done;
@@ -2542,35 +2991,31 @@ static ssize_t wasapi_write_ac3(wasapi_t *w, const void *data, size_t len)
       if ((w->flags & WASAPI_FLG_NONBLOCK) && w->ac3_in_frames + take == 1536)
       {
          size_t room = wasapi_ring_room(w);
+#ifndef HAVE_THREADS
+         if (room < IEC61937_AC3_BURST_BYTES)
+         {
+            HRESULT hr = wasapi_drain_exclusive(w, 0);
+            if (FAILED(hr))
+               return done ? (ssize_t)(done * w->ac3_frame_size) : -1;
+            if (hr == S_OK)
+               room += w->engine_buffer_size;
+         }
+#endif
          if (room < IEC61937_AC3_BURST_BYTES)
             break;
+         has_room = true;
       }
-      memcpy((uint8_t*)w->ac3_in + (size_t)w->ac3_in_frames * w->ac3_frame_size,
-            src + done * w->ac3_frame_size, take * w->ac3_frame_size);
-      w->ac3_in_frames += (unsigned)take;
-      done             += take;
-      retro_atomic_fetch_add_int(&w->ac3_inflight, (int)take);
-      if (w->ac3_in_frames == 1536)
-      {
-         size_t n = rac3_encode_frame(w->ac3, w->ac3_in, w->ac3_frame, sizeof(w->ac3_frame));
-         size_t b = n ? iec61937_wrap_ac3(w->ac3_frame, n, 0, w->ac3_burst, sizeof(w->ac3_burst)) : 0;
-         ssize_t written = b ? wasapi_write_raw(w, w->ac3_burst, b) : -1;
-         w->ac3_in_frames = 0;
-         if (written < 0)
-            return -1;
-         if ((size_t)written < b)
-         {
-            /* Cut short: only the pump takes room and the room was
-             * checked, so this is a blocking write that gave up (the
-             * pump stopped, or the bounded wait ran out). The stream
-             * has part of a burst; the receiver resyncs at the next
-             * preamble. Counted with the underruns for the overlay. */
-#ifdef HAVE_THREADS
-            retro_atomic_fetch_add_size(&w->underruns, 1);
-#endif
-            return (ssize_t)(done * w->ac3_frame_size);
-         }
-      }
+      /* A complete block is borrowed only for this synchronous encode. */
+      if (take == 1536 && !((uintptr_t)(src + done * w->ac3_frame_size) % sizeof(float)))
+         pcm = (const float*)(src + done * w->ac3_frame_size);
+      else if (src + done * w->ac3_frame_size != slot)
+         memcpy(slot, src + done * w->ac3_frame_size, take * w->ac3_frame_size);
+      written = wasapi_ac3_commit_frames(w, pcm, (unsigned)take, has_room);
+      if (written < 0)
+         return -1;
+      done += take;
+      if (!w->ac3_in_frames && written != IEC61937_AC3_BURST_BYTES)
+         break;
    }
    return (ssize_t)(done * w->ac3_frame_size);
 }
@@ -2588,7 +3033,13 @@ static ssize_t wasapi_write(void *wh, const void *data, size_t len)
 static ssize_t wasapi_write_raw(wasapi_t *w, const void *data, size_t len)
 {
    size_t _len = 0;
+#ifndef HAVE_THREADS
    uint8_t flg = w->flags;
+#endif
+
+#ifdef WASAPI_PRESENTATION
+   if (w->presentation && len % w->frame_size) return -1;
+#endif
 
 #ifdef HAVE_THREADS
    {
@@ -2600,28 +3051,13 @@ static ssize_t wasapi_write_raw(wasapi_t *w, const void *data, size_t len)
       {
          size_t room = wasapi_ring_room(w);
          size_t ir   = len - _len;
-         if (!room)
-         {
-            int key;
-            if (flg & WASAPI_FLG_NONBLOCK)
-               break;
-            if (!retro_atomic_load_acquire_int(&w->pump_run) || ++laps > WASAPI_TIMEOUT)
-               break;
-            /* The eventcount's window replaces the lock the wait
-             * lived under: a period freed between the room check and
-             * the commit bumps the epoch and the commit falls
-             * through. */
-            key = retro_eventcount_prepare_wait(&w->park);
-            if (wasapi_ring_room(w))
-            {
-               retro_eventcount_cancel_wait(&w->park);
-               continue;
-            }
-            retro_eventcount_commit_wait_timeout(&w->park, key, 1000);
-            continue;
-         }
+         if (!room && !(room = wasapi_wait_ring_room(w, 1, &laps)))
+            break;
          if (ir > room)
             ir = room;
+#ifdef WASAPI_PRESENTATION
+         if (w->presentation) w->presentation_written += ir / w->frame_size;
+#endif
          retro_spsc_write(&w->ring, (const char*)data + _len, ir);
          retro_atomic_store_release_int(&w->fed, 1);
          _len += ir;
@@ -2637,18 +3073,13 @@ static ssize_t wasapi_write_raw(wasapi_t *w, const void *data, size_t len)
          size_t write_avail = wasapi_ring_room(w);
          if (!write_avail)
          {
-            BYTE *dest         = NULL;
-            UINT32 frame_count = w->engine_buffer_size / w->frame_size;
-            if (flg & WASAPI_FLG_NONBLOCK)
+            HRESULT hr = wasapi_drain_exclusive(w,
+                  (flg & WASAPI_FLG_NONBLOCK) ? 0 : WASAPI_TIMEOUT);
+            if (hr == S_FALSE)
                break;
-            if (WaitForSingleObject(w->write_event, WASAPI_TIMEOUT) != WAIT_OBJECT_0)
-               break;
-            if (FAILED(_IAudioRenderClient_GetBuffer(w->renderer, frame_count, &dest)))
-               return -1;
-            retro_spsc_read(&w->ring, dest, w->engine_buffer_size);
-            wasapi_ac3_drained(w, w->engine_buffer_size);
-            if (FAILED(_IAudioRenderClient_ReleaseBuffer(w->renderer, frame_count, 0)))
-               return -1;
+            if (FAILED(hr))
+               return _len ? (ssize_t)_len : -1;
+            /* The FIFO was full and this thread just removed one period. */
             write_avail = w->engine_buffer_size;
          }
          ir = (len - _len < write_avail) ? len - _len : write_avail;
@@ -2659,70 +3090,80 @@ static ssize_t wasapi_write_raw(wasapi_t *w, const void *data, size_t len)
    else
    {
       if (flg & WASAPI_FLG_NONBLOCK)
+         return wasapi_write_shared_once(w, (const uint8_t*)data, len);
+      while (_len < len)
       {
-         size_t write_avail;
-         if (!wasapi_push_sh(w))
-            return -1;
-         write_avail = wasapi_ring_room(w);
-         _len = len < write_avail ? len : write_avail;
-         if (_len)
-            retro_spsc_write(&w->ring, data, _len);
-         /* The room the write made use of may let more reach the
-          * engine now, so it does not wait for the next call. */
-         if (!wasapi_push_sh(w))
-            return -1;
-      }
-      else
-      {
-         while (_len < len)
-         {
-            size_t ir;
-            size_t __len       = len - _len;
-            size_t write_avail;
-            if (!wasapi_push_sh(w))
-               return -1;
-            write_avail        = wasapi_ring_room(w);
-            if (!write_avail)
-            {
-               /* The fifo and the engine are both full: wait a period
-                * for the engine to take some. */
-               if (!(WaitForSingleObject(w->write_event, WASAPI_TIMEOUT) == WAIT_OBJECT_0))
-                  break;
-               continue;
-            }
-            ir = (__len < write_avail) ? __len : write_avail;
-            {
-               const void *_data = (char*)data + _len;
-               retro_spsc_write(&w->ring, _data, ir);
-               _len += ir;
-            }
-         }
+         ssize_t accepted = wasapi_write_shared_once(w,
+               (const uint8_t*)data + _len, len - _len);
+         if (accepted < 0)
+            return _len ? (ssize_t)_len : -1;
+         if (!accepted && WaitForSingleObject(w->write_event, WASAPI_TIMEOUT) != WAIT_OBJECT_0)
+            break;
+         _len += (size_t)accepted;
       }
    }
 #endif
    return _len;
 }
 
-/* The lend pair: the ring the pump drains, handed out span by span.
- * Without the pump nothing drains a lent span, so without threads the
- * pair refuses and write() keeps its inline drain; AC-3 frames are
- * encapsulated inside write(), which a lend would skip. */
+/* AC-3 lends encoder input. PCM lends space in the playback ring. */
 static size_t wasapi_write_begin(void *wh, size_t len, void **region)
 {
    wasapi_t *w = (wasapi_t*)wh;
    *region     = NULL;
-#ifdef HAVE_THREADS
-   if (!(w->flags & WASAPI_FLG_RUNNING) || w->ac3)
+   if (!len || !(w->flags & WASAPI_FLG_RUNNING))
       return 0;
+   if (w->ac3)
+   {
+      size_t remaining = 1536 - w->ac3_in_frames;
+      size_t frames = len / w->ac3_frame_size;
+      if (frames >= remaining)
+      {
+         size_t room = wasapi_ring_room(w);
+#ifndef HAVE_THREADS
+         if (room < IEC61937_AC3_BURST_BYTES &&
+               wasapi_drain_exclusive(w, 0) == S_OK)
+            room += w->engine_buffer_size;
+#endif
+         frames = remaining;
+         if (room < IEC61937_AC3_BURST_BYTES)
+            frames--;
+      }
+      if (!frames)
+         return 0;
+      *region = (uint8_t*)w->ac3_in + (size_t)w->ac3_in_frames * w->ac3_frame_size;
+      return frames * w->ac3_frame_size;
+   }
    {
       void  *ptr  = NULL;
-      size_t room = wasapi_ring_room(w);
-      size_t span = retro_spsc_write_begin(&w->ring, &ptr);
-      if (span > room)
-         span = room;
-      if (span > len)
-         span = len;
-      if (!span || !ptr)
+      size_t room, span;
+#ifndef HAVE_THREADS
+      if (!(w->flags & WASAPI_FLG_EXCLUSIVE) && !wasapi_push_sh(w, NULL))
+         return 0;
+#endif
+      room = wasapi_ring_room(w);
+#ifndef HAVE_THREADS
+      if (!room && (w->flags & WASAPI_FLG_EXCLUSIVE) &&
+            wasapi_drain_exclusive(w, 0) == S_OK)
+         room = w->engine_buffer_size;
+#endif
+      len = MIN(len, room);
+#ifdef WASAPI_PRESENTATION
+      if (w->presentation) len -= len % w->frame_size;
+#endif
+      if (!len)
+         return 0;
+      /* The producer already checked total room. Usually the request
+       * fits contiguously, so reserve that size without querying the
+       * maximum span. A physical wrap can still yield a shorter lend. */
+      if (retro_spsc_write_reserve(&w->ring, region, len))
+         return len;
+      span = retro_spsc_write_begin(&w->ring, &ptr);
+      span = MIN(span, len);
+#ifdef WASAPI_PRESENTATION
+      if (w->presentation) span -= span % w->frame_size;
+#endif
+      if (!span)
       {
          retro_spsc_write_end(&w->ring, 0);
          return 0;
@@ -2730,26 +3171,43 @@ static size_t wasapi_write_begin(void *wh, size_t len, void **region)
       *region = ptr;
       return span;
    }
-#else
-   (void)w;
-   (void)len;
-   return 0;
-#endif
 }
 
 static ssize_t wasapi_write_end(void *wh, size_t len)
 {
    wasapi_t *w = (wasapi_t*)wh;
-#ifdef HAVE_THREADS
-   retro_spsc_write_end(&w->ring, len);
-   if (len)
-      retro_atomic_store_release_int(&w->fed, 1);
-   return (ssize_t)len;
-#else
-   (void)w;
-   (void)len;
-   return -1;
+   if (!len)
+   {
+      if (!w->ac3)
+         retro_spsc_write_end(&w->ring, 0);
+      return 0;
+   }
+   if (w->ac3)
+   {
+      size_t frames = len / w->ac3_frame_size;
+      if (len % w->ac3_frame_size || frames > 1536 - w->ac3_in_frames)
+         return -1;
+      /* write_begin only lends the final frame if the burst fits. */
+      return wasapi_ac3_commit_frames(w, w->ac3_in, (unsigned)frames, true) < 0
+            ? -1 : (ssize_t)len;
+   }
+#ifdef WASAPI_PRESENTATION
+   if (w->presentation && len % w->frame_size)
+   {
+      retro_spsc_write_end(&w->ring, 0);
+      return -1;
+   }
+   if (w->presentation) w->presentation_written += len / w->frame_size;
 #endif
+   retro_spsc_write_end(&w->ring, len);
+#ifdef HAVE_THREADS
+   retro_atomic_store_release_int(&w->fed, 1);
+#else
+   /* The ring owns the committed bytes even when submission needs a retry. */
+   if (!(w->flags & WASAPI_FLG_EXCLUSIVE) && (w->flags & WASAPI_FLG_NONBLOCK))
+      wasapi_push_sh(w, NULL);
+#endif
+   return (ssize_t)len;
 }
 
 static bool wasapi_stop(void *wh)
@@ -2761,6 +3219,11 @@ static bool wasapi_stop(void *wh)
 #endif
    if (FAILED(_IAudioClient_Stop(w->client)))
       return (!(w->flags & WASAPI_FLG_RUNNING));
+
+#ifdef WASAPI_PRESENTATION
+   /* The pump is quiescent and the stream clock is now frozen. */
+   wasapi_presentation_poll(w);
+#endif
 
    w->flags &= ~WASAPI_FLG_RUNNING;
    return true;
@@ -2816,7 +3279,9 @@ static void wasapi_free(void *wh)
    wasapi_t *w        = (wasapi_t*)wh;
    HANDLE write_event = w->write_event;
 
+   wasapi_imm_stop_thread(w);
 #ifdef HAVE_THREADS
+   wasapi_pump_stop(w);
    /* How the pump did, said once, here - the device is going away and
     * nothing is disturbed. Never logged from the pump itself: a line
     * inside a three-millisecond period costs a fraction of its
@@ -2825,33 +3290,34 @@ static void wasapi_free(void *wh)
    /* And what the device's clock was doing against nominal, for the
     * same reason the other drivers say it: logged, never acted on. */
    if (w && w->clk_valid)
-      RARCH_LOG("[WASAPI] Device clock, fitted against the QPC"
+      RARCH_DBG("[WASAPI] Device clock, fitted against the QPC"
             " timestamps: %+d ppm against %u Hz.\n", w->clk_ppm, w->rate);
 
    if (w)
    {
-      size_t wakes = retro_atomic_load_acquire_size(&w->late_wakes);
+      size_t wakes = w->late_wakes;
       if (wakes)
-         RARCH_LOG("[WASAPI] Pump (%s): %u wake%s, %.2f ms late on average, %.2f ms at worst, %u a period or more late.\n",
+         RARCH_DBG("[WASAPI] Pump (%s): %u wake%s, %.2f ms late on average, %.2f ms at worst, %u a period or more late.\n",
                w->mmcss ? "Pro Audio" : "time-critical",
                (unsigned)wakes, wakes == 1 ? "" : "s",
-               (double)retro_atomic_load_acquire_size(&w->late_usec_sum)
+               (double)w->late_usec_sum
                      / (double)wakes / 1000.0,
-               (double)retro_atomic_load_acquire_size(&w->late_usec_max) / 1000.0,
-               (unsigned)retro_atomic_load_acquire_size(&w->late_over_period));
+               (double)w->late_usec_max / 1000.0,
+               (unsigned)w->late_over_period);
    }
 #endif
 
-   if (w)
-      wasapi_imm_stop_thread(w);
-#ifdef HAVE_THREADS
-   wasapi_pump_stop(w);
-#endif
    if (w->client)
       _IAudioClient_Stop(w->client);
 
+#ifdef WASAPI_PRESENTATION
+   record_pyrowave_clock_free(w->presentation);
+#endif
+
+#ifdef HAVE_THREADS
    RELEASE(w->clock2);
    RELEASE(w->clock);
+#endif
    RELEASE(w->renderer);
    RELEASE(w->client);
    RELEASE(w->device);
@@ -2894,56 +3360,76 @@ static void *wasapi_device_list_new(void *u)
 
 static void wasapi_device_list_free(void *u, void *slp)
 {
-   struct string_list *sl = (struct string_list*)slp;
+   struct audio_device_list *sl = (struct audio_device_list*)slp;
 
    if (sl)
-      string_list_free(sl);
+      audio_device_list_free(sl);
+}
+
+/* Report free bytes across the FIFO and the shared endpoint. */
+static size_t wasapi_shared_write_avail(wasapi_t *w, size_t ring_room)
+{
+   UINT32 padding;
+   if (!wasapi_shared_padding(w, &padding))
+   {
+#ifdef HAVE_THREADS
+      return ring_room;
+#else
+      return 0;
+#endif
+   }
+   return ring_room + (w->engine_buffer_size - padding * w->frame_size);
 }
 
 static size_t wasapi_write_avail(void *wh)
 {
-   wasapi_t *w    = (wasapi_t*)wh;
-   UINT32 padding = 0;
+   wasapi_t *w = (wasapi_t*)wh;
 
    if (w->flags & WASAPI_FLG_EXCLUSIVE)
    {
-      size_t room = wasapi_ring_room(w);
       if (w->ac3)
       {
-         /* In the frontend's frames: the buffer's frames less those in
-          * flight - the fifo's and the encoder's, one figure kept under
-          * the lock (a burst is 1536 carrier frames for 1536 layout
-          * frames, so the two counts add). */
          size_t cap = w->fifo_size / w->frame_size;
+#ifdef HAVE_THREADS
          size_t inflight =
                (size_t)retro_atomic_load_acquire_int(&w->ac3_inflight);
+#else
+         /* One thread owns both buffers. Count only PCM still staged
+          * and carrier bytes actually queued, including a partial frame. */
+         size_t bytes = retro_spsc_read_avail(&w->ring);
+         size_t inflight = w->ac3_in_frames + bytes / w->frame_size +
+               (bytes % w->frame_size != 0);
+#endif
          return (cap > inflight ? cap - inflight : 0) * w->ac3_frame_size;
       }
-      return room;
+      return wasapi_room_at_capacity(w, w->fifo_size);
    }
+   return wasapi_shared_write_avail(w, wasapi_room_at_capacity(w, w->fifo_size));
+}
+
+/* Lets the fifo take a whole pass of the frontend's past fifo_size:
+ * see set_pass_bytes in audio_driver.h. The pump feeds the device a
+ * period at a time whatever the fifo holds, so this moves where the
+ * audio in flight waits, not how much there is. Only with the pump,
+ * and not for AC-3, whose fifo counts bursts. The writer, the ring's
+ * producer, is the only caller. */
+static size_t wasapi_set_pass_bytes(void *wh, size_t bytes)
+{
 #ifdef HAVE_THREADS
-   {
-      /* Shared, with the pump: the ring's room - a lock-free
-       * producer-side read - plus the engine's, which only the pump
-       * fills. */
-      size_t room = wasapi_ring_room(w);
-      if (FAILED(_IAudioClient_GetCurrentPadding(w->client, &padding)))
-         return room;
-      return room + (w->engine_buffer_size - padding * w->frame_size);
-   }
-#endif
-   if (FAILED(_IAudioClient_GetCurrentPadding(w->client, &padding)))
+   wasapi_t *w = (wasapi_t*)wh;
+   size_t    max;
+   if (!w || !w->pump || w->ac3 || !w->frame_size)
       return 0;
-   /* Free space across the whole pipeline the writer can fill:
-    * free fifo bytes plus free engine-buffer bytes.  The previous
-    * form added GetCurrentPadding() directly - a frame count
-    * (1/8 scale for float frames) added to a byte count, and a
-    * measure of *queued* data rather than free space, so a fuller
-    * engine reported more room.  Rate control consumed that as a
-    * mis-scaled, inverted, period-rate noise term in its occupancy
-    * measurement. */
-   return wasapi_ring_room(w)
-         + (w->engine_buffer_size - padding * w->frame_size);
+   max      = (size_t)WASAPI_PASS_FRAMES * w->frame_size;
+   if (bytes > max)
+      bytes = max;
+   bytes   -= bytes % w->frame_size;
+   retro_atomic_store_release_size(&w->fifo_pass_room, bytes);
+   return bytes;
+#else
+   (void)wh; (void)bytes;
+   return 0;
+#endif
 }
 
 static size_t wasapi_buffer_size(void *wh)
@@ -2988,68 +3474,78 @@ static size_t wasapi_wait_writable(void *wh, size_t len)
       /* Room comes from the pump, in either mode; wait for it, capped
        * at half the fifo so the wait always ends, bounded in time as
        * every wait here. */
-      size_t room;
-      int laps = 0;
-      if (len > w->fifo_size / 2)
-         len = w->fifo_size / 2;
-      while ((room = wasapi_ring_room(w)) < len
-            && retro_atomic_load_acquire_int(&w->pump_run) && ++laps <= WASAPI_TIMEOUT)
+      size_t  room;
+      size_t  cap  = w->fifo_size / 2;
+      size_t  pass = (size_t)retro_atomic_load_acquire_size(&w->fifo_pass_room);
+      int     laps = 0;
+      int64_t bound_us;
+      int     laps_max;
+      /* a whole pass, where the frontend was allowed one */
+      if (pass > cap)
+         cap = pass;
+      if (w->ac3 && len)
       {
-         int key = retro_eventcount_prepare_wait(&w->park);
-         if (wasapi_ring_room(w) >= len)
+         /* The caller counts layout PCM bytes. The ring counts carrier
+          * bytes, and must also accommodate the unfinished PCM block. */
+         size_t frames = len / w->ac3_frame_size + (len % w->ac3_frame_size != 0);
+         frames = MIN(frames, cap / w->frame_size);
+         len = (frames + w->ac3_in_frames) * w->frame_size;
+      }
+      else if (len > cap)
+         len = cap;
+      bound_us = wasapi_wait_bound_us(w, len);
+      laps_max = wasapi_wait_laps(bound_us);
+      while ((room = wasapi_room_at_capacity(w, w->fifo_size + pass)) < len
+            && retro_atomic_load_acquire_int(&w->pump_run) && ++laps <= laps_max)
+      {
+         int key;
+         /* What the ring must have free, raw, for this to return:
+          * published before the look below, so the pump's notify,
+          * gated on it, cannot be missed. */
+         retro_atomic_store_release_size(&w->park_want, len
+               + (w->ring.capacity - w->fifo_size - pass));
+         key = retro_eventcount_prepare_wait(&w->park);
+         if ((room = wasapi_room_at_capacity(w, w->fifo_size + pass)) >= len)
          {
             retro_eventcount_cancel_wait(&w->park);
+            retro_atomic_store_release_size(&w->park_want, 0);
             break;
          }
-         retro_eventcount_commit_wait_timeout(&w->park, key, 1000);
+         retro_eventcount_commit_wait_timeout(&w->park, key, bound_us);
+         retro_atomic_store_release_size(&w->park_want, 0);
       }
+      return w->ac3 ? wasapi_write_avail(w) : room;
+   }
+#else
+   if (w->flags & WASAPI_FLG_EXCLUSIVE)
+   {
+      size_t room;
+      /* AC-3 input includes the partial encoder block. Carrier ring
+       * space alone can remain positive while input room is zero. */
+      while (!(room = wasapi_write_avail(w)))
+         if (wasapi_drain_exclusive(w, WASAPI_TIMEOUT) != S_OK)
+            return 0;
       return room;
    }
-#endif
-
-   while (wasapi_ring_room(w) == 0)
    {
-      BYTE *dest         = NULL;
-      UINT32 frame_count = 0;
-
-      if (WaitForSingleObject(w->write_event, WASAPI_TIMEOUT) != WAIT_OBJECT_0)
-         return 0;
-
-      if (w->flags & WASAPI_FLG_EXCLUSIVE)
+      size_t engine_room, ring_room = wasapi_ring_room(w);
+      (void)len;
+      if (ring_room)
+         return wasapi_shared_write_avail(w, ring_room);
+      for (;;)
       {
-         frame_count = w->engine_buffer_size / w->frame_size;
-         if (FAILED(_IAudioRenderClient_GetBuffer(
-                     w->renderer, frame_count, &dest)))
+         /* An earlier wait may already have consumed the event while
+          * the endpoint still has room for queued frames. */
+         if (!wasapi_push_sh(w, &engine_room))
             return 0;
-         retro_spsc_read(&w->ring, dest, w->engine_buffer_size);
-         wasapi_ac3_drained(w, w->engine_buffer_size);
+         ring_room = wasapi_ring_room(w);
+         if (ring_room)
+            return ring_room + engine_room;
+         if (WaitForSingleObject(w->write_event, WASAPI_TIMEOUT) != WAIT_OBJECT_0)
+            return 0;
       }
-      else
-      {
-         UINT32 padding     = 0;
-         size_t read_avail;
-         size_t engine_free;
-         size_t ir;
-         if (FAILED(_IAudioClient_GetCurrentPadding(w->client, &padding)))
-            return 0;
-         read_avail  = retro_spsc_read_avail(&w->ring);
-         engine_free = w->engine_buffer_size - padding * w->frame_size;
-         ir          = read_avail < engine_free ? read_avail : engine_free;
-         if (!ir)
-            continue;
-         frame_count = ir / w->frame_size;
-         if (FAILED(_IAudioRenderClient_GetBuffer(
-                     w->renderer, frame_count, &dest)))
-            return 0;
-         retro_spsc_read(&w->ring, dest, ir);
-      }
-      if (FAILED(_IAudioRenderClient_ReleaseBuffer(
-                  w->renderer, frame_count, 0)))
-         return 0;
    }
-
-   (void)len;
-   return wasapi_write_avail(w);
+#endif
 }
 
 static size_t wasapi_underruns(void *wh)
@@ -3134,11 +3630,17 @@ static enum audio_thread_grant wasapi_thread_grant(void *wh)
 /* The device clock, for the statistics overlay. */
 static bool wasapi_device_clock_ppm(void *wh, double *ppm)
 {
+#ifdef HAVE_THREADS
    wasapi_t *w = (wasapi_t*)wh;
    if (!w || !w->clk_valid)
       return false;
    *ppm = (double)w->clk_ppm;
    return true;
+#else
+   (void)wh;
+   (void)ppm;
+   return false;
+#endif
 }
 
 static size_t wasapi_frames_consumed(void *wh)
@@ -3191,6 +3693,31 @@ static size_t wasapi_frames_consumed_fallback(void *wh)
    return 0;
 }
 
+static bool wasapi_presentation_position(void *wh,
+      audio_presentation_position_t *position)
+{
+#ifdef WASAPI_PRESENTATION
+   wasapi_t *w = (wasapi_t*)wh;
+   uint64_t packed;
+   if (!w || !w->presentation || !position) return false;
+   packed = (uint64_t)retro_atomic_load_acquire_64(&w->presentation_position);
+   memset(position, 0, sizeof(*position));
+   position->epoch = 1;
+   position->lend_complete = true;
+   position->silence_continuous = true;
+   position->written = w->presentation_written;
+   position->played = packed >> 2;
+   position->valid = (packed & 3) == 1;
+   position->drained = (packed & 3) == 2 && position->played == position->written;
+   position->failed = (packed & 3) == 3;
+   return true;
+#else
+   (void)wh;
+   (void)position;
+   return false;
+#endif
+}
+
 audio_driver_t audio_wasapi = {
    wasapi_init,
    wasapi_write,
@@ -3214,5 +3741,8 @@ audio_driver_t audio_wasapi = {
    wasapi_device_clock_ppm,
    wasapi_thread_grant,
    wasapi_write_begin,
-   wasapi_write_end
+   wasapi_write_end,
+   wasapi_presentation_position,
+   wasapi_set_pass_bytes,
+   true  /* lend_complete */
 };

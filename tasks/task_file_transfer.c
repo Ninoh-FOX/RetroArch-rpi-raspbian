@@ -14,7 +14,10 @@
  */
 
 #include <string.h>
+#include <file/file_path.h>
+#include <file/archive_file.h>
 #include <formats/data_transfer.h>
+#include <streams/data_transfer_file.h>
 #include <features/features_cpu.h>
 #include <compat/strl.h>
 #include <retro_miscellaneous.h>
@@ -73,9 +76,8 @@ void task_window_progress_cb(retro_task_t *task)
  * slow media still never stalls a frame.
  *
  * The byte budget above stays with the types whose decode completes
- * on a prefix - the video stills, and WEBP, which does not decode
- * against a growing buffer the way PNG and JPEG do but starts once
- * rwebp_still_ready() says its still chunk is wholly resident.  For
+ * on a prefix - the video stills and WebP (a first frame can finish
+ * before later chunks, and VP8L can consume a growing prefix). For
  * those a racing fill just reads past the point of use.  (PNG and
  * JPEG are avail-aware and decode against the partial buffer, but
  * they still need every byte to finish, so the time budget is theirs
@@ -129,7 +131,8 @@ void nbio_xfer_close(nbio_handle_t *nbio)
 
 static int task_file_transfer_iterate_transfer(nbio_handle_t *nbio)
 {
-   if (nbio->is_finished)
+   if (nbio->is_finished
+         || BIT32_GET(nbio->status_flags, NBIO_FLAG_IMAGE_SCAN_READY))
       return 0;
 
    {
@@ -143,6 +146,7 @@ static int task_file_transfer_iterate_transfer(nbio_handle_t *nbio)
                         || nbio->type == NBIO_TYPE_WEBP)
          ? (size_t)NBIO_XFER_TICK_BYTES : 0;
 
+      if (nbio->type == NBIO_TYPE_IMAGE_ART) bytes = 65536;
       task_nbio_slice_open(&b);
       data_transfer_iterate_while(nbio->xfer, bytes,
             task_nbio_slice_within_budget, &b);
@@ -171,6 +175,66 @@ static int task_file_transfer_iterate_parse(nbio_handle_t *nbio)
    return 0;
 }
 
+#ifdef HAVE_COMPRESSION
+static int64_t task_image_archive_read(void *user, uint8_t *dst, size_t bytes)
+{
+   return file_archive_entry_source_read((file_archive_entry_source_t*)user,
+         dst, (int64_t)bytes);
+}
+
+static void task_image_archive_close(void *user)
+{
+   file_archive_entry_source_close((file_archive_entry_source_t*)user);
+}
+
+static data_transfer_t *task_image_archive_open(const char *path)
+{
+   int64_t size = 0;
+   file_archive_entry_source_t *source = file_archive_entry_source_open(path, &size);
+   data_transfer_t *transfer = NULL;
+   if (!source)
+   {
+      void *data = NULL;
+      /* ZIP supplies a streaming source. Other archive backends
+       * extract a whole member, which the decoder can use directly. */
+      if (file_archive_get_file_backend(path) == file_archive_get_zlib_file_backend())
+         return NULL;
+      if (file_archive_compressed_read(path, &data, NULL, &size)
+            && size > 0 && (uint64_t)size <= (size_t)-1)
+         transfer = data_transfer_from_owned_buffer((uint8_t*)data, (size_t)size);
+      if (!transfer)
+         free(data);
+      return transfer;
+   }
+   if (size > 0 && (uint64_t)size <= (size_t)-1)
+   {
+      const uint8_t *view = file_archive_entry_source_view(source);
+      if (view)
+         transfer = data_transfer_from_view(view, (size_t)size, source,
+               task_image_archive_close);
+      else
+      {
+         transfer = data_transfer_open_source((size_t)size,
+               task_image_archive_read, source);
+         if (transfer)
+            data_transfer_set_release(transfer, task_image_archive_close);
+      }
+   }
+   if (!transfer)
+      file_archive_entry_source_close(source);
+   return transfer;
+}
+#endif
+
+data_transfer_t *task_image_transfer_open(const char *path)
+{
+#ifdef HAVE_COMPRESSION
+   if (path_contains_compressed_file(path))
+      return task_image_archive_open(path);
+#endif
+   return data_transfer_open_prefix(path, 0);
+}
+
 void task_file_load_handler(retro_task_t *task)
 {
    uint8_t flg;
@@ -182,7 +246,7 @@ void task_file_load_handler(retro_task_t *task)
          case NBIO_STATUS_INIT:
             if (nbio->path)
             {
-               /* Every path load travels the data_transfer prefix
+               /* Every path load travels the data_transfer
                 * spine: filestream/VFS routing, 64-bit lengths, the
                 * hardware guard behind avail, honest short reads.
                 *
@@ -217,7 +281,9 @@ void task_file_load_handler(retro_task_t *task)
                {
                   nbio_budget_t b;
                   task_nbio_slice_open(&b);
-                  nbio->xfer = data_transfer_open_prefix(nbio->path, 0);
+                  nbio->xfer = BIT32_GET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK)
+                        ? task_image_transfer_open(nbio->path)
+                        : data_transfer_open_prefix(nbio->path, 0);
                   task_nbio_slice_close(&b);
                }
                if (nbio->xfer)
@@ -332,12 +398,15 @@ do_transfer:
          case NBIO_TYPE_BMP:
          case NBIO_TYPE_WEBP:
          case NBIO_TYPE_MP4:
+         case NBIO_TYPE_GIF:
+         case NBIO_TYPE_IMAGE_ART:
             if (!task_image_load_handler(task))
                task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
             break;
+         case NBIO_TYPE_FLAC:
          case NBIO_TYPE_WEBM:
-            /* A video thumbnail and a .weba/.mka sound both read WebM;
-             * the image task marks its own handle. */
+            /* FLAC artwork and WebM video share their formats with
+             * sounds; the image task marks its own handle. */
             if (BIT32_GET(nbio->status_flags, NBIO_FLAG_IMAGE_TASK))
             {
                if (!task_image_load_handler(task))
@@ -353,7 +422,6 @@ do_transfer:
 #endif
             break;
          case NBIO_TYPE_MP3:
-         case NBIO_TYPE_FLAC:
          case NBIO_TYPE_OGG:
          case NBIO_TYPE_MOD:
          case NBIO_TYPE_WAV:
@@ -365,6 +433,7 @@ do_transfer:
           * ran.  The sound loaded and then silently did not play. */
          case NBIO_TYPE_M4A:
          case NBIO_TYPE_AC3:
+         case NBIO_TYPE_DTS:
          case NBIO_TYPE_LPCM:
          case NBIO_TYPE_OPUS:
 #ifdef HAVE_AUDIOMIXER

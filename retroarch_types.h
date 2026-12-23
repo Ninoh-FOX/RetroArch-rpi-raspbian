@@ -1,6 +1,7 @@
 #ifndef _RETROARCH_TYPES_H
 #define _RETROARCH_TYPES_H
 
+#include <array/array_storage.h>
 #include <boolean.h>
 #include <retro_inline.h>
 #include <retro_common_api.h>
@@ -153,19 +154,20 @@ enum content_state_flags
    CONTENT_ST_FLAG_IS_INITED                  = (1 << 0),
    CONTENT_ST_FLAG_CORE_DOES_NOT_NEED_CONTENT = (1 << 1),
    CONTENT_ST_FLAG_PENDING_SUBSYSTEM_INIT     = (1 << 2),
-   CONTENT_ST_FLAG_DEFERRED_LOAD_PENDING      = (1 << 4)
+   /* The first content file was soft patched as it was read */
+   CONTENT_ST_FLAG_FIRST_PATCHED              = (1 << 3),
+   CONTENT_ST_FLAG_DEFERRED_LOAD_PENDING      = (1 << 4),
+   CONTENT_ST_FLAG_SESSION_CHEEVOS_PENDING    = (1 << 5)
 };
-
-typedef struct rarch_memory_descriptor
-{
-   struct retro_memory_descriptor core;        /* uint64_t alignment */
-   /* Retroarch can have additional context here */
-} rarch_memory_descriptor_t;
 
 typedef struct rarch_memory_map
 {
-   rarch_memory_descriptor_t *descriptors;
+   struct retro_memory_descriptor *descriptors;
    unsigned num_descriptors;
+   /* Changes whenever the map is set or freed: a pointer resolved
+    * through it holds while this is the value it was resolved at.
+    * Never 0 once a map has been set. */
+   unsigned generation;
 } rarch_memory_map_t;
 
 typedef struct rarch_system_info
@@ -220,8 +222,9 @@ typedef struct retro_ctx_memory_info
 typedef struct retro_ctx_load_content_info
 {
    struct retro_game_info *info;
-   const struct string_list *content;
+   const char *first_path;
    const struct retro_subsystem_info *special;
+   size_t count;
 } retro_ctx_load_content_info_t;
 
 typedef struct retro_ctx_serialize_info
@@ -240,6 +243,8 @@ typedef struct retro_callbacks
    retro_input_poll_t poll_cb;
 } retro_callbacks_t;
 
+#define RARCH_MAIN_WRAP_SESSION_MAX 4
+
 struct rarch_main_wrap
 {
    char **argv;
@@ -248,7 +253,9 @@ struct rarch_main_wrap
    const char *state_path;
    const char *config_path;
    const char *libretro_path;
+   const char *session_roms[RARCH_MAIN_WRAP_SESSION_MAX];
    int argc;
+   unsigned session_count;
    uint8_t flags;
 };
 
@@ -272,12 +279,14 @@ typedef struct content_file_info
    size_t data_size;
    bool file_in_archive;
    bool persistent_data;
+   /* data is another list's, which outlives this one: not freed */
+   bool data_borrowed;
 } content_file_info_t;
 
 typedef struct content_file_list
 {
    content_file_info_t *entries;
-   struct string_list *temporary_files;
+   struct content_temporary_file *temporary_files;
    struct retro_game_info *game_info;
    struct retro_game_info_ext *game_info_ext;
    size_t size;
@@ -285,9 +294,11 @@ typedef struct content_file_list
 
 typedef struct content_state
 {
-   char *pending_subsystem_roms[RARCH_MAX_SUBSYSTEM_ROMS];
+   struct subsystem_content_path_block *pending_path_block;
+   const char *pending_subsystem_content_paths[RARCH_MAX_SUBSYSTEM_ROMS];
 
    content_file_override_t *content_override_list;
+   size_t content_override_count;
    content_file_list_t *content_list;
 
    int pending_subsystem_rom_num;
@@ -295,21 +306,14 @@ typedef struct content_state
    unsigned pending_subsystem_rom_id;
    uint8_t flags;
 
-   /* Bytes prefetched ahead of the load by the content prefetch
-    * task, keyed by exact content path.  Consumed (ownership taken)
-    * by the load's read step when the path matches; leftovers are
-    * freed with the content state.  A small fixed table: a load is
-    * one content file, or a handful for subsystems. */
-   struct
-   {
-      char    *path;
-      uint8_t *data;
-      size_t   size;
-   } prefetch[8];
+   /* Each occupied slot owns the deferred load, including its exact
+    * path snapshot and prefetched bytes, until taken or discarded. */
+   struct content_deferred_menu_load *prefetch[8];
    size_t prefetch_count;
 
-   /* told once the content load in progress, or the next, is through */
+   /* A cancelled launch and the unload it yields to finish separately. */
    task_notify_t load_notify;
+   task_notify_t unload_notify;
 
    char companion_ui_crc32[32];
    char pending_subsystem_ident[NAME_MAX_LENGTH];

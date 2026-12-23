@@ -12,14 +12,16 @@ SOURCES := \
 	$(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
 	$(LIBRETRO_COMM_DIR)/compat/compat_strl.c \
-	$(LIBRETRO_COMM_DIR)/features/features_cpu.c
+	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
+	$(LIBRETRO_COMM_DIR)/time/rtime.c
 
 CFLAGS  += -Wall -W -std=gnu99 -g1 -O1 \
            -DHAVE_THREADS -I$(LIBRETRO_COMM_DIR)/include
 LDFLAGS += -lpthread
 # rthreads.c uses clock_gettime + CLOCK_REALTIME on Linux glibc; on
-# older glibc those live in -lrt.  Harmless on newer glibc.
-LDFLAGS += -lrt
+# older glibc those live in -lrt.  Harmless on newer glibc.  MinGW has
+# no librt, so it is left out when the compiler targets Windows.
+LDFLAGS += $(if $(findstring mingw,$(shell $(CC) -dumpmachine)),,-lrt)
 
 # SCOND=1 forces the condition-variable backend, which is what macOS,
 # the BSDs and the console ports get.  'check' runs both: the default
@@ -136,16 +138,21 @@ deadline_test: deadline_test.c $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c
 win32_spin_test: win32_spin_test.c $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c
 	$(CC) $(CFLAGS) -o $@ win32_spin_test.c $(filter-out retro_eventcount_test.c $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c,$(SOURCES)) $(LDFLAGS)
 
-check: all deadline_test win32_spin_test
+thread_cleanup_test: thread_cleanup_test.c $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c
+	$(CC) $(CFLAGS) -o $@ thread_cleanup_test.c $(filter-out retro_eventcount_test.c $(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c,$(SOURCES)) $(LDFLAGS)
+
+check: all deadline_test win32_spin_test thread_cleanup_test
 	./deadline_test
 	./win32_spin_test
+	./thread_cleanup_test
 	./$(TARGET)
 	@$(MAKE) -s clean
 	@$(MAKE) -s SCOND=1 $(if $(SANITIZER),SANITIZER=$(SANITIZER))
 	./retro_eventcount_test_scond
 	@$(MAKE) -s clean
-	@$(MAKE) -s SEM=1 $(if $(SANITIZER),SANITIZER=$(SANITIZER))
+	@$(MAKE) -s SEM=1 $(if $(SANITIZER),SANITIZER=$(SANITIZER)) all thread_cleanup_test
 	./retro_eventcount_test_sem
+	./thread_cleanup_test
 	@$(MAKE) -s clean
 	@$(MAKE) -s SEMPOOL=1 $(if $(SANITIZER),SANITIZER=$(SANITIZER))
 	./retro_eventcount_test_sempool
@@ -175,5 +182,6 @@ clean:
 	      retro_eventcount_test_ctr
 	rm -f deadline_test deadline_test.exe
 	rm -f win32_spin_test win32_spin_test.exe
+	rm -f thread_cleanup_test thread_cleanup_test.exe
 
 .PHONY: all check clean

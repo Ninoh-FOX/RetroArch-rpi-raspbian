@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include <formats/image.h>
+#include <formats/rpdf.h>
 
 #include "../../../gfx/video_defines.h"
 
@@ -54,8 +55,17 @@ bool video_driver_texture_can_update(void) { return false; }
 int video_driver_texture_update(uintptr_t id, void *data)
 { (void)id; (void)data; return 0; }
 unsigned video_driver_get_disp_flags(void) { return 0; }
+/* OUTPUT_LONG_SIDE: a display that small, so a preview's frames are
+ * larger than the cap gfx_thumbnail_downscale_cap takes from it */
 bool video_driver_get_video_output_size(unsigned *dims, char *d, size_t l)
-{ *dims = VIDEO_SCALE_PACK(1920, 1080); (void)d; (void)l; return true; }
+{
+   const char *e = getenv("OUTPUT_LONG_SIDE");
+   unsigned  n   = e ? (unsigned)atoi(e) : 0;
+   *dims = n ? VIDEO_SCALE_PACK(n, (n + 1) / 2)
+             : VIDEO_SCALE_PACK(1920, 1080);
+   (void)d; (void)l;
+   return true;
+}
 bool video_driver_get_viewport_info(void *vp) { (void)vp; return false; }
 void *video_state_get_ptr(void) { static char b[4096]; return b; }
 unsigned gfx_display_texture_filter(void) { return 0; }
@@ -68,6 +78,15 @@ unsigned gfx_display_texture_filter(void) { return 0; }
  * gfx_display.h to name them drags in a video_driver.h that conflicts
  * with those declarations; C linkage does not carry parameter types,
  * so the symbol matches what gfx_thumbnail.c calls either way. */
+bool gfx_display_draw_media_shader(void *ctx,
+      void *userdata, uintptr_t texture, unsigned source_dims,
+      unsigned video_dims, unsigned pos, unsigned dims)
+{
+   (void)ctx; (void)userdata; (void)texture; (void)source_dims;
+   (void)video_dims; (void)pos; (void)dims;
+   return false;
+}
+
 void gfx_display_draw(void *dispctx, void *draw, void *data,
       unsigned video_dims)
 {
@@ -129,7 +148,7 @@ int task_image_png_probe(void *t) { (void)t; return -1; }
 bool task_push_image_load_set(const char *const *paths,
       void *const *item_uds, unsigned n, unsigned load_flags,
       unsigned upscale_threshold, unsigned downscale_cap,
-      void (*cb)(void *img, int png_probe, void *ud), uint64_t tag)
+      void (*cb)(struct texture_image *img, int png_probe, void *ud), uint64_t tag)
 {
    unsigned i;
    (void)paths; (void)load_flags; (void)upscale_threshold;
@@ -213,6 +232,11 @@ int stub_playlist_entry_set(const char *savestate_dir, const char *entry_path)
          savestate_dir, entry_path);
    return g_playlist_entry != NULL;
 }
+/* The configured savestate folder (RARCH_DIR_SAVESTATE) */
+static char g_dir_savestate[256];
+void stub_dir_savestate_set(const char *d)
+{ snprintf(g_dir_savestate, sizeof(g_dir_savestate), "%s", d ? d : ""); }
+char *dir_get_ptr(unsigned t) { (void)t; return g_dir_savestate; }
 void runloop_path_set_redirect(void *a, char *b, char *c)
 { (void)a; (void)b; (void)c; }
 void dir_set(unsigned t, const char *p) { (void)t; (void)p; }
@@ -249,6 +273,11 @@ void sthread_join(sthread_t *t) { (void)t; }
  * wrapper is up before handing a load to it; the harness has no
  * video thread, so the surface takes its direct path. */
 bool video_driver_thread_wrapper_active(void) { return false; }
+uintptr_t video_thread_run_blocking(uintptr_t (*func)(void*), void *data)
+{
+   return func(data);
+}
+
 bool video_thread_async_post(void *n) { (void)n; return false; }
 bool video_thread_lend_ready(int idx) { (void)idx; return true; }
 #endif
@@ -273,13 +302,13 @@ int64_t path_get_size(const char *path)
       return -1;
    return (int64_t)st.st_size;
 }
-int path_is_media_type(const char *path)
+int path_is_media_type_ext(const char *path, const char *e)
 {
-   const char *e = strrchr(path ? path : "", '.');
+   (void)path;
    if (!e) return 0;
-   if (!strcasecmp(e, ".png") || !strcasecmp(e, ".jpg")
-    || !strcasecmp(e, ".jpeg") || !strcasecmp(e, ".bmp")
-    || !strcasecmp(e, ".tga") || !strcasecmp(e, ".webp"))
+   if (!strcasecmp(e, "png") || !strcasecmp(e, "jpg")
+    || !strcasecmp(e, "jpeg") || !strcasecmp(e, "bmp")
+    || !strcasecmp(e, "tga") || !strcasecmp(e, "webp"))
       return 3 /* RARCH_CONTENT_IMAGE */;
    return 0;
 }
@@ -476,8 +505,11 @@ bool video_driver_test_all_flags(int flags)
 /* With HDR_OUTPUT set the run looks like a driver on HDR output: it
  * keeps half floats and shows them as linear scRGB, so gfx_surface
  * offers FP16 to an HDR source. Nothing else is supported either way. */
+/* PLANAR_DRIVER: one that converts 8-bit 4:2:0 planes itself */
 bool video_driver_supports_texture_format(int fmt)
 {
+   if (fmt == TEXTURE_GPU_FORMAT_YUV420 && getenv("PLANAR_DRIVER"))
+      return true;
    return hp.hdr_output
       && (fmt == TEXTURE_GPU_FORMAT_RGBA16F || fmt == TEXTURE_GPU_FORMAT_SCRGB);
 }
@@ -522,3 +554,26 @@ bool video_thread_lend_get(int idx, void **mem, size_t *pitch)
    (void)pitch;
    return false;
 }
+
+bool playlist_thumbnail_match_with_filename(void *playlist)
+{ (void)playlist; return false; }
+
+/* The thumbnail's PDF and image-task paths, which the harness never
+ * reaches: no PDF opens, no task is made, and a task carries no image
+ * source, as the real functions report for each. */
+void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
+rpdf_t *rpdf_open(const char *path) { (void)path; return NULL; }
+void rpdf_close(rpdf_t *pdf) { (void)pdf; }
+uint64_t rpdf_file_size(const rpdf_t *pdf) { (void)pdf; return 0; }
+unsigned rpdf_pages(const rpdf_t *pdf) { (void)pdf; return 0; }
+unsigned rpdf_chapter_step(const rpdf_t *p, unsigned page, int next)
+{ (void)p; (void)next; return page; }
+uint32_t *rpdf_render(const rpdf_t *pdf, unsigned page, int *w, int *h)
+{ (void)pdf; (void)page; (void)w; (void)h; return NULL; }
+uint32_t *rpdf_render_view(const rpdf_t *pdf, unsigned page,
+      unsigned zoom, int *w, int *h)
+{ (void)pdf; (void)page; (void)zoom; (void)w; (void)h; return NULL; }
+void *task_init(void) { return NULL; }
+bool task_queue_push(void *t) { (void)t; return false; }
+uint8_t task_get_flags(void *t) { (void)t; return 0; }
+size_t task_image_source_size(void *t) { (void)t; return 0; }

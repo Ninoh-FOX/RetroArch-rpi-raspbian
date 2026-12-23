@@ -14,7 +14,7 @@
  *     millisecond freeze that this lane fails on the pre-split tree.
  *
  *  2. Throughput.  The total wall-clock time for the same fixed scan
- *     must stay within a small factor of the blocking dir_list_new()
+ *     must stay within a small factor of the blocking dir_paths_new()
  *     walk plus the DAT parse it replaces.  A scanner that no longer
  *     freezes the UI but takes twice as long is a regression, so the
  *     budget lane cannot pass on pacing alone.
@@ -34,7 +34,6 @@
 
 #include <queues/task_queue.h>
 #include <lists/dir_list.h>
-#include <lists/string_list.h>
 #include <retro_timers.h>
 #include <streams/file_stream.h>
 #include <file/file_path.h>
@@ -143,15 +142,6 @@ bool retroarch_override_setting_is_set(unsigned enum_idx, void *data)
    return false;
 }
 
-struct string_list *dir_list_new_special(const char *input_dir,
-      enum dir_list_type type, const char *filter, bool show_hidden_files)
-{
-   (void)filter;
-   if (type == DIR_LIST_DATABASES)
-      return dir_list_new(input_dir, "rdb", false, show_hidden_files,
-            false, false);
-   return NULL;
-}
 
 static void msgq_push(retro_task_t *task, const char *msg,
       unsigned prio, unsigned duration, bool flush)
@@ -177,7 +167,16 @@ static char fixture_root[4096];
 static void rm_rf(const char *path)
 {
    char cmd[4352];
+#ifdef _WIN32
+   /* A native Windows build's system() runs cmd.exe */
+   char *c;
+   snprintf(cmd, sizeof(cmd), "rmdir /s /q \"%s\" >nul 2>&1", path);
+   for (c = cmd; *c; c++)
+      if (*c == '/')
+         *c = '\\';
+#else
    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
+#endif
    if (system(cmd) != 0) { /* best effort */ }
 }
 
@@ -1088,7 +1087,7 @@ int main(int argc, char *argv[])
    char playlist_dir[4352];
    scan_metrics_t m;
    retro_time_t walk_usec, dat_usec, floor_usec;
-   struct string_list *list;
+   struct dir_listing *list;
    int64_t dat_len = 0;
    char *dat_buf   = NULL;
    int rc = 1;
@@ -1102,8 +1101,21 @@ int main(int argc, char *argv[])
    (void)argc;
    (void)argv;
 
-   snprintf(fixture_root, sizeof(fixture_root), "%s/scan_begin_fixture",
-         getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+   {
+      /* The system's temporary folder: a native Windows build has no
+       * /tmp */
+#ifdef _WIN32
+      const char *tmp = getenv("TEMP");
+      if (!tmp || !*tmp)
+         tmp = getenv("TMP");
+#else
+      const char *tmp = getenv("TMPDIR");
+#endif
+      if (!tmp || !*tmp)
+         tmp = "/tmp";
+      snprintf(fixture_root, sizeof(fixture_root), "%s/scan_begin_fixture",
+            tmp);
+   }
    rm_rf(fixture_root);
 
    /* Logging stays off for the measured lanes: the reference costs
@@ -1135,15 +1147,15 @@ int main(int argc, char *argv[])
       {
          retro_time_t w0 = cpu_features_get_time_usec();
          retro_time_t w;
-         list = dir_list_new(content_dir, "bin", false, false, false, true);
+         list = dir_paths_new(content_dir, "bin", false, false, false, true);
          if (!list || list->size != CONTENT_FILES)
          {
             fprintf(stderr, "reference walk produced %u entries\n",
                   list ? (unsigned)list->size : 0u);
             goto out;
          }
-         dir_list_sort(list, true);
-         string_list_free(list);
+         dir_paths_sort(list, true);
+         dir_listing_free(list);
          w = cpu_features_get_time_usec() - w0;
          if (w < walk_usec)
             walk_usec = w;

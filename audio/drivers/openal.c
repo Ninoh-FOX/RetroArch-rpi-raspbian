@@ -39,7 +39,7 @@
 
 #include <retro_miscellaneous.h>
 #include <retro_timers.h>
-#include <lists/string_list.h>
+#include "../device_list.h"
 #include <string/stdstring.h>
 #ifdef HAVE_THREADS
 #include <rthreads/retro_eventcount.h>
@@ -50,9 +50,9 @@
 
 /* AL_SOFT_events, declared here rather than through alext.h, which
  * Apple's framework does not ship. Resolved through alGetProcAddress()
- * at init, so a library without it (that framework, older builds)
- * takes the sleep-poll path below and nothing here refers to a symbol
- * it lacks. The mixer thread raises BUFFER_COMPLETED the moment a
+ * at init, so a library without it (that framework, which has its own
+ * notification below; older builds) does without and nothing here
+ * refers to a symbol it lacks. The mixer thread raises BUFFER_COMPLETED the moment a
  * queued buffer has played, which is the wake this driver otherwise
  * has to poll for. */
 #define AL_EVENT_TYPE_BUFFER_COMPLETED_SOFT 0x19A4
@@ -64,6 +64,20 @@ typedef void (AL_APIENTRY *al_event_control_t)(ALsizei count,
 typedef void (AL_APIENTRY *al_event_callback_t)(al_event_proc_t callback,
       void *user);
 
+/* AL_EXT_SOURCE_NOTIFICATIONS, Apple's (MacOSX_OALExtensions.h, Mac OS
+ * X 10.7 on): a procedure OpenAL calls on its own thread as a source
+ * finishes with a buffer - the wake its framework gives in place of
+ * AL_SOFT_events. Resolved through alGetProcAddress() the same way, so
+ * nothing here refers to a symbol a library lacks. */
+typedef ALvoid (*al_source_notification_proc_t)(ALuint sid,
+      ALuint notification, ALvoid *user);
+typedef ALenum (*al_source_add_notification_t)(ALuint sid,
+      ALuint notification, al_source_notification_proc_t proc,
+      ALvoid *user);
+typedef ALvoid (*al_source_remove_notification_t)(ALuint sid,
+      ALuint notification, al_source_notification_proc_t proc,
+      ALvoid *user);
+
 /* ALC_SOFT_device_clock, declared here for the same reason and
  * resolved the same way: the device's own clock, in nanoseconds. Core
  * OpenAL has nothing of the kind and Apple's framework does not carry
@@ -73,6 +87,14 @@ typedef void (AL_APIENTRY *al_event_callback_t)(al_event_proc_t callback,
 typedef int64_t al_clock_int64_t;
 typedef void (ALC_APIENTRY *al_get_integer64v_t)(ALCdevice *device,
       ALCenum pname, ALsizei size, al_clock_int64_t *values);
+
+/* AL_EXT_STATIC_BUFFER: a buffer that plays the application's memory
+ * where it is, instead of a copy AL makes of it. OpenAL Soft has it
+ * from 1.22 on and Apple's framework has long had it; resolved through
+ * alGetProcAddress() like the others, so nothing here refers to a
+ * symbol a library lacks. */
+typedef void (AL_APIENTRY *al_buffer_data_static_t)(const ALuint buffer,
+      ALenum format, ALvoid *data, ALsizei size, ALsizei freq);
 
 /* The unit queued to the source: 1024 bytes for stereo, as it always
  * was, made a multiple of the frame for a wider layout (3072 for six
@@ -95,13 +117,36 @@ typedef struct al
     * protocol this file used to spell out with a mutex. No AL call is
     * ever made inside the window. */
    retro_eventcount_t park;
+   /* What al_wait_free() parks on: park, or al_notify_park while Apple's
+    * source notification is the wake */
+   retro_eventcount_t *wait_park;
    /* Set by the callback on AL_EVENT_TYPE_DISCONNECTED_SOFT, read by
     * the waiter: release/acquire atomic, no lock. */
    retro_atomic_int_t disconnected_atomic;
 #endif
    al_event_control_t  event_control;
    al_event_callback_t event_callback;
+   /* Set while Apple's source notification is registered */
+   al_source_remove_notification_t notify_remove;
+   /* AL_EXT_STATIC_BUFFER, where the library has it: every buffer
+    * plays its own slice of static_mem, allocated once at init, in
+    * the order of buffers[], and write() copies into the slice - the
+    * one copy alBufferData() makes - so AL keeps no storage of its
+    * own. alBufferData() in OpenAL Soft allocates a buffer new
+    * storage, zero-filled, copies the old over and frees it, each
+    * time a write's size differs from the buffer's last, which the
+    * short last chunk of every write that is not whole buffers sees.
+    * NULL without the extension: alBufferData().
+    *
+    * Not lent to the frontend: OpenAL is fed a buffer at a time, and
+    * the queueing and source calls per buffer cost a few hundred ns
+    * against the tens the copy of one does - a lend measured no
+    * cheaper. */
+   al_buffer_data_static_t static_data;
+   uint8_t *static_mem;
    size_t res_ptr;
+   size_t lend_bytes;
+   ALuint lend_buffer;
    ALsizei num_buffers;
    int rate;
    ALenum format;
@@ -143,11 +188,39 @@ typedef struct al
    /* Frames the source has finished playing, for the sink rate
     * estimate; see al_frames_consumed(). */
    retro_atomic_size_t consumed;
+   /* The frames in each buffer on the source, oldest first: a ring of
+    * num_buffers counts, pushed as write() queues a buffer and popped
+    * as al_unqueue_buffers() takes it back, which the source does in
+    * the order they were queued. What a buffer played is what went
+    * into it - the short last chunk of a write included - not a full
+    * buffer's worth. The writer's thread alone touches it. */
+   uint32_t *queued_frames;
+   size_t    queued_head;
+   size_t    queued_count;
    /* Times the source was found STOPPED with a write to make: it had
     * played its queue out and the device went quiet for want of
     * audio. INITIAL is the first write, which has not started it. */
    retro_atomic_size_t underruns;
 } al_t;
+
+#ifdef HAVE_THREADS
+/* What Apple's source notification wakes. Its removal is not said to
+ * wait for a call already on its way, so the call touches nothing the
+ * driver frees: this lives as long as the process, made once. */
+static retro_eventcount_t al_notify_park;
+static bool               al_notify_park_live;
+
+/* Apple's source notification, on OpenAL's own thread: only wakes
+ * whoever is waiting for a buffer, as al_event_cb does */
+static ALvoid al_source_notify_cb(ALuint sid, ALuint notification,
+      ALvoid *user)
+{
+   (void)sid;
+   (void)user;
+   if (notification == AL_BUFFERS_PROCESSED)
+      retro_eventcount_notify(&al_notify_park);
+}
+#endif
 
 static void al_free(void *data)
 {
@@ -166,6 +239,11 @@ static void al_free(void *data)
     * until the callback is cleared. */
    if (al->events && al->event_callback)
       al->event_callback(NULL, NULL);
+#ifdef HAVE_THREADS
+   if (al->notify_remove)
+      al->notify_remove(al->source, AL_BUFFERS_PROCESSED,
+            al_source_notify_cb, NULL);
+#endif
 
    alSourceStop(al->source);
    alDeleteSources(1, &al->source);
@@ -173,8 +251,11 @@ static void al_free(void *data)
    if (al->buffers)
       alDeleteBuffers(al->num_buffers, al->buffers);
 
+   /* After the buffers that pointed into it */
+   free(al->static_mem);
    free(al->buffers);
    free(al->res_buf);
+   free(al->queued_frames);
    alcMakeContextCurrent(NULL);
 
    if (al->ctx)
@@ -226,6 +307,7 @@ static void al_init_events(al_t *al)
 
    al->event_control  = ctl.f;
    al->event_callback = cb.f;
+   al->wait_park      = &al->park;
    types[0] = AL_EVENT_TYPE_BUFFER_COMPLETED_SOFT;
    types[1] = AL_EVENT_TYPE_DISCONNECTED_SOFT;
    alGetError();
@@ -240,18 +322,45 @@ static void al_init_events(al_t *al)
    al->events = true;
    RARCH_LOG("[OpenAL] Buffer completion events available; waiting on them rather than polling.\n");
 }
+
+/* Where AL_SOFT_events is not offered, Apple's source notification on
+ * the source once it exists: the same wake, through the same park. */
+static void al_init_source_notification(al_t *al)
+{
+   union { void *p; al_source_add_notification_t    f; } add;
+   union { void *p; al_source_remove_notification_t f; } rem;
+
+   if (al->events)
+      return;
+   add.p = alGetProcAddress("alSourceAddNotification");
+   rem.p = alGetProcAddress("alSourceRemoveNotification");
+   if (!add.p || !rem.p)
+      return;
+   retro_atomic_int_init(&al->disconnected_atomic, 0);
+   if (!al_notify_park_live)
+   {
+      if (!retro_eventcount_init(&al_notify_park))
+         return;
+      al_notify_park_live = true;
+   }
+   if (add.f(al->source, AL_BUFFERS_PROCESSED, al_source_notify_cb, NULL)
+         != AL_NO_ERROR)
+      return;
+   al->notify_remove = rem.f;
+   al->wait_park     = &al_notify_park;
+   al->events        = true;
+   RARCH_LOG("[OpenAL] Source notifications available; waiting on them rather than polling.\n");
+}
 #endif
 
 static void *al_list_new(void *u)
 {
-   union string_list_elem_attr attr;
    const char *audio_out_device_list;
-   struct string_list *sl = string_list_new();
+   struct audio_device_list *sl = audio_device_list_new();
 
    if (!sl)
       return NULL;
 
-   attr.i = 0;
 
    if (alcIsExtensionPresent(NULL, "ALC_ENUMERATE_ALL_EXT"))
       audio_out_device_list = alcGetString(NULL, ALC_ALL_DEVICES_SPECIFIER);
@@ -262,7 +371,7 @@ static void *al_list_new(void *u)
    {
       while (*audio_out_device_list)
       {
-         string_list_append(sl, audio_out_device_list, attr);
+         audio_device_list_append(sl, audio_out_device_list, 0);
          audio_out_device_list += strlen(audio_out_device_list) + 1;
       }
    }
@@ -284,22 +393,22 @@ static void *al_init(const char *device, unsigned rate, unsigned latency,
 
    if (device)
    {
-      struct string_list *list = (struct string_list*)al_list_new(NULL);
+      struct audio_device_list *list = (struct audio_device_list*)al_list_new(NULL);
 
        /* Search for device name first */
-      if (list && list->elems)
+      if (list && list->entries)
       {
          int32_t idx_found = -1;
-         if (list->elems)
+         if (list->entries)
          {
             size_t i;
             for (i = 0; i < list->size; i++)
             {
-               if (string_is_equal(device, list->elems[i].data))
+               if (string_is_equal(device, list->entries[i].name))
                {
-                  RARCH_DBG("[OpenAL] Found device #%d: \"%s\".\n", i, list->elems[i].data);
+                  RARCH_DBG("[OpenAL] Found device #%d: \"%s\".\n", i, list->entries[i].name);
                   idx_found = (int32_t)i;
-                  dev_id    = strdup(list->elems[i].data);
+                  dev_id    = strdup(list->entries[i].name);
                   break;
                }
             }
@@ -315,15 +424,15 @@ static void *al_init(const char *device, unsigned rate, unsigned latency,
                {
                   if (idx_found < (int32_t)list->size)
                   {
-                     RARCH_LOG("[OpenAL] Corresponding name: %s.\n", list->elems[idx_found].data);
-                     dev_id    = strdup(list->elems[idx_found].data);
+                     RARCH_LOG("[OpenAL] Corresponding name: %s.\n", list->entries[idx_found].name);
+                     dev_id    = strdup(list->entries[idx_found].name);
                   }
                }
             }
          }
       }
 
-      string_list_free(list);
+      audio_device_list_free(list);
    }
 
    al->handle = alcOpenDevice(dev_id);
@@ -430,16 +539,35 @@ static void *al_init(const char *device, unsigned rate, unsigned latency,
 
    al->buffers = (ALuint*)calloc(al->num_buffers, sizeof(ALuint));
    al->res_buf = (ALuint*)calloc(al->num_buffers, sizeof(ALuint));
-   if (!al->buffers || !al->res_buf)
+   al->queued_frames = (uint32_t*)calloc(al->num_buffers, sizeof(uint32_t));
+   if (!al->buffers || !al->res_buf || !al->queued_frames)
       goto error;
 
    alGenSources(1, &al->source);
    alSourcei(al->source, AL_LOOPING, AL_FALSE);
    alGenBuffers(al->num_buffers, al->buffers);
+#ifdef HAVE_THREADS
+   al_init_source_notification(al);
+#endif
 
    memcpy(al->res_buf, al->buffers, al->num_buffers * sizeof(ALuint));
 
    al->res_ptr = al->num_buffers;
+
+   /* Static buffers, where the library has them: their memory is
+    * taken here, once. A library without them, or no memory, keeps
+    * alBufferData(). */
+   if (alIsExtensionPresent("AL_EXT_STATIC_BUFFER"))
+   {
+      union { void *p; al_buffer_data_static_t f; } sd;
+      sd.p = alGetProcAddress("alBufferDataStatic");
+      if (sd.p && (al->static_mem = (uint8_t*)malloc(
+                  (size_t)al->num_buffers * OPENAL_BUFSIZE)))
+         al->static_data = sd.f;
+   }
+   RARCH_LOG("[OpenAL] Buffers: %s.\n", al->static_data
+         ? "static, played in place (AL_EXT_STATIC_BUFFER)"
+         : "copied by the library");
 
    return al;
 
@@ -483,16 +611,26 @@ static bool al_unqueue_buffers(al_t *al)
    al->res_ptr += val;
    /* Buffers the source has finished with are frames the device has
     * played. Counted here, where they are collected, rather than from
-    * a callback OpenAL does not offer. */
-   retro_atomic_fetch_add_size(&al->consumed,
-         (size_t)val * (OPENAL_BUFSIZE / al->frame_size));
+    * a callback OpenAL does not offer - as many frames as each held. */
+   {
+      size_t frames = 0;
+      while (val-- > 0 && al->queued_count)
+      {
+         frames          += al->queued_frames[al->queued_head];
+         al->queued_head  = (al->queued_head + 1) % (size_t)al->num_buffers;
+         al->queued_count--;
+      }
+      retro_atomic_fetch_add_size(&al->consumed, frames);
+   }
    return true;
 }
 
-/* Sleep until at least want buffers are free in res_buf, or until the
- * bound. With events the mixer thread wakes this the moment a buffer
- * completes; without them there is nothing to wake on, so it sleeps a
- * millisecond and asks again. Returns false on the bound, on a
+/* Until at least want buffers are free in res_buf, or until the bound.
+ * With AL_SOFT_events or Apple's source notification, OpenAL's thread
+ * wakes this the moment a buffer completes. A library with neither -
+ * OpenAL Soft before 1.21, Creative's old drivers - offers nothing to
+ * wake on: the one exception, it sleeps out what is left of the buffer
+ * playing, the only way there. Returns false on the bound, on a
  * disconnected device, or at once in non-blocking mode. */
 static bool al_wait_free(al_t *al, size_t want)
 {
@@ -521,22 +659,22 @@ static bool al_wait_free(al_t *al, size_t want)
           * fine - the window is bookkeeping, not a lock, and rule 2
           * of the eventcount's contract only asks that it be
           * answered. */
-         int key = retro_eventcount_prepare_wait(&al->park);
+         int key = retro_eventcount_prepare_wait(al->wait_park);
 
          al_unqueue_buffers(al);
          if (al->res_ptr >= want)
          {
-            retro_eventcount_cancel_wait(&al->park);
+            retro_eventcount_cancel_wait(al->wait_park);
             return true;
          }
          if (   retro_atomic_load_acquire_int(&al->disconnected_atomic)
              || waited_ms >= OPENAL_GET_BUFFER_WAIT_MS)
          {
-            retro_eventcount_cancel_wait(&al->park);
+            retro_eventcount_cancel_wait(al->wait_park);
             return false;
          }
 
-         if (!retro_eventcount_commit_wait_timeout(&al->park, key,
+         if (!retro_eventcount_commit_wait_timeout(al->wait_park, key,
                   (int64_t)OPENAL_WAIT_STEP_MS * 1000))
             waited_ms += OPENAL_WAIT_STEP_MS;
       }
@@ -587,6 +725,79 @@ static bool al_get_buffer(al_t *al, ALuint *buffer)
    return true;
 }
 
+/* A buffer's slice of static_mem: its place in buffers[], which holds
+ * a latency's worth of names - a handful - so a scan */
+static uint8_t *al_static_slice(al_t *al, ALuint buffer)
+{
+   ALsizei i;
+   for (i = 0; i < al->num_buffers; i++)
+      if (al->buffers[i] == buffer)
+         return al->static_mem + (size_t)i * OPENAL_BUFSIZE;
+   return NULL;
+}
+
+static void al_queue_buffer(al_t *al, ALuint buffer, size_t rc)
+{
+   alSourceQueueBuffers(al->source, 1, &buffer);
+   if (al->queued_count < (size_t)al->num_buffers)
+      al->queued_frames[(al->queued_head + al->queued_count++)
+            % (size_t)al->num_buffers] = (uint32_t)(rc / al->frame_size);
+}
+
+static void al_kick(al_t *al)
+{
+   ALint val;
+   alGetSourcei(al->source, AL_SOURCE_STATE, &val);
+   if (val != AL_PLAYING)
+   {
+      if (val == AL_STOPPED)
+         retro_atomic_fetch_add_size(&al->underruns, 1);
+      alSourcePlay(al->source);
+   }
+}
+
+static size_t al_write_begin(void *data, size_t len, void **region)
+{
+   al_t *al = (al_t*)data;
+   size_t n = MIN(len, OPENAL_BUFSIZE);
+   *region = NULL;
+   n -= n % al->frame_size;
+   if (!n || !al->static_data || al->lend_bytes || al->is_paused)
+      return 0;
+   if (!al->res_ptr)
+      al_unqueue_buffers(al);
+   if (!al->res_ptr)
+      return 0;
+   al->lend_buffer = al->res_buf[al->res_ptr - 1];
+   *region = al_static_slice(al, al->lend_buffer);
+   if (!*region)
+      return 0;
+   al->res_ptr--;
+   al->lend_bytes = n;
+   return n;
+}
+
+static ssize_t al_write_end(void *data, size_t len)
+{
+   al_t *al = (al_t*)data;
+   ALuint buffer = al->lend_buffer;
+   if (!al->lend_bytes)
+      return 0;
+   len = MIN(len, al->lend_bytes);
+   len -= len % al->frame_size;
+   al->lend_bytes = 0;
+   if (!len)
+      al->res_buf[al->res_ptr++] = buffer;
+   else
+   {
+      al->static_data(buffer, al->format, al_static_slice(al, buffer),
+            (ALsizei)len, al->rate);
+      al_queue_buffer(al, buffer, len);
+      al_kick(al);
+   }
+   return (ssize_t)len;
+}
+
 static ssize_t al_write(void *data, const void *s, size_t len)
 {
    al_t           *al = (al_t*)data;
@@ -601,8 +812,17 @@ static ssize_t al_write(void *data, const void *s, size_t len)
       if (!al_get_buffer(al, &buffer))
          break;
 
-      alBufferData(buffer, al->format, buf, (ALsizei)rc, al->rate);
-      alSourceQueueBuffers(al->source, 1, &buffer);
+      if (al->static_data)
+      {
+         /* One copy, into the buffer's own slice: the copy
+          * alBufferData() would make, without its storage */
+         uint8_t *slice = al_static_slice(al, buffer);
+         memcpy(slice, buf, rc);
+         al->static_data(buffer, al->format, slice, (ALsizei)rc, al->rate);
+      }
+      else
+         alBufferData(buffer, al->format, buf, (ALsizei)rc, al->rate);
+      al_queue_buffer(al, buffer, rc);
 
       _len           += rc;
       buf            += rc;
@@ -616,16 +836,7 @@ static ssize_t al_write(void *data, const void *s, size_t len)
     * instead of partway through it.  Skipped entirely when nothing was
     * queued, which is what the per-chunk form did too. */
    if (_len)
-   {
-      ALint val;
-      alGetSourcei(al->source, AL_SOURCE_STATE, &val);
-      if (val != AL_PLAYING)
-      {
-         if (val == AL_STOPPED)
-            retro_atomic_fetch_add_size(&al->underruns, 1);
-         alSourcePlay(al->source);
-      }
-   }
+      al_kick(al);
 
    return _len;
 }
@@ -798,10 +1009,10 @@ static uint32_t al_layout(void *data)
 
 static void al_device_list_free(void *u, void *slp)
 {
-   struct string_list *sl = (struct string_list*)slp;
+   struct audio_device_list *sl = (struct audio_device_list*)slp;
 
    if (sl)
-      string_list_free(sl);
+      audio_device_list_free(sl);
 }
 
 static size_t al_underruns(void *data)
@@ -830,5 +1041,208 @@ audio_driver_t audio_openal = {
    al_underruns,
    al_layout,
    NULL, /* frames_consumed_fallback */
-   al_device_clock_ppm
+   al_device_clock_ppm,
+   NULL, /* thread_grant */
+   al_write_begin,
+   al_write_end,
+   NULL, /* presentation_position */
+   NULL, /* set_pass_bytes */
+   true  /* lend_complete */
 };
+
+#ifdef HAVE_MICROPHONE
+#include "../microphone_driver.h"
+#include <limits.h>
+
+#ifndef ALC_CAPTURE_DEVICE_SPECIFIER
+#define ALC_CAPTURE_DEVICE_SPECIFIER 0x310
+#endif
+#ifndef ALC_CAPTURE_SAMPLES
+#define ALC_CAPTURE_SAMPLES 0x312
+#endif
+
+/* Resolve capture separately from playback: some OpenAL installations
+ * expose only output. No playback context is required for capture. */
+typedef struct
+{
+   ALCdevice *(ALC_APIENTRY *open)(const ALCchar*, ALCuint, ALCenum, ALCsizei);
+   ALCboolean (ALC_APIENTRY *close)(ALCdevice*);
+   void (ALC_APIENTRY *start)(ALCdevice*);
+   void (ALC_APIENTRY *stop)(ALCdevice*);
+   void (ALC_APIENTRY *samples)(ALCdevice*, ALCvoid*, ALCsizei);
+} al_capture_api_t;
+
+typedef struct
+{
+   al_capture_api_t *api;
+   ALCdevice *device;
+   retro_atomic_ptr_t readable;
+   unsigned rate;
+   ALCsizei capacity;
+   bool active;
+} al_capture_mic_t;
+
+static void *al_mic_init(void)
+{
+   al_capture_api_t *api;
+   if (!alcIsExtensionPresent(NULL, "ALC_EXT_CAPTURE"))
+      return NULL;
+   api = (al_capture_api_t*)malloc(sizeof(*api));
+   if (!api)
+      return NULL;
+   api->open = (ALCdevice *(ALC_APIENTRY *)(const ALCchar*, ALCuint, ALCenum, ALCsizei))alcGetProcAddress(NULL, "alcCaptureOpenDevice");
+   api->close = (ALCboolean (ALC_APIENTRY *)(ALCdevice*))alcGetProcAddress(NULL, "alcCaptureCloseDevice");
+   api->start = (void (ALC_APIENTRY *)(ALCdevice*))alcGetProcAddress(NULL, "alcCaptureStart");
+   api->stop = (void (ALC_APIENTRY *)(ALCdevice*))alcGetProcAddress(NULL, "alcCaptureStop");
+   api->samples = (void (ALC_APIENTRY *)(ALCdevice*, ALCvoid*, ALCsizei))alcGetProcAddress(NULL, "alcCaptureSamples");
+   if (api->open && api->close && api->start && api->stop && api->samples)
+      return api;
+   free(api);
+   return NULL;
+}
+
+static struct audio_device_list *al_mic_devices(const void *driver_context)
+{
+   const char *names;
+   struct audio_device_list *list;
+   if (!alcIsExtensionPresent(NULL, "ALC_EXT_CAPTURE"))
+      return NULL;
+   list = audio_device_list_new();
+   if (!list)
+      return NULL;
+   names = alcGetString(NULL, ALC_CAPTURE_DEVICE_SPECIFIER);
+   while (names && *names)
+   {
+      if (!audio_device_list_append(list, names, 0))
+      {
+         audio_device_list_free(list);
+         return NULL;
+      }
+      names += strlen(names) + 1;
+   }
+   return list;
+}
+
+static void al_mic_devices_free(const void *driver_context, struct audio_device_list *list)
+{
+   audio_device_list_free(list);
+}
+
+static void *al_mic_open(void *context, const char *name, unsigned rate,
+      unsigned latency, unsigned *new_rate)
+{
+   al_capture_mic_t *mic;
+   uint64_t frames = MAX((uint64_t)rate * latency / 1000, (uint64_t)2048);
+   size_t name_len = name && *name ? strlen(name) : 0;
+   if (name_len >= SIZE_MAX - sizeof(*mic) || !context || !rate || !new_rate || frames > INT_MAX)
+      return NULL;
+   mic = (al_capture_mic_t*)calloc(1, sizeof(*mic) + name_len + 1);
+   if (!mic)
+      return NULL;
+   if (name_len)
+      memcpy(mic + 1, name, name_len);
+   retro_atomic_ptr_init(&mic->readable, mic);
+   mic->capacity = (ALCsizei)frames;
+   mic->api = (al_capture_api_t*)context;
+   mic->device = mic->api->open(name && *name ? name : NULL, rate, AL_FORMAT_MONO16, (ALCsizei)frames);
+   if (!mic->device)
+   {
+      free(mic);
+      return NULL;
+   }
+   *new_rate = mic->rate = rate;
+   return mic;
+}
+
+static void al_mic_close(void *context, void *handle)
+{
+   al_capture_mic_t *mic = (al_capture_mic_t*)handle;
+   if (!mic)
+      return;
+   if (mic->device)
+      mic->api->close(mic->device);
+   free(mic);
+}
+
+static bool al_mic_alive(const void *context, const void *handle)
+{
+   al_capture_mic_t *mic = (al_capture_mic_t*)handle;
+   return mic && mic->active;
+}
+
+static bool al_mic_start(void *context, void *handle)
+{
+   al_capture_mic_t *mic = (al_capture_mic_t*)handle;
+   const char *name;
+   if (!mic || mic->active)
+      return mic != NULL;
+   name = (const char*)(mic + 1);
+   if (!mic->device)
+      mic->device = mic->api->open(*name ? name : NULL, mic->rate,
+            AL_FORMAT_MONO16, mic->capacity);
+   if (!mic->device)
+      return false;
+   mic->api->start(mic->device);
+   if (alcGetError(mic->device) != ALC_NO_ERROR)
+      return false;
+   retro_atomic_store_release_ptr(&mic->readable, mic->device);
+   mic->active = true;
+   return true;
+}
+
+static bool al_mic_stop(void *context, void *handle)
+{
+   al_capture_mic_t *mic = (al_capture_mic_t*)handle;
+   if (!mic || !mic->active)
+      return mic != NULL;
+   /* Retire this take including its unread queue. The reader closes
+    * its own device if it already borrowed it. */
+   if (retro_atomic_exchange_ptr(&mic->readable, mic) == mic->device)
+   {
+      ALCint queued = 0;
+      mic->api->stop(mic->device);
+      alcGetIntegerv(mic->device, ALC_CAPTURE_SAMPLES, 1, &queued);
+      if (alcGetError(mic->device) == ALC_NO_ERROR && !queued)
+      {
+         mic->active = false;
+         return true;
+      }
+      mic->api->close(mic->device);
+   }
+   mic->device = NULL;
+   mic->active = false;
+   return true;
+}
+
+static int al_mic_read(void *context, void *handle, void *dst, size_t len)
+{
+   al_capture_mic_t *mic = (al_capture_mic_t*)handle;
+   ALCdevice *device;
+   ALCint frames = 0;
+   int result = 0;
+   if (!mic || !dst)
+      return -1;
+   device = (ALCdevice*)retro_atomic_load_acquire_ptr(&mic->readable);
+   if (!device || (void*)device == mic ||
+         !retro_atomic_cas_ptr(&mic->readable, device, NULL))
+      return 0;
+   alcGetIntegerv(device, ALC_CAPTURE_SAMPLES, 1, &frames);
+   if (alcGetError(device) == ALC_NO_ERROR && frames > 0)
+   {
+      frames = MIN(frames, (int)(MIN(len, (size_t)INT_MAX) / sizeof(int16_t)));
+      mic->api->samples(device, dst, frames);
+      result = alcGetError(device) == ALC_NO_ERROR ? frames * (int)sizeof(int16_t) : -1;
+   }
+   if (!retro_atomic_cas_ptr(&mic->readable, NULL, device))
+   {
+      mic->api->close(device);
+      return 0;
+   }
+   return result;
+}
+
+microphone_driver_t microphone_openal = {
+   al_mic_init, free, al_mic_read, "openal", al_mic_devices, al_mic_devices_free,
+   al_mic_open, al_mic_close, al_mic_alive, al_mic_start, al_mic_stop, NULL, NULL, NULL, NULL, true
+};
+#endif

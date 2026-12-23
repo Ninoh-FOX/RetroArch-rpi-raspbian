@@ -279,20 +279,46 @@ struct bsv_movie
    uint32s_index_t *blocks;
    uint32_t *superblock_seq;
    size_t superblock_seq_len;
+   /* The checkpoint encoder's [0] and decoder's [1] streams, kept for
+    * the movie's life and pointed at each checkpoint's buffer */
+   intfstream_t *mem_stream[2];
+   /* What the encoder and decoder have done over the movie's life,
+    * logged once when it is freed */
+   uint64_t enc_bytes_in, enc_bytes_out;
+   uint32_t enc_checkpoints, enc_blocks, enc_reused_blocks;
+   uint32_t enc_skipped_blocks, enc_memcmps, enc_hashes;
+   uint32_t enc_superblocks, enc_reused_superblocks, dec_checkpoints;
    uint8_t commit_interval, commit_threshold;
 #endif
 
    uint8_t checkpoint_compression, checkpoint_encoding;
 
+   /* The two newest checkpoint states: each buffer's capacity and the
+    * size of the state it holds */
    uint8_t *last_save, *cur_save;
+   size_t last_save_cap, cur_save_cap;
    size_t last_save_size, cur_save_size;
+   /* How far the file is known to reach while recording; UINT64_MAX
+    * when it is not known, after a write from somewhere else */
+   uint64_t write_end;
+   /* Where the stream lends the raw state of the checkpoint that is
+    * ready, while ckpt_lent: the core takes it from there */
+   int64_t ckpt_lent_pos;
+   size_t ckpt_lent_size;
 
-   /* A checkpoint's encoding [0] and compression [1] buffers, kept from
-    * one checkpoint to the next: see bsv_movie_scratch() */
-   uint8_t *ckpt_scratch[2];
-   size_t ckpt_scratch_cap[2];
+   /* A checkpoint's encoding [0] and compression [1] buffers, and the
+    * statestream encoder's superblock list and padded tail block [2],
+    * kept from one checkpoint to the next: see bsv_movie_scratch() */
+   uint8_t *ckpt_scratch[3];
+   size_t ckpt_scratch_cap[3];
 
+   /* superblock_seq describes the state held in cur_save (playback
+    * decodes into it) or in last_save (recording compares against
+    * it): unchanged superblocks are then reused without copying,
+    * rescanning or comparing their blocks. */
    bool cur_save_valid;
+   bool last_save_valid;
+   bool ckpt_lent;
 };
 
 typedef struct bsv_movie bsv_movie_t;
@@ -335,6 +361,7 @@ struct input_keyboard_line
    bool enabled;
    bool select_all;
    bool fixed;       /* a native keyboard owns the buffer: it cannot move */
+   bool rtl;         /* holds Hebrew or Arabic */
 };
 
 /* The buffer a native (Android, iOS) keyboard puts under the line */
@@ -350,8 +377,17 @@ struct rarch_joypad_info
 typedef struct
 {
    unsigned name_index;
+   /* the controller's own identity and its tag (input_pad_tag.h), 0
+    * and "" for none */
+   uint32_t ident;
    uint16_t vid;
    uint16_t pid;
+   char tag[7];
+   /* What follows its name where another connected controller shows
+    * the same one (input_config_get_device_tag()), "" for a name of
+    * its own: kept by input_config_retag_devices() as they connect,
+    * go and change, so a row that shows it only copies it. */
+   char shown_tag[16];
    char joypad_driver[32];
    char name[128];
    char display_name[128];
@@ -744,6 +780,10 @@ typedef struct
    /* When the devices were last read, on cpu_features_get_time_usec()'s
     * clock; 0 while nothing asks for it. See input_driver_poll(). */
    retro_time_t poll_time_us;
+   /* The run loop's clock reading for the iteration, as input was
+    * collected: what is timed in the collection and the hold that
+    * follows it go by this, not a clock read of their own. */
+   retro_time_t collect_time_us;
    /* The input driver left running across a video driver restart, from
     * the video driver's teardown until its start-up hands it back.
     * input_driver_keep_for_video_restart(). */
@@ -783,8 +823,6 @@ typedef struct
    float overlay_eightway_dpad_slopes[2];
    float overlay_eightway_abxy_slopes[2];
 
-   /* touch pointer indexes from previous poll */
-   int old_touch_index_lut[OVERLAY_MAX_TOUCH];
    /* Bit n: LED n + 1 is lit, for the overlay LED driver. */
    uint32_t overlay_leds_lit;
 #endif
@@ -901,8 +939,13 @@ typedef struct
    uint32_t core_hold_gun[MAX_USERS];
    uint8_t  core_hold_pointer[MAX_USERS];
    bool core_hold_armed;
-   /* tested with core_hold_armed in the core's read */
+   /* the enabler's game buttons are withheld or forced (Tap Delay) */
    bool enabler_tap_active;
+   /* Tap Delay's idle_mask is set */
+   bool enabler_tap_idle;
+   /* Any of the three above: the one byte the core's read tests. Set
+    * with them by input_core_read_gate_set(). */
+   bool core_read_gate;
    /* any of cmd_buttons or cmd_analog is held */
    bool cmd_input;
    /* The same for what the run loop and the menu see - the RetroPad
@@ -995,30 +1038,16 @@ typedef struct
    retro_bits_512_t keyboard_mapping_bits;    /* bool alignment */
    input_game_focus_state_t game_focus_state; /* bool alignment */
 
-   /* Cached sensor values — written once per frame in input_driver_poll()
-    * on the main thread, read by shader backends on the video thread.
-    * Not formally synchronized; relies on single-writer/single-reader
-    * float stores being practically atomic on ARM/x86. Worst case is
-    * a single stale frame of sensor data. */
-   float sensor_gyroscope_cache[3];
-   float sensor_accelerometer_cache[3];
-
-   /* Accelerometer rest position capture state.
-    * Same thread-safety model as the caches above:
-    * written on the main thread, read by shader backends
-    * on the video thread. */
+   /* Accelerometer rest position capture, the main thread's own. */
    float sensor_accelerometer_rest[3];
    float rest_accum[3];
    unsigned rest_sample_count;
    bool rest_capturing;
-   /* Set from the shader backends' pass builders (video thread under
-    * the threaded wrapper) through
-    * input_driver_set_shader_uses_sensors(), read by the poll's
-    * demand check on the main thread: atomic with release/acquire,
-    * not a plain bool. */
-   retro_atomic_int_t shader_uses_sensors;
-   /* The sensor caches below, as the shader backends read them each
-    * frame from the video thread (input_sensor_snap.h). */
+   /* Live shader readers of sensors: GLSL shaders, slang passes.
+    * Counted on the video thread, read by the poll. */
+   retro_atomic_int_t shader_sensor_readers;
+   /* What the poll publishes for the shader backends, filled and read
+    * where it lies (input_sensor_snap.h). */
    input_sensor_snap_t sensor_snap;
    bool frontend_sensors_enabled;
    /* The snapshot shaders read holds noughts and no shader reads
@@ -1034,8 +1063,16 @@ typedef struct
    uint8_t core_sub_sensors;
    /* First-press port assignment, see input_first_press_apply():
     * buttons seen released on a user with no core port, the users to
-    * map at the next frame boundary, and whether any of it is live. */
+    * map (or a change in who shares a player, to announce) at the
+    * next frame boundary, and whether any of it is live. */
    uint32_t first_press_released[MAX_USERS];
+   /* Keys held down in a companion window (the desktop menu), which
+    * the input driver does not see: a bind being captured reads them
+    * with the driver's own. Those let go since the last read go once
+    * read, so that a tap pressed and let go between two reads is
+    * still seen. On the main thread. */
+   uint32_t companion_keys[(RETROK_LAST + 31) / 32];
+   uint32_t companion_keys_up[(RETROK_LAST + 31) / 32];
    uint32_t first_press_pending;
    /* users whose core port a press gave them, not the user */
    uint32_t first_press_assigned;
@@ -1100,6 +1137,18 @@ bool input_driver_set_rumble_gain(
          unsigned gain,
          unsigned input_max_users);
 
+/* A shader reader of sensors comes and goes; from the video thread. */
+void input_driver_shader_sensors_ref(void);
+void input_driver_shader_sensors_unref(void);
+/* *@counted readers, counted by the caller, brought to @n */
+void input_driver_shader_sensors_sync(unsigned *counted, unsigned n);
+
+/* The sensor snapshot for video frame @frame, nine floats at the
+ * INPUT_SENSOR_SNAP_* offsets: the newest at the frame's first borrow,
+ * the same for the rest of it, lent until a borrow for another frame.
+ * One reader: the video thread. */
+const float *input_driver_sensor_snapshot_borrow(uint64_t frame);
+
 /**
  * Sets the sensor state.
  *
@@ -1114,17 +1163,6 @@ bool input_driver_set_rumble_gain(
  *
  * @return true if the sensor state has been successfully set
  **/
-/* Release-stores the shader-demand latch; callable from the shader
- * backends on the video thread. */
-void input_driver_set_shader_uses_sensors(bool uses);
-
-/* Seqlock read of the poll-published sensor snapshot: gyroscope,
- * accelerometer and accelerometer-rest vec3s, coherent as a set.
- * For the shader backends' per-frame uniform uploads on the video
- * thread; converges immediately on the main thread. */
-void input_driver_read_sensor_snapshot(float *gyro3,
-      float *accel3, float *rest3);
-
 bool input_driver_set_sensor(
          unsigned port, bool sensors_enable,
          enum retro_sensor_action action, unsigned rate);
@@ -1209,6 +1247,7 @@ unsigned input_config_get_joypad_index(unsigned port);
 unsigned input_config_get_rumble_gain(void);
 bool input_config_get_nowinkey_enable(void);
 bool input_config_get_keyboard_background(void);
+bool input_config_get_video_windows_enable(void);
 bool input_config_get_winraw_xinput_enable(void);
 bool input_config_get_winraw_player_lights(void);
 bool input_config_get_sdl3_system_keyboard(void);
@@ -1337,6 +1376,10 @@ bool input_driver_game_focus_core_requested(void);
 bool input_driver_overlay_alive(void);
 bool input_driver_overlay_takes_input(void);
 bool input_driver_overlay_active_page(void);
+/* An overlay page is up and drawn: enabled, not hidden for a pen or a
+ * connected controller. */
+bool input_driver_overlay_shown(void);
+bool input_driver_overlay_target_secondary(bool prefer_touch, bool *any_display);
 /* Whatever is down now is held back, control by control, until each is
  * let go: from the core (its buttons, keys, mouse and lightgun buttons
  * and the pointer press) and from what the run loop and the menu see
@@ -1344,6 +1387,9 @@ bool input_driver_overlay_active_page(void);
  * once. For the menu as it opens and closes, a bind or a text entry
  * ends, or the mouse clicks: the press that did it does nothing more. */
 void input_driver_hold_held_input(void);
+/* The same for a text entry ending: the key that ended it may reach
+ * the poll a frame late, and is held back then too. */
+void input_driver_hold_held_input_late(void);
 
 /* The window has changed - fullscreen toggled, the video driver
  * restarted: what is down is not to count again until it has been let
@@ -1390,6 +1436,16 @@ void input_driver_keyboard_line_append(const char *utf8, size_t len);
  * NULL, and where the cursor stands in them. And whether the text box
  * has the focus, and not the on-screen keyboard. */
 const char *input_driver_keyboard_line_view(size_t *cursor);
+
+/* input_driver_keyboard_line_state(): the whole line is selected, and
+ * it holds Hebrew or Arabic, which a menu places its caret in as drawn
+ * rather than as typed */
+#define INPUT_KEYBOARD_LINE_SELECTED 1u
+#define INPUT_KEYBOARD_LINE_RTL      2u
+unsigned input_driver_keyboard_line_state(void);
+
+/* A native keyboard has written the line's buffer itself */
+void input_driver_keyboard_line_changed(void);
 bool input_driver_keyboard_line_selected(void);
 bool input_driver_keyboard_textbox_focus(void);
 void input_driver_keyboard_line_end(void);
@@ -1411,8 +1467,9 @@ void input_driver_set_platform_menu_button(bool held);
  *
  * input_driver_device_state(): a mouse, a pointer or a key; no binds
  * go to the driver.
- * input_driver_bind_capture_state(): the same with the frontend's
- * binds and the pad @joy_idx, as the capture of a bind reads them. */
+ * input_driver_bind_capture_state(): what the capture of a bind reads.
+ * A mouse comes from the pointer frame first; where no frame holds it,
+ * the driver is asked with the frontend's binds and the pad @joy_idx. */
 bool input_driver_has_device_state(void);
 
 /* A device's position in one call, packed with VIDEO_POS_PACK: the X and Y of a mouse
@@ -1425,6 +1482,15 @@ int16_t input_driver_device_state(unsigned port,
       unsigned device, unsigned idx, unsigned id);
 int16_t input_driver_bind_capture_state(unsigned joy_idx, unsigned port,
       unsigned device, unsigned idx, unsigned id);
+/* Every key down, a bit per key in @down, which the caller has cleared
+ * and holds RETROK_LAST bits. */
+void input_driver_bind_capture_keys(unsigned joy_idx, uint32_t *down);
+/* A key pressed or let go in a companion window, which a bind capture
+ * reads with the input driver's own; one let go is read once more.
+ * On the main thread. */
+void input_driver_companion_key(unsigned key, bool down);
+/* Every companion window key let go. */
+void input_driver_companion_keys_clear(void);
 
 /* Port 0's mouse and first touch, read from the driver once per poll,
  * so every reader in a frame sees one state and a wheel notch once. */
@@ -1460,7 +1526,9 @@ enum input_pointer_buttons
    INPUT_POINTER_WHEEL_UP    = (1 << 5),
    INPUT_POINTER_WHEEL_DOWN  = (1 << 6),
    INPUT_POINTER_HWHEEL_UP   = (1 << 7),
-   INPUT_POINTER_HWHEEL_DOWN = (1 << 8)
+   INPUT_POINTER_HWHEEL_DOWN = (1 << 8),
+   /* A complete stationary click between polls, for menu gestures only. */
+   INPUT_POINTER_MENU_CLICK  = (1 << 9)
 };
 
 typedef struct input_pointer_frame
@@ -1499,13 +1567,45 @@ enum input_pointers_flags
    INPUT_POINTERS_GUN_BUTTONS_BOUND = (1 << 6),
    /* ... and one bound to a mouse button reads the one mouse at every
     * port, whatever each port's Mouse Index */
-   INPUT_POINTERS_GUN_BUTTONS_EVERY_PORT = (1 << 7)
+   INPUT_POINTERS_GUN_BUTTONS_EVERY_PORT = (1 << 7),
+   /* A touch is pressed only inside what it is read against: as
+    * RETRO_DEVICE_POINTER or RARCH_DEVICE_POINTER_SECOND the viewport
+    * or its window's screens, as RARCH_DEVICE_POINTER_SCREEN the
+    * screen. Android reports no touch outside them. */
+   INPUT_POINTERS_PRESSED_INSIDE = (1 << 8),
+   /* Touches in a screen's own window are a second list,
+    * RARCH_DEVICE_POINTER_SECOND, in the order published, which the
+    * frontend reads after the main one; RETRO_DEVICE_POINTER,
+    * RARCH_DEVICE_POINTER_SCREEN and the lightgun have the main
+    * window's alone. Android's second display. */
+   INPUT_POINTERS_WINDOWS_SECOND = (1 << 9),
+   /* The driver answers the mouse itself, as RETRO_DEVICE_MOUSE and
+    * RARCH_DEVICE_MOUSE_SCREEN, and the lightgun's X and Y and, aimed
+    * by the mouse (no GUN_AT_TOUCH), its SCREEN_X and SCREEN_Y; the
+    * published mouse is for binds to its buttons. Android: its motion
+    * and wheel go with each read. */
+   INPUT_POINTERS_MOUSE_BY_DRIVER = (1 << 10),
+   /* A touch index is a slot that keeps its place when its finger
+    * lifts: an index with no touch reads 0 and no mouse stands for
+    * one; IS_OFFSCREEN is the touch's place in the viewport, read
+    * either way; the lightgun read at index n has touch n's
+    * IS_OFFSCREEN whatever aims it and, with GUN_AT_TOUCH, its aim.
+    * Android's. */
+   INPUT_POINTERS_TOUCH_SLOTS = (1 << 11),
+   /* A pointer id the frontend does not hold - Android's
+    * RARCH_DEVICE_ID_POINTER_BACK - is the driver's to answer; without
+    * this it reads 0 */
+   INPUT_POINTERS_POINTER_IDS_BY_DRIVER = (1 << 12)
 };
 
 /* From the driver's poll. @count devices, at most MAX_USERS.
  * @flags: enum input_pointers_flags. */
 void input_driver_publish_pointers(const input_pointer_frame_t *frames,
       unsigned count, unsigned flags);
+
+/* The frontend's own MAX_USERS frames: a driver with several mice
+ * writes them at its poll and publishes them, and nothing is copied. */
+input_pointer_frame_t *input_driver_pointers_lend(void);
 
 /* The window a device or a touch is in: 0 the main window, else a
  * screen's own, with the generation it was made with. */
@@ -1525,6 +1625,10 @@ void input_driver_publish_window_pointers(
       const input_pointer_frame_t *frames,
       const input_video_window_t *windows,
       unsigned count, unsigned flags);
+
+/* The frontend's own MAX_USERS device windows, lent as the frames
+ * are: written at the poll and published, nothing is copied. */
+input_video_window_t *input_driver_pointer_windows_lend(void);
 #endif
 
 /* The viewport as of this poll: asked of the video driver the first
@@ -1547,7 +1651,7 @@ bool input_driver_poll_viewport(struct video_viewport *vp);
 unsigned input_driver_pointer_read_as(unsigned i);
 
 /* A driver with a touchscreen, with the mice, in its poll. For each of
- * @count places, at most 16: where the contact is in the window, as
+ * @count places, at most 32: where the contact is in the window, as
  * VIDEO_POS_PACK; a bit in @present if there is a contact there at
  * all; a bit in @down if it is pressed. The three are separate: a
  * contact at 0,0 is a contact, and one that has lifted may keep its
@@ -1558,8 +1662,13 @@ unsigned input_driver_pointer_read_as(unsigned i);
  * radian, 0 upright and positive clockwise. From the driver's poll;
  * none is had again until the next. For the overlay's D-pad and face
  * buttons (input/common/overlay_contact.h). */
+/* @contacts and @angles are read where they are, and stay the driver's:
+ * they must last until its next poll. */
 void input_driver_publish_touch_contacts(const uint32_t *contacts,
       const int16_t *angles, unsigned count);
+/* The frontend's own INPUT_TOUCHES_MAX places: a driver writes them at
+ * its poll and publishes them, and nothing is copied. */
+uint32_t *input_driver_touches_lend(void);
 void input_driver_publish_touches(const uint32_t *pos, unsigned count,
       unsigned present, unsigned down);
 
@@ -1568,6 +1677,22 @@ void input_driver_publish_touches(const uint32_t *pos, unsigned count,
 void input_driver_publish_window_touches(const uint32_t *pos,
       const input_video_window_t *windows, unsigned count,
       unsigned present, unsigned down);
+
+/* The frontend's own INPUT_TOUCHES_MAX touch windows, lent as the
+ * places are. */
+input_video_window_t *input_driver_touch_windows_lend(void);
+
+/* Touch @idx of those published in window @window (not 0) at this
+ * poll: its place over that window's whole client area, as
+ * RARCH_DEVICE_POINTER_SCREEN places one over the main window's, and
+ * whether it is down. False when there is no such touch, or the window
+ * has not shown (video_driver_window_shown()). App thread. */
+bool input_driver_window_touch(unsigned window, unsigned idx,
+      uint32_t *screen_pos, bool *down);
+
+/* Screen window @window is gone: the buttons, motion and touches
+ * published in it are let go until the next poll. App thread. */
+void input_driver_release_window(unsigned window);
 #endif
 
 typedef struct input_pointer_view
@@ -1578,14 +1703,24 @@ typedef struct input_pointer_view
    uint16_t flags;              /* enum input_pointer_view_flags */
 } input_pointer_view_t;
 
+#ifdef HAVE_OVERLAY
+input_overlay_t *input_driver_editor_overlay(const char *path);
+#endif
+bool input_driver_additional_touch(unsigned device, uint32_t *pos, bool *has_pos);
 const input_pointer_view_t *input_driver_pointer_view(void);
+
+/* NULL for an unnamed slot. Otherwise writes the folded buttons and hats
+ * to @held and returns INPUT_PAD_VIEW_AXES signed axes, borrowed from
+ * this poll or written to @scratch. Consume before the next pad read. */
+const int16_t *input_driver_pad_held(unsigned slot, uint32_t *held,
+      int16_t scratch[INPUT_PAD_VIEW_AXES]);
 
 /* A controller as the controller has it, for the capture of a bind:
  * each array that is given is filled - @buttons with whether each is
  * down, @axes with each axis's position, @hats with the directions
  * held OR-ed in. @poll polls the joypad drivers first. */
 void input_driver_capture_pad(unsigned pad, bool poll,
-      bool *buttons, unsigned num_buttons,
+      input_bits_t *buttons, unsigned num_buttons,
       int16_t *axes, unsigned num_axes,
       uint16_t *hats, unsigned num_hats);
 
@@ -1674,7 +1809,10 @@ unsigned input_pointer_capture_reasons(void);
  * shown has a menu button of its own. A thumb resting on two overlay
  * buttons otherwise opens the menu by accident, on an overlay that
  * has a button for that anyway (issue #19472). An overlay with no
- * menu button is left alone: the combination is its only way in. */
+ * menu button is left alone: the combination is its only way in.
+ * input_overlay_menu_combo_only() names those buttons, read in place;
+ * the gate takes them out. */
+uint16_t input_overlay_menu_combo_only(const input_bits_t *bits);
 void input_driver_menu_combo_source_gate(input_bits_t *bits);
 
 /* What kind of window a video driver put up, for the input driver that
@@ -1774,6 +1912,22 @@ void input_pad_connect(unsigned port, input_device_driver_t *driver);
 void input_keyboard_event(bool down, unsigned code, uint32_t character,
       uint16_t mod, unsigned device);
 
+/* Text an IME has committed, for the line being typed, from any thread:
+ * input_keyboard_text_claim() gives room for INPUT_TEXT_SLOT_UNITS
+ * units of UTF-16 (input_text_slots.h), or NULL if there is none just
+ * now; the text is written there and handed over with
+ * input_keyboard_text_commit(), as many units as were written - none
+ * gives the room back. It goes in the line where the keys typed before
+ * it went, in place of any composition shown there. */
+uint16_t *input_keyboard_text_claim(unsigned *slot);
+void input_keyboard_text_commit(unsigned slot, size_t units);
+
+/* A key for the core's keyboard callback, on the frontend's thread,
+ * after the frontend has had it. @replayed is set for a key a replay
+ * gives back; while one plays, only those reach the core. */
+void input_keyboard_event_core(bool down, unsigned code,
+      uint32_t character, uint16_t mod, bool replayed);
+
 /* Keyboard events reported from another thread wait for the poll in a
  * queue (see input_keyboard_event() in input_driver.c); this is how
  * many were dropped because it was full. */
@@ -1866,7 +2020,9 @@ void input_config_set_mouse_display_name(unsigned port, const char *name);
 void input_config_clear_mouse_info(void);
 void input_config_set_mouse_device(unsigned idx, const char *device,
       uint16_t vid, uint16_t pid, bool hidden);
-const char *input_config_get_mouse_device(unsigned idx);
+/* Borrow MAX_INPUT_DEVICES records for a main-thread menu scan.
+ * The driver may replace their contents when the device list changes. */
+const input_mouse_info_t *input_config_get_mouse_info(void);
 /* Whether Mouse Index offers this index. Where the input driver
  * lists its mice, the ones on the desk are offered - not an index
  * with no mouse, and not one the driver says to leave out (a keyboard
@@ -1876,7 +2032,6 @@ const char *input_config_get_mouse_device(unsigned idx);
 bool input_config_mouse_offered(unsigned idx);
 uint16_t input_config_get_mouse_vid(unsigned idx);
 uint16_t input_config_get_mouse_pid(unsigned idx);
-bool input_config_get_mouse_hidden(unsigned idx);
 
 /* The keyboards the input driver can tell apart, for the menu
  * (Information > Input Information). A driver that lists its
@@ -1927,6 +2082,11 @@ void input_config_set_device_joypad_driver(unsigned port, const char *driver);
  * The physical location to set the given port to.
  */
 void input_config_set_device_phys(unsigned port, const char *phys);
+
+/* The identity of the controller in @port (input_pad_tag_ident()) and
+ * its tag (input_pad_tag_text()): 0 and NULL for none. */
+void input_config_set_device_ident(unsigned port, uint32_t ident,
+      const char *tag);
 
 /**
  * Set the vendor ID (vid) for the device in the specified port
@@ -2004,6 +2164,112 @@ bool input_config_sanitize_joypad_indices(void);
 unsigned input_config_shared_ports(uint8_t *leader);
 void input_config_follow_shared_ports(const uint8_t *leader);
 
+/* Whether @s, a device as reservations and Plays As name one, starts
+ * with a hex "vid:pid" and then a space or its end: then @vid, @pid
+ * and, where not NULL, @name (what follows the space) are set. */
+bool input_config_parse_vid_pid(const char *s, unsigned long *vid,
+      unsigned long *pid, const char **name);
+
+/* Plays As: a controller's own player. MAX_USERS entries, each naming
+ * a controller as a reservation does ("vid:pid name") with its player,
+ * 0 for Auto; a connected controller takes the first entry naming it
+ * that no other has taken. Main thread. */
+/* The entry the controller in @slot took, or -1. */
+int input_config_plays_as_entry(unsigned slot);
+/* The controller in @slot's player: 0 Auto, else 1 and up. */
+unsigned input_config_plays_as_player(unsigned slot);
+/* Gives the controller in @slot player @player (0 Auto), taking an
+ * entry for it if it has none. False, with nothing changed, when it
+ * needs one and every entry is taken. */
+bool input_config_plays_as_set(unsigned slot, unsigned player);
+/* Entry @e's controller name, or NULL for a free entry; its player;
+ * whether a connected controller has taken it; and its player set. */
+const char *input_config_plays_as_entry_name(unsigned e);
+unsigned input_config_plays_as_entry_player(unsigned e);
+bool input_config_plays_as_entry_taken(unsigned e);
+void input_config_plays_as_set_entry(unsigned e, unsigned player);
+/* Whether any entry gives a player, within Max Users or past it, or a
+ * headset controller is connected on Auto (player 1). */
+bool input_config_plays_as_active(void);
+/* Whether any entry gives a player within Max Users, or a headset
+ * controller is connected on Auto (player 1). */
+bool input_config_plays_as_any_player(void);
+/* The player of a controller called @name, which has no vid:pid: the
+ * first entry naming it, on Auto 1 for the headset's, else 0. */
+unsigned input_config_plays_as_named(const char *name);
+/* Moves on whenever an entry's controller or player may have: a cache
+ * of input_config_plays_as_named() looks again when it does. */
+unsigned input_config_plays_as_generation(void);
+/* The controller in @slot takes its port: true when it was placed,
+ * false for one the reservations place. Only a connect (@connect)
+ * takes an entry, and one reported again keeps the entry it holds, so
+ * a controller holding one never moves onto an unplugged twin's. */
+bool input_config_plays_as_place(unsigned slot, bool connect);
+/* Max Users has changed: @again gets, for each of the MAX_USERS slots,
+ * whether its controller is placed again - one with no port below Max
+ * Users now, one whose player was above Max Users when controllers
+ * were last placed and is within it now, and the headset's. */
+void input_config_plays_as_max_users_changed(uint8_t *again);
+/* Into @players, by slot, each controller's player as it plays now, 0
+ * for none: taken before a config reload, for
+ * input_config_plays_as_reread(). */
+void input_config_plays_as_players(uint8_t *players);
+/* The entries and the ports were read again: @again gets, for each of
+ * the MAX_USERS slots, whether its controller is placed again - all of
+ * them where the reload read the configured ports over the moves, else
+ * those whose player is not @before's and, where Max Users changed,
+ * those with no port below it and the headset's; none with no player
+ * in effect either side, or while the joypad driver reports them after
+ * a restart. */
+void input_config_plays_as_reread(const uint8_t *before, uint8_t *again);
+/* The controller in @slot is gone. Its entry stays its own for the
+ * session, until a connect takes it. */
+void input_config_plays_as_release(unsigned slot);
+/* The user whose player user @user's controller plays as: the one it
+ * shares, else @user (also with no controller). */
+unsigned input_config_user_player(unsigned user);
+/* Where a controller plays, as the menu's rows show it. */
+enum input_plays_as_where
+{
+   INPUT_PLAYS_AS_GONE = 0,
+   INPUT_PLAYS_AS_NO_PORT,
+   INPUT_PLAYS_AS_ABOVE_MAX_USERS,
+   INPUT_PLAYS_AS_SHARING,
+   INPUT_PLAYS_AS_OWN_PORT
+};
+/* Where the controller in @slot plays: into @player the player it
+ * feeds, into @port the port its binds are on, both from 1, 0 for
+ * none. */
+enum input_plays_as_where input_config_plays_as_where(unsigned slot,
+      unsigned *player, unsigned *port);
+/* The lowest user below Max Users reading @slot, or MAX_USERS. */
+unsigned input_config_slot_user(unsigned slot);
+/* The controller in @slot's own button and axis for hotkey @id,
+ * NO_BTN and AXIS_NONE where it has none; set, taking an entry for it
+ * at its player if it has none (false when none is free); and hotkey
+ * @id taken from every entry. */
+void input_config_plays_as_hotkey(unsigned slot, unsigned id,
+      uint16_t *joykey, uint32_t *joyaxis);
+bool input_config_plays_as_set_hotkey(unsigned slot, unsigned id,
+      uint16_t joykey, uint32_t joyaxis);
+void input_config_plays_as_clear_hotkey(unsigned id);
+/* Hotkey @id's own buttons on the connected controllers that have one,
+ * each as MSG_INPUT_PLAYS_AS_OWN_BIND, into @s; the length written. */
+size_t input_config_plays_as_hotkey_string(unsigned id, char *s,
+      size_t len);
+/* The slots of the controllers that fire the hotkeys (on the hotkey
+ * port's core port), but user 1's own, as bits: a hotkey being bound
+ * listens to these too. */
+uint32_t input_config_hotkey_listen_slots(void);
+/* The user the hotkeys are read on: user 1, or with Hotkeys Follow
+ * Player 1 the first user on core port 1. */
+unsigned input_config_hotkey_user(void);
+/* Whether a pad's press binding hotkey @id is kept as the own bind of
+ * the controller in @slot: it has one for @id already, or it fires
+ * the hotkeys as neither user 1's pad nor the hotkey user's. False for
+ * any id that is not a hotkey. */
+bool input_config_hotkey_bind_own(unsigned slot, unsigned id);
+
 unsigned *input_config_get_device_ptr(unsigned port);
 
 unsigned input_config_get_device(unsigned port);
@@ -2056,6 +2322,25 @@ bool input_config_get_device_autoconfigured(unsigned port);
  */
 unsigned input_config_get_device_name_index(unsigned port);
 
+uint32_t input_config_get_device_ident(unsigned port);
+const char *input_config_get_device_ident_tag(unsigned port);
+
+/* The slots whose input_device_info_t.shown_tag is set, a bit each:
+ * non-zero while two connected controllers show one name. Written only
+ * by input_driver.c as they connect, go and change; a global so that
+ * code run every frame tests it with one load. */
+extern uint32_t input_devices_tagged;
+#define INPUT_DEVICES_SHARE_NAME() (input_devices_tagged != 0)
+
+/* After the name of the controller in @port when another connected one
+ * shows the same name: " [9f2b7e]", its tag; " [9f2b7e #2]" when the
+ * other's tag is the same, in identity order; " (#2)", its place among
+ * those of that name, with no identity - unless @slot_shown, where the
+ * row already numbers the slot and that is what tells them apart. ""
+ * for a name of its own. Returns strlcpy()'s. */
+size_t input_config_get_device_tag(unsigned port, bool slot_shown,
+      char *s, size_t len);
+
 
 /*****************************************************************************/
 
@@ -2089,11 +2374,18 @@ size_t input_config_get_device_name_size(unsigned port);
 
 unsigned input_driver_lightgun_id_convert(unsigned id);
 
-#ifdef HAVE_OPENXR
 /* The ports that read slot @a read slot @b, and the other way round,
  * for this run only: the config file keeps what the user set. */
 void input_driver_exchange_ports(unsigned a, unsigned b);
-#endif
+/* Whether the ports are as runtime moves left them; and, written
+ * directly since (a reserved device's placement), that they still are,
+ * so the config file keeps what the user set. */
+bool input_driver_ports_runtime(void);
+void input_driver_ports_runtime_moved(void);
+/* The menu gave @port another controller over runtime moves: the
+ * config file keeps it, the moves stay runtime, and no driver restart
+ * is owed for it. */
+void input_driver_ports_user_set(unsigned port);
 
 bool input_driver_pointer_is_offscreen(int16_t x, int16_t y);
 
@@ -2114,26 +2406,15 @@ void input_keyboard_line_append(
 void input_keyboard_line_clear(input_driver_state_t *input_st);
 void input_keyboard_line_free(input_driver_state_t *input_st);
 
+#if defined(HAVE_COCOATOUCH) || defined(ANDROID)
+bool input_keyboard_line_init_native(struct input_keyboard_line *line,
+      const char *initial_text);
+#endif
+
 #ifdef ANDROID
-/**
- * android_keyboard_start:
- * @buffer_ptr               : Pointer to the keyboard line buffer.
- * @size_ptr                 : Pointer to the keyboard line size.
- * @ptr_ptr                  : Pointer to the keyboard line cursor.
- * @label                    : Hint shown on the keyboard, or NULL.
- * @cb                       : Line complete callback function.
- * @userdata                 : Userdata passed to the callback.
- *
- * Raises the native Android (IME) keyboard for menu text entry, made to
- * mirror the iOS ios_keyboard_* hooks. Swaps the custom on-screen keyboard
- * for the system soft keyboard, enabling paste and password managers.
- * Implemented in input/drivers/android_input.c.
- *
- * Returns: true if the keyboard was shown.
- **/
-bool android_keyboard_start(char **buffer_ptr, size_t *size_ptr,
-      size_t *ptr_ptr, const char *label,
-      input_keyboard_line_complete_t cb, void *userdata);
+/* Raise the system IME for a newly opened line if available. */
+bool android_keyboard_start(struct input_keyboard_line *line,
+      const char *label, const char *initial_text);
 bool android_keyboard_active(void);
 void android_keyboard_end(void);
 #endif
@@ -2179,13 +2460,15 @@ void input_game_focus_free(void);
  * @param buf        A string which will be overwritten with the returned value
  * @param bind       A binding to convert to a string
  * @param auto_bind  A default binding which will be used after `bind`. Can be NULL.
+ * @param show_auto  Whether a binding taken from `auto_bind` is tagged "(Auto)".
  * @param size       The maximum length that will be written to `buf`
  */
 size_t input_config_get_bind_string(void *settings_data,
       char *s, const struct retro_keybind *bind,
       const struct retro_keybind *auto_bind,
       const struct input_bind_label *label,
-      const struct input_bind_label *auto_label, size_t len);
+      const struct input_bind_label *auto_label, bool show_auto,
+      size_t len);
 
 size_t input_config_get_bind_string_joyaxis(
       bool input_descriptor_label_show,
@@ -2199,10 +2482,21 @@ size_t input_config_get_bind_string_joykey(
       const struct retro_keybind *bind,
       const struct input_bind_label *label, size_t len);
 
+/* A bind's button and axis as the config file has them: "8", "h0up";
+ * "+1", "-2"; "nul" for none. Read into @joykey or @joyaxis (false,
+ * nothing changed, for an "h" with no hat number or direction, or an
+ * axis with no sign, or a sign alone), or written into @s. */
+bool input_config_parse_joykey(const char *s, uint16_t *joykey);
+bool input_config_parse_joyaxis(const char *s, uint32_t *joyaxis);
+void input_config_format_joykey(char *s, size_t len, uint16_t joykey);
+void input_config_format_joyaxis(char *s, size_t len, uint32_t joyaxis);
+
 bool input_key_pressed(int key, bool keyboard_pressed);
 
 bool input_set_rumble_state(unsigned port,
       enum retro_rumble_effect effect, uint16_t strength);
+/* By instance slot (core_instance.h); slot 0's is the function itself. */
+extern const retro_set_rumble_state_t input_set_rumble_state_slot[];
 
 /* The device registry (input_registry.h): which controllers there are
  * and which have been here before. It mirrors what the joypad drivers
@@ -2249,6 +2543,9 @@ bool input_set_sensor_state(unsigned port,
 bool input_core_set_sensor_state(unsigned port,
       enum retro_sensor_action action, unsigned rate);
 float input_core_get_sensor_state(unsigned port, unsigned id);
+/* By instance slot (core_instance.h); slot 0's is the function itself. */
+extern const retro_set_sensor_state_t input_core_set_sensor_state_slot[];
+extern const retro_sensor_get_input_t input_core_get_sensor_state_slot[];
 
 void *input_driver_init_wrap(input_driver_t *input, const char *name);
 
@@ -2286,6 +2583,7 @@ void input_driver_refresh_command(input_driver_state_t *input_st,
 
 #ifdef HAVE_OVERLAY
 void input_overlay_unload(void);
+void input_overlay_reload_preset(void);
 
 void input_overlay_init(void);
 
@@ -2302,7 +2600,7 @@ void bsv_movie_set_end(void);
 bsv_movie_t *input_driver_netplay_bsv_recording(void);
 void input_driver_netplay_bsv_stop(const char *reason, bool checkpoint_failed);
 bool input_driver_netplay_bsv_take_checkpoint(void);
-bool input_driver_netplay_bsv_next_frame(const void *state, size_t size,
+bool input_driver_netplay_bsv_next_frame(uint8_t **state, size_t *size,
       bool forced);
 bool input_driver_bsv_stop_recording(void);
 #endif
@@ -2354,6 +2652,7 @@ bool replay_set_serialized_data(input_driver_state_t *input_st,
  * Input polling callback function.
  **/
 void input_driver_poll(void);
+void input_hold_frame_advance(hold_buttons_t *hold);
 
 /**
  * input_state_wrapper:
@@ -2402,6 +2701,9 @@ extern input_driver_t input_sdl2;
 extern input_driver_t input_sdl3;
 extern input_driver_t input_sdl_dingux;
 extern input_driver_t input_dinput;
+#if defined(HAVE_DINPUT) && defined(HAVE_THREADS) && !defined(_XBOX)
+void dinput_warmup(void *unused);
+#endif
 extern input_driver_t input_win32;
 extern input_driver_t input_x;
 extern input_driver_t input_ps4;
@@ -2485,6 +2787,10 @@ void input_binds_kept_invalidate(void);
 /* Entries: a hotkey or a command reached by buttons of the RetroPad
  * and a key held together, read from the configuration's input_combo_N
  * (see input_driver.c). Up to sixteen. */
+#define INPUT_ENTRY_ROWS 16
+/* Configuration names in menu order, combinations first, then macros. */
+extern const char input_entry_keys[2][INPUT_ENTRY_ROWS][sizeof("input_combo_16")];
+
 void input_entries_clear(void);
 unsigned input_entries_count(void);
 bool input_entry_add(unsigned number, const char *spec);
@@ -2517,6 +2823,41 @@ bool input_entry_set_depth(unsigned number, unsigned percent);
 size_t input_entry_spec(unsigned number, char *s, size_t len);
 /* The entries and macros written into a configuration to be saved. */
 void input_entries_write(void *conf);
+
+/* input_plays_as_device_N, input_plays_as_player_N and the entries'
+ * own hotkeys, input_plays_as_<hotkey>_btn_N and _axis_N, N from 1:
+ * the file's entries in place of the ones there are, and the ones
+ * there are written, keys an entry has no value for taken out. */
+void input_plays_as_read(void *conf);
+void input_plays_as_write(void *conf);
+/* A later file's entries over the ones there are, by controller, not
+ * by number: the file gives a controller it names all its entries, in
+ * its order, an Auto one with no hotkeys of its own taking it back to
+ * Auto; one it does not name keeps its own. */
+void input_plays_as_merge(void *conf);
+/* After the reload of the config and its overrides: a controller keeps
+ * or takes an entry it did not hold before the reload only where the
+ * reload added it for its model, so never an unplugged twin's. */
+void input_plays_as_hand_out(void);
+/* A copy of the entries and the claims on them, put back after a load
+ * made only to compare against, as the binds' copy is. NULL if there
+ * is no memory for it. */
+typedef struct input_plays_as_copy input_plays_as_copy_t;
+input_plays_as_copy_t *input_plays_as_copy_new(void);
+void input_plays_as_copy_restore(const input_plays_as_copy_t *copy);
+void input_plays_as_copy_free(input_plays_as_copy_t *copy);
+/* Into the override @conf, against the entries there are (the main
+ * config's, between the load made to compare against and the
+ * restore): all of each controller's entries in @copy where they
+ * differ, and Auto for one with entries there and none in @copy. */
+void input_plays_as_write_changed(void *conf,
+      const input_plays_as_copy_t *copy);
+
+/* The Plays As entries laid out as input_plays_as_write() writes them:
+ * each model's in start order at its own entries' places, with an Auto
+ * entry for an Auto pad ahead of another of its model. Called once the
+ * main configuration is saved, so reading it again gives each its own. */
+void input_plays_as_lay_out(void);
 
 /* Macros: buttons of the RetroPad pressed for a user a step at a time,
  * a step lasting a number of the core's frames; read from the
@@ -2582,6 +2923,10 @@ enum msg_hash_enums input_config_bind_label(unsigned id);
 void input_config_bind_from_def(struct retro_keybind *bind,
       const struct retro_keybind_def *def);
 
+/* Writable row access, profile resets and label edits for this user
+ * and physical pad. Pass MAX_USERS for a keyboard without a profile. */
+unsigned input_config_bind_edits(unsigned user, unsigned pad);
+
 /* A bind to be written, now: counted as a change, and the row it is
  * in becomes the user's or the port's own if it was a shared one (see
  * input_config_binds in input_driver.c). Never NULL. Write through
@@ -2620,6 +2965,10 @@ const struct input_bind_label *input_config_bind_names(
       unsigned user, unsigned id);
 const struct input_bind_label *input_autoconf_bind_names(
       unsigned port, unsigned id);
+/* The profile's borrowed name for the physical button or signed axis,
+ * including controls outside the RetroPad's sixteen. */
+const char *input_autoconf_physical_label(unsigned port,
+      const struct retro_keybind *bind);
 /* A bind is given names. Each name @got has - a string from malloc() -
  * replaces the bind's and belongs to the input from here; a name it
  * has not leaves the bind's as it was. @got is left empty. */

@@ -34,7 +34,8 @@
 #include <boolean.h>
 #include <file/config_file.h>
 #include <file/file_path.h>
-#include <lists/file_list.h>
+#include <formats/image.h>
+#include "../../../menu/menu_rows.h"
 #include <time/rtime.h>
 #include <queues/task_queue.h>
 #include <string/stdstring.h>
@@ -85,7 +86,7 @@ static void pump(unsigned n)
    }
 }
 
-static file_list_t *selection_buf(void)
+static menu_rows_t *selection_buf(void)
 {
    struct menu_state *menu_st = menu_state_get_ptr();
    menu_list_t *menu_list     = menu_st->entries.list;
@@ -113,7 +114,7 @@ static void unlink_in(const char *base, const char *name)
 static bool listed(const char *name)
 {
    size_t i;
-   file_list_t *buf = selection_buf();
+   menu_rows_t *buf = selection_buf();
    for (i = 0; buf && i < buf->size; i++)
       if (buf->list[i].path && string_is_equal(buf->list[i].path, name))
          return true;
@@ -123,7 +124,7 @@ static bool listed(const char *name)
 static bool listed_label(const char *label)
 {
    size_t i;
-   file_list_t *buf = selection_buf();
+   menu_rows_t *buf = selection_buf();
    for (i = 0; buf && i < buf->size; i++)
       if (buf->list[i].label && string_is_equal(buf->list[i].label, label))
          return true;
@@ -188,7 +189,10 @@ static bool write_fixture(const char *core_ext)
    }
    return touch(dir_content, "picture.png")
        && touch(dir_content, "movie.webm")
-       && touch(dir_content, "movie.mp4");
+       && touch(dir_content, "movie.mp4")
+       && touch(dir_content, "movie.mov")
+       && touch(dir_content, "movie_upper.MOV")
+       && touch(dir_content, "movie.m4v");
 }
 
 static void remove_fixture(const char *core_ext)
@@ -216,6 +220,9 @@ static void remove_fixture(const char *core_ext)
    unlink_in(dir_content, "picture.png");
    unlink_in(dir_content, "movie.webm");
    unlink_in(dir_content, "movie.mp4");
+   unlink_in(dir_content, "movie.mov");
+   unlink_in(dir_content, "movie_upper.MOV");
+   unlink_in(dir_content, "movie.m4v");
    path_rmdir(dir_cores);
    path_rmdir(dir_info);
    path_rmdir(dir_content);
@@ -227,8 +234,8 @@ static bool open_list(const char *label, enum msg_hash_enums enum_idx,
 {
    menu_displaylist_info_t info;
    struct menu_state *menu_st = menu_state_get_ptr();
-   file_list_t *buf           = selection_buf();
-   file_list_t *menu_stack    = MENU_LIST_GET(menu_st->entries.list, 0);
+   menu_rows_t *buf           = selection_buf();
+   menu_rows_t *menu_stack    = MENU_LIST_GET(menu_st->entries.list, 0);
 
    if (!buf || !menu_stack)
       return false;
@@ -264,7 +271,7 @@ static void act_on(size_t i, enum menu_action action)
 /* OK on the first entry whose label (or path) is s */
 static bool ok_on(const char *s, bool by_label)
 {
-   file_list_t *buf = selection_buf();
+   menu_rows_t *buf = selection_buf();
    size_t i;
 
    for (i = 0; buf && i < buf->size; i++)
@@ -282,7 +289,7 @@ static bool ok_on(const char *s, bool by_label)
 /* Back from the current list, once it lists entries */
 static bool back(void)
 {
-   file_list_t *buf = selection_buf();
+   menu_rows_t *buf = selection_buf();
    if (!buf || !buf->size)
       return false;
    act_on(0, MENU_ACTION_CANCEL);
@@ -352,7 +359,7 @@ static bool open_content_location(void)
 /* The current list's selected entry is s */
 static bool selected_is(const char *s)
 {
-   file_list_t *buf = selection_buf();
+   menu_rows_t *buf = selection_buf();
    size_t i         = menu_state_get_ptr()->selection_ptr;
    return buf && i < buf->size && string_is_equal(buf->list[i].path, s);
 }
@@ -662,7 +669,7 @@ static void nfs_root_set(const char *server, const char *export_p,
 static bool nfs_title_is(const char *path, const char *want)
 {
    char s[PATH_MAX_LENGTH];
-   return menu_displaylist_nfs_title_path(s, sizeof(s), path)
+   return menu_displaylist_nfs_title_path(s, sizeof(s), path) == strlen(want)
        && string_is_equal(s, want);
 }
 
@@ -716,6 +723,10 @@ static void nfs_root_lanes(void)
    CHECK(!menu_displaylist_nfs_title_path(root, sizeof(root),
             "smb://127.0.0.1/x"),
          "an SMB title gains the NFS export");
+   CHECK(   menu_displaylist_nfs_title_path(root, 28,
+               "nfs://127.0.0.1/games") == 27
+         && string_is_equal(root, "nfs://127.0.0.1/srv/roms/ga"),
+         "a truncated NFS title reports the wrong displayed length");
    CHECK(!menu_displaylist_nfs_title_path(small, sizeof(small),
             "nfs://127.0.0.1/games"),
          "a title too long for its buffer is written cut");
@@ -849,6 +860,17 @@ int main(int argc, char *argv[])
 #endif
 #ifdef HAVE_RMP4
    CHECK(listed("movie.mp4"), "an MP4 movie is not listed");
+   CHECK(listed("movie.mov"), "a MOV movie is not listed");
+   CHECK(listed("movie_upper.MOV"), "an uppercase MOV movie is not listed");
+   CHECK(listed("movie.m4v"), "an M4V movie is not listed");
+   CHECK(image_texture_get_type("movie.mov") == IMAGE_TYPE_MP4,
+         "MOV does not use the internal MP4 movie path");
+   CHECK(image_texture_get_type("movie.MOV") == IMAGE_TYPE_MP4,
+         "uppercase MOV does not use the internal MP4 movie path");
+   CHECK(image_texture_get_type("movie.MoV") == IMAGE_TYPE_MP4,
+         "mixed-case MOV does not use the internal MP4 movie path");
+   CHECK(image_texture_get_type("movie.movie") != IMAGE_TYPE_MP4,
+         "a longer extension is mistaken for MOV");
 #endif
 
    content_location_lanes();

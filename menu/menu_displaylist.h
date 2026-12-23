@@ -21,13 +21,18 @@
 #include <boolean.h>
 #include <retro_miscellaneous.h>
 #include <retro_common_api.h>
-#include <lists/file_list.h>
+#include "menu_rows.h"
+#include "../playlist.h"
 
 #include "../configuration.h"
 #include "../msg_hash.h"
 #include "../setting_list.h"
 
-#define MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, label, parse_type, add_empty_entry) menu_displaylist_parse_settings_enum(list, parse_type, add_empty_entry, menu_setting_find_enum(label), label, true, settings->bools.menu_show_advanced_settings)
+#define MENU_DISPLAYLIST_PARSE_SETTINGS_ENUM(list, label, parse_type, add_empty_entry) \
+   menu_displaylist_parse_settings_enum(list, \
+         (enum menu_displaylist_parse_type)(parse_type), add_empty_entry, \
+         menu_setting_find_enum((enum msg_hash_enums)(label)), \
+         (enum msg_hash_enums)(label), true, settings->bools.menu_show_advanced_settings)
 
 #define MENU_DISPLAYLIST_PARSE_SETTINGS(list, label, parse_type, add_empty_entry, entry_type) menu_displaylist_parse_settings_enum(list, parse_type, add_empty_entry, menu_setting_find(label), entry_type, false, settings->bools.menu_show_advanced_settings)
 
@@ -75,6 +80,11 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_DROPDOWN_LIST_PLAYLIST_RIGHT_THUMBNAIL_MODE,
    DISPLAYLIST_DROPDOWN_LIST_PLAYLIST_LEFT_THUMBNAIL_MODE,
    DISPLAYLIST_DROPDOWN_LIST_PLAYLIST_SORT_MODE,
+   DISPLAYLIST_PLAYLIST_VIEW_FOLDER,
+   DISPLAYLIST_PLAYLIST_VIEW_OPTIONS,
+   DISPLAYLIST_PLAYLIST_VIEW_SORT,
+   DISPLAYLIST_PLAYLIST_VIEW_GROUP,
+
    DISPLAYLIST_DROPDOWN_LIST_SCAN_METHOD,
    DISPLAYLIST_DROPDOWN_LIST_SCAN_USE_DB,
    DISPLAYLIST_DROPDOWN_LIST_SCAN_DB_SELECT,
@@ -86,6 +96,8 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_DROPDOWN_LIST_INPUT_DESCRIPTION,
    DISPLAYLIST_DROPDOWN_LIST_INPUT_DESCRIPTION_KBD,
    DISPLAYLIST_DROPDOWN_LIST_INPUT_SELECT_RESERVED_DEVICE,
+   DISPLAYLIST_DROPDOWN_LIST_INPUT_PLAYS_AS,
+   DISPLAYLIST_DROPDOWN_LIST_INPUT_PLAYS_AS_ADD,
 #ifdef ANDROID
    DISPLAYLIST_DROPDOWN_LIST_INPUT_SELECT_PHYSICAL_KEYBOARD,
 #endif
@@ -158,11 +170,14 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_AUDIO_FILTERS,
    DISPLAYLIST_VIDEO_FILTERS,
    DISPLAYLIST_CHEAT_FILES,
+   DISPLAYLIST_CHEAT_FILE_LOAD_LIST,
+   DISPLAYLIST_CHEAT_FILE_LOAD_APPEND_LIST,
    DISPLAYLIST_REMAP_FILE_MANAGER,
    DISPLAYLIST_REMAP_FILES,
    DISPLAYLIST_RECORD_CONFIG_FILES,
    DISPLAYLIST_STREAM_CONFIG_FILES,
    DISPLAYLIST_RGUI_THEME_PRESETS,
+   DISPLAYLIST_VULKAN_DRIVERS,
    DISPLAYLIST_CONFIG_FILES,
    DISPLAYLIST_IMAGES,
    DISPLAYLIST_FONTS,
@@ -182,17 +197,26 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_ACHIEVEMENT_SUBMENU_LIST,
    DISPLAYLIST_ACHIEVEMENT_LIST,
    DISPLAYLIST_USER_BINDS_LIST,
+   DISPLAYLIST_INPUT_PORT_CONTROLLERS_LIST,
    DISPLAYLIST_ACCOUNTS_LIST,
    DISPLAYLIST_SUBSYSTEM_SETTINGS_LIST,
+   DISPLAYLIST_SESSION_SETUP,
+   DISPLAYLIST_SESSION_CORE_LIST,
    DISPLAYLIST_MIXER_STREAM_SETTINGS_LIST,
    DISPLAYLIST_DRIVER_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_FULLSCREEN_MODE_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_WINDOWED_MODE_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_SYNCHRONIZATION_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_OUTPUT_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_THREADING_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_SCALING_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_HDR_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_STEREO_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_GAME_SCREENS_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_HEADSET_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_SCREEN_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_HDR_DISPLAY_SETTINGS_LIST,
+   DISPLAYLIST_VIDEO_SCREEN_SHADER_LIST,
    DISPLAYLIST_VIDEO_DLSS_NR_SETTINGS_LIST,
    DISPLAYLIST_CRT_SWITCHRES_SETTINGS_LIST,
    DISPLAYLIST_VIDEO_SETTINGS_LIST,
@@ -207,6 +231,7 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_CHEAT_SEARCH_SETTINGS_LIST,
    DISPLAYLIST_AUDIO_SETTINGS_LIST,
    DISPLAYLIST_AUDIO_OUTPUT_SETTINGS_LIST,
+   DISPLAYLIST_AUDIO_THREADING_SETTINGS_LIST,
 #ifdef HAVE_MICROPHONE
    DISPLAYLIST_MICROPHONE_SETTINGS_LIST,
 #endif
@@ -214,6 +239,8 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_AUDIO_MIXER_SETTINGS_LIST,
    DISPLAYLIST_CORE_SETTINGS_LIST,
    DISPLAYLIST_INPUT_SETTINGS_LIST,
+   DISPLAYLIST_INPUT_CONTROLLERS_LIST,
+   DISPLAYLIST_INPUT_HEADSET_CONTROLS_LIST,
    DISPLAYLIST_INPUT_TURBO_FIRE_SETTINGS_LIST,
    DISPLAYLIST_INPUT_HAPTIC_FEEDBACK_SETTINGS_LIST,
    DISPLAYLIST_INPUT_SENSOR_SETTINGS_LIST,
@@ -227,6 +254,7 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_ONSCREEN_OVERLAY_SETTINGS_LIST,
    DISPLAYLIST_OSK_OVERLAY_SETTINGS_LIST,
    DISPLAYLIST_OVERLAY_LIGHTGUN_SETTINGS_LIST,
+   DISPLAYLIST_OVERLAY_EDITOR_LIST,
    DISPLAYLIST_OVERLAY_MOUSE_SETTINGS_LIST,
 #endif
    DISPLAYLIST_AI_SERVICE_SETTINGS_LIST,
@@ -271,6 +299,7 @@ enum menu_displaylist_ctl_state
    DISPLAYLIST_DIRECTORY_SETTINGS_LIST,
    DISPLAYLIST_PRIVACY_SETTINGS_LIST,
    DISPLAYLIST_MIDI_SETTINGS_LIST,
+   DISPLAYLIST_CAMERA_SETTINGS_LIST,
    DISPLAYLIST_RECORDING_SETTINGS_LIST,
    DISPLAYLIST_PLAYLIST_SETTINGS_LIST,
    DISPLAYLIST_PLAYLIST_MANAGER_LIST,
@@ -340,6 +369,7 @@ enum filebrowser_enums
    FILEBROWSER_MANUAL_SCAN_DIR,
    FILEBROWSER_SELECT_FILE,
    FILEBROWSER_SELECT_FILE_SUBSYSTEM,
+   FILEBROWSER_SELECT_FILE_SESSION,
    FILEBROWSER_SELECT_OVERLAY,
    FILEBROWSER_SELECT_IMAGE,
    FILEBROWSER_SELECT_VIDEO_FONT,
@@ -367,11 +397,9 @@ enum menu_dl_flags
 typedef struct menu_displaylist_info
 {
    char *path;
-   char *path_b;
-   char *path_c;
    char *exts;
    char *label;
-   file_list_t *list;
+   menu_rows_t *list;
    rarch_setting_t *setting;
 
    size_t directory_ptr;
@@ -383,6 +411,13 @@ typedef struct menu_displaylist_info
    enum msg_hash_enums enum_idx;
 } menu_displaylist_info_t;
 
+#if defined(HAVE_XMB) || defined(HAVE_OZONE)
+void menu_displaylist_horizontal_playlists(menu_rows_t *list,
+      settings_t *settings, void (*prepare)(void *), void *data);
+void menu_displaylist_set_playlist_name(menu_rows_t *list,
+      size_t index, bool truncate, bool utf8);
+#endif
+
 bool menu_displaylist_process(menu_displaylist_info_t *info);
 
 void menu_displaylist_info_free(menu_displaylist_info_t *info);
@@ -392,7 +427,7 @@ void menu_displaylist_validation_dump(rarch_setting_t *list_settings);
 #endif
 
 unsigned menu_displaylist_build_list(
-      file_list_t *list,
+      menu_rows_t *list,
       settings_t *settings,
       enum menu_displaylist_ctl_state type,
       bool include_everything);
@@ -409,12 +444,53 @@ bool menu_displaylist_bluetooth_scan(void);
 #endif
 
 #if defined(HAVE_LIBRETRODB)
-unsigned menu_displaylist_explore(file_list_t *list, settings_t *settings);
+unsigned menu_displaylist_explore(menu_rows_t *list, settings_t *settings);
 #endif
-unsigned menu_displaylist_contentless_cores(file_list_t *list,
+
+unsigned menu_displaylist_parse_online_updater(menu_rows_t *list,
+      settings_t *settings);
+
+bool menu_displaylist_online_updater_shown(settings_t *settings);
+
+/* The Manage Remap Files list for the loaded core: the active file,
+ * load, the saves and removals that apply, reset and update. */
+unsigned menu_displaylist_parse_remap_file_manager_list(menu_rows_t *list,
+      bool remap_save_on_exit);
+/* The Manage Core Options list: the options file in use, creating or
+ * removing the game and folder files, flush and reset. */
+unsigned menu_displaylist_parse_core_option_override_list(menu_rows_t *list,
+      bool show_core_options_flush);
+unsigned menu_displaylist_contentless_cores(menu_rows_t *list,
       enum menu_contentless_cores_display_type core_display_type);
 
 enum filebrowser_enums filebrowser_get_type(void);
+
+/* Main-thread row construction for large folders, while the initial
+ * view stays usable.  A folder over twice ROW_BATCH builds in steps;
+ * each frame's step runs to its time budget, at most ROW_FRAME_MAX
+ * rows (the bound where the clock is coarse). */
+#define MENU_FILEBROWSER_ROW_BATCH 512
+#define MENU_FILEBROWSER_ROW_FRAME_MAX 8192
+#define MENU_STAGED_ROW_FRAME_MAX 2048
+#define MENU_FILEBROWSER_CACHE_WINDOW 256
+#define MENU_FILEBROWSER_CACHE_FOLDERS 4
+void menu_displaylist_filebrowser_poll(void);
+/* The same for a large playlist or database query in the live menu. */
+void menu_displaylist_staged_poll(void);
+size_t menu_displaylist_playlist_view_sort_mode(menu_rows_t *list,
+      size_t selection, enum playlist_view_sort_mode mode);
+size_t menu_displaylist_playlist_view_sort(menu_rows_t *list,
+      size_t selection, bool by_title);
+bool menu_displaylist_playlist_view_title_order(void);
+void menu_displaylist_playlist_view_set_title_order(bool enable);
+bool menu_displaylist_staged_pending(void);
+void menu_displaylist_staged_deinit(void);
+bool menu_displaylist_filebrowser_busy(void);
+bool menu_displaylist_filebrowser_pending(void);
+void menu_displaylist_filebrowser_cancel(void);
+void menu_displaylist_filebrowser_deinit(void);
+/* Called after the driver releases row nodes, before row strings are freed. */
+void menu_displaylist_filebrowser_capture(menu_rows_t *list);
 
 #ifdef HAVE_SMBCLIENT
 /* Writes smb://<server>[/<share>][/<subdir>] into 's', returning false when
@@ -424,9 +500,8 @@ bool menu_displaylist_build_smb_root(char *s, size_t len);
 #ifdef HAVE_NFSCLIENT
 bool menu_displaylist_build_nfs_root(char *s, size_t len);
 /* Writes 'path' for a title with the configured export after the server,
- * returning false when 'path' is not under the configured server or no
- * export is set. */
-bool menu_displaylist_nfs_title_path(char *s, size_t len, const char *path);
+ * returning bytes written or zero when the caller should use 'path'. */
+size_t menu_displaylist_nfs_title_path(char *s, size_t len, const char *path);
 #endif
 #if defined(HAVE_NFSCLIENT) || defined(HAVE_SMBCLIENT)
 /* True when 'path' is the configured NFS or SMB root without the subdir;
@@ -438,8 +513,29 @@ void filebrowser_clear_type(void);
 
 void filebrowser_set_type(enum filebrowser_enums type);
 
+void menu_session_setup_clear_roms(void);
+void menu_session_setup_set_core(const char *core_path, const char *core_name);
+void menu_session_setup_clear_core(void);
+void menu_session_setup_deinit(void);
+uintptr_t menu_session_setup_get_revision(void);
+const char *menu_session_setup_get_core_path(void);
+const char *menu_session_setup_get_core_name(void);
+bool menu_session_setup_core_check_pending(void);
+const char *menu_session_setup_supported_exts(void);
+void menu_session_setup_set_active_slot(unsigned slot);
+unsigned menu_session_setup_get_active_slot(void);
+bool menu_session_setup_set_rom(unsigned slot, const char *path);
+const char *menu_session_setup_get_rom(unsigned slot);
+void menu_session_setup_clear_rom(unsigned slot);
+unsigned menu_session_setup_count(void);
+unsigned menu_session_setup_pack_roms(const char **out_roms, unsigned max_roms);
+const char *menu_session_setup_browse_dir(unsigned slot, char *dir_buf, size_t len);
+void menu_session_setup_seed_from_running_core(void);
+bool menu_session_setup_seed_from_playlist(const char *content_path, const char *core_path);
+const char *menu_session_setup_rom_basename(const char *rom_path);
+
 int menu_displaylist_parse_settings_enum(
-      file_list_t *info_list,
+      menu_rows_t *info_list,
       enum menu_displaylist_parse_type parse_type,
       bool add_empty_entry,
       rarch_setting_t *setting,

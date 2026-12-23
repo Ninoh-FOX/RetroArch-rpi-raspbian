@@ -20,12 +20,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <array/array_storage.h>
 #include <file/file_path.h>
 #include <retro_dirent.h>
 #include <string/stdstring.h>
-#include <lists/string_list.h>
 #include <net/net_http.h>
-#include <array/rbuf.h>
 #include <retro_miscellaneous.h>
 
 #include <compat/strl.h>
@@ -40,17 +39,21 @@
  * installed-only parse makes instead of a stat per listing line */
 typedef struct
 {
-   char *name;
+   union
+   {
+      size_t offset; /* Distance from the end while storage can move. */
+      const char *name;
+   } file;
    int64_t size;
-   int64_t mtime;
-   bool metadata;
+   int64_t mtime; /* Zero when the CRC cache cannot be used. */
 } core_updater_installed_t;
 
 struct core_updater_list
 {
    core_updater_list_entry_t *entries;
-   /* Incremental buildbot parse: a NUL-terminated copy of the
-    * listing and the offset of the next line to parse */
+   struct retro_array_size entries_size;
+   /* The consumed prefix holds one filename hash byte per entry
+    * until the incremental buildbot parse finishes. */
    char *parse_buf;
    /* The libretro directory, walked once per installed-only
     * parse and sorted by name */
@@ -65,10 +68,10 @@ struct core_updater_list
 /* Internal parse_flags bit, above the public
  * core_updater_list_parse_flags: a listing line parsed */
 #define CORE_UPDATER_LIST_PARSE_WELL_FORMED (1u << 31)
-/* Internal parse_flags bit: the libretro directory has been walked
- * (core_list->installed is the result; NULL with this bit set means
- * the walk failed and lines fall back to a stat each) */
+/* A walk is attempted once. Only a complete index, including an
+ * empty one, can replace the per-file stat checks. */
 #define CORE_UPDATER_LIST_PARSE_WALKED      (1u << 30)
+#define CORE_UPDATER_LIST_PARSE_INDEXED     (1u << 29)
 
 /* Cached ('global') core updater list */
 static core_updater_list_t *core_list_cached = NULL;
@@ -84,34 +87,20 @@ static void core_updater_list_free_entry(core_updater_list_entry_t *entry)
    if (!entry)
       return;
 
+   /* A missing display name borrows the filename in the path block. */
+   if (entry->display_name != entry->remote_filename)
+      free(entry->display_name);
+   entry->display_name = NULL;
+
+   /* The four paths share one allocation, remote_filename's
+    * (core_updater_list_set_paths) */
    if (entry->remote_filename)
    {
       free(entry->remote_filename);
-      entry->remote_filename = NULL;
-   }
-
-   if (entry->remote_core_path)
-   {
-      free(entry->remote_core_path);
+      entry->remote_filename  = NULL;
       entry->remote_core_path = NULL;
-   }
-
-   if (entry->local_core_path)
-   {
-      free(entry->local_core_path);
-      entry->local_core_path = NULL;
-   }
-
-   if (entry->local_info_path)
-   {
-      free(entry->local_info_path);
-      entry->local_info_path = NULL;
-   }
-
-   if (entry->display_name)
-   {
-      free(entry->display_name);
-      entry->display_name = NULL;
+      entry->local_core_path  = NULL;
+      entry->local_info_path  = NULL;
    }
 
    if (entry->description)
@@ -120,10 +109,23 @@ static void core_updater_list_free_entry(core_updater_list_entry_t *entry)
       entry->description = NULL;
    }
 
-   if (entry->licenses_list)
+   if (entry->system_name)
    {
-      string_list_free(entry->licenses_list);
-      entry->licenses_list = NULL;
+      free(entry->system_name);
+      entry->system_name = NULL;
+   }
+
+   if (entry->licenses)
+   {
+      free(entry->licenses);
+      entry->licenses = NULL;
+   }
+
+   if (entry->supported_extensions)
+   {
+      free(entry->supported_extensions);
+      entry->supported_extensions = NULL;
+      entry->supported_extensions_len = 0;
    }
 }
 
@@ -134,7 +136,7 @@ core_updater_list_t *core_updater_list_init(void)
 {
    /* Create core updater list */
    core_updater_list_t *core_list = (core_updater_list_t*)
-         malloc(sizeof(*core_list));
+         calloc(1, sizeof(*core_list));
 
    if (!core_list)
       return NULL;
@@ -154,12 +156,15 @@ core_updater_list_t *core_updater_list_init(void)
 
 /* Filenames compare without regard to ASCII case, as the
  * case-insensitive filesystems most cores live on do; the walk is
- * only a filter, and the scan still checks the exact path. */
-static int core_updater_list_name_cmp(const char *a, const char *b)
+ * only a filter, and the scan still checks the exact path.  @a is
+ * its first @a_len bytes, so a listing's file name is looked up in
+ * place with its archive extension left off, rather than copied. */
+static int core_updater_list_name_cmp(const char *a, size_t a_len,
+      const char *b)
 {
-   for (;; a++, b++)
+   for (;; a++, b++, a_len--)
    {
-      int ca = (unsigned char)*a;
+      int ca = a_len ? (unsigned char)*a : 0;
       int cb = (unsigned char)*b;
       if (ca >= 'A' && ca <= 'Z')
          ca += 'a' - 'A';
@@ -172,22 +177,18 @@ static int core_updater_list_name_cmp(const char *a, const char *b)
 
 static int core_updater_list_installed_qsort_cmp(const void *a, const void *b)
 {
-   return core_updater_list_name_cmp(
-         ((const core_updater_installed_t*)a)->name,
-         ((const core_updater_installed_t*)b)->name);
+   const char *name_a = ((const core_updater_installed_t*)a)->file.name;
+   return core_updater_list_name_cmp(name_a, (size_t)-1,
+         ((const core_updater_installed_t*)b)->file.name);
 }
 
 static void core_updater_list_free_installed(core_updater_list_t *core_list)
 {
-   size_t i;
-
    if (!core_list->installed)
       return;
-   for (i = 0; i < core_list->num_installed; i++)
-      free(core_list->installed[i].name);
    free(core_list->installed);
-   core_list->installed     = NULL;
-   core_list->num_installed = 0;
+   core_list->installed       = NULL;
+   core_list->num_installed   = 0;
 }
 
 /* One walk of @path_dir_libretro, recording each file's name, size
@@ -199,7 +200,10 @@ static void core_updater_list_walk_installed(core_updater_list_t *core_list,
       const char *path_dir_libretro)
 {
    struct RDIR *rdir;
-   size_t cap = 1;
+   size_t i;
+   size_t cap       = 0;
+   size_t names_len = 0;
+   size_t used      = 0;
 
    core_list->parse_flags |= CORE_UPDATER_LIST_PARSE_WALKED;
 
@@ -208,18 +212,11 @@ static void core_updater_list_walk_installed(core_updater_list_t *core_list,
    if (!(rdir = retro_opendir(path_dir_libretro)))
       return;
 
-   /* An empty but readable directory still counts as walked */
-   if (!(core_list->installed = (core_updater_installed_t*)
-            malloc(cap * sizeof(*core_list->installed))))
-   {
-      retro_closedir(rdir);
-      return;
-   }
-
    while (retro_readdir(rdir))
    {
       core_updater_installed_t *slot;
       const char *name = retro_dirent_get_name(rdir);
+      size_t name_size;
       int64_t size     = 0;
       int64_t mtime    = 0;
       int st;
@@ -227,39 +224,62 @@ static void core_updater_list_walk_installed(core_updater_list_t *core_list,
       if (!name || !*name || retro_dirent_is_dir(rdir, NULL))
          continue;
 
-      if (core_list->num_installed == cap)
+      /* Records grow from the front, names from the back. Keep the
+       * distance to the end stable when growing the shared allocation. */
+      name_size = strlen(name) + 1;
+      if (name_size > (size_t)-1 - sizeof(*slot)
+            || used > (size_t)-1 - sizeof(*slot) - name_size)
+         goto error;
+      used += sizeof(*slot) + name_size;
+      if (used > cap)
       {
-         core_updater_installed_t *tmp = (core_updater_installed_t*)
-               realloc(core_list->installed, cap * 2 * sizeof(*tmp));
-         if (!tmp)
-            break;
-         core_list->installed = tmp;
-         cap                 *= 2;
+         /* Double small blocks, then limit spare space on large scans. */
+         size_t next = cap < 4096 ? cap * 2 : cap + cap / 2;
+         char *storage;
+         if (!cap)
+            next = 512;
+         if (next < used)
+            next = used;
+         if (!(storage = (char*)realloc(core_list->installed, next)))
+            goto error;
+         if (names_len)
+            memmove(storage + next - names_len,
+                  storage + cap - names_len, names_len);
+         core_list->installed = (core_updater_installed_t*)storage;
+         cap = next;
       }
-
+      names_len += name_size;
+      memcpy((char*)core_list->installed + cap - names_len, name, name_size);
       slot = &core_list->installed[core_list->num_installed];
-      if (!(slot->name = strdup(name)))
-         break;
-      st             = retro_dirent_stat(rdir, &size, &mtime);
-      slot->size     = size;
-      slot->mtime    = mtime;
-      /* Backends that report no mtime (SMB, SAF) leave it at 0: no
-       * usable cache key, so those cores are always hashed */
-      slot->metadata = (st & RETRO_VFS_STAT_IS_VALID) && mtime > 0;
+      slot->file.offset = names_len;
+      st = retro_dirent_stat(rdir, &size, &mtime);
+      slot->size = size;
+      slot->mtime = (st & RETRO_VFS_STAT_IS_VALID) && mtime > 0 ? mtime : 0;
       core_list->num_installed++;
    }
 
    retro_closedir(rdir);
 
+   core_list->parse_flags |= CORE_UPDATER_LIST_PARSE_INDEXED;
+   for (i = 0; i < core_list->num_installed; i++)
+      core_list->installed[i].file.name = (char*)core_list->installed
+            + cap - core_list->installed[i].file.offset;
+
    if (core_list->num_installed > 1)
       qsort(core_list->installed, core_list->num_installed,
             sizeof(*core_list->installed),
             core_updater_list_installed_qsort_cmp);
+   return;
+
+error:
+   retro_closedir(rdir);
+   core_updater_list_free_installed(core_list);
 }
 
-/* The walked file called @name, or NULL */
+/* The walked file called the first @name_len bytes of @name, or NULL */
 static const core_updater_installed_t *core_updater_list_find_installed(
-      const core_updater_list_t *core_list, const char *name)
+      const core_updater_list_t *core_list, const char *name,
+      size_t name_len)
 {
    size_t lo = 0;
    size_t hi = core_list->num_installed;
@@ -267,8 +287,8 @@ static const core_updater_installed_t *core_updater_list_find_installed(
    while (lo < hi)
    {
       size_t mid = lo + (hi - lo) / 2;
-      int cmp    = core_updater_list_name_cmp(name,
-            core_list->installed[mid].name);
+      int cmp    = core_updater_list_name_cmp(name, name_len,
+            core_list->installed[mid].file.name);
       if (!cmp)
          return &core_list->installed[mid];
       if (cmp < 0)
@@ -290,10 +310,10 @@ void core_updater_list_reset(core_updater_list_t *core_list)
    {
       size_t i;
 
-      for (i = 0; i < RBUF_LEN(core_list->entries); i++)
+      for (i = 0; i < core_list->entries_size.count; i++)
          core_updater_list_free_entry(&core_list->entries[i]);
 
-      RBUF_FREE(core_list->entries);
+      core_list->entries_size.count = 0;
    }
 
    if (core_list->parse_buf)
@@ -329,6 +349,7 @@ void core_updater_list_free(core_updater_list_t *core_list)
       return;
 
    core_updater_list_reset(core_list);
+   free(core_list->entries);
    free(core_list);
 }
 
@@ -382,7 +403,7 @@ size_t core_updater_list_size(core_updater_list_t *core_list)
    if (!core_list)
       return 0;
 
-   return RBUF_LEN(core_list->entries);
+   return core_list->entries_size.count;
 }
 
 /* Returns 'type' (core delivery method) of
@@ -407,7 +428,7 @@ bool core_updater_list_get_index(
    if (!core_list || !entry)
       return false;
 
-   if (idx >= RBUF_LEN(core_list->entries))
+   if (idx >= core_list->entries_size.count)
       return false;
 
    *entry = &core_list->entries[idx];
@@ -425,7 +446,7 @@ bool core_updater_list_get_filename(
 {
    if (core_list && entry && remote_filename && *remote_filename)
    {
-      size_t num_entries = RBUF_LEN(core_list->entries);
+      size_t num_entries = core_list->entries_size.count;
 
       if (num_entries >= 1)
       {
@@ -466,7 +487,7 @@ bool core_updater_list_get_core(
 
    if (!core_list || !entry || !local_core_path || !*local_core_path)
       return false;
-   if ((num_entries = RBUF_LEN(core_list->entries)) < 1)
+   if ((num_entries = core_list->entries_size.count) < 1)
       return false;
 
    /* Resolve absolute pathname of local_core_path */
@@ -567,20 +588,26 @@ static bool core_updater_list_set_crc(
    return true;
 }
 
-/* Parses core filename string and adds all
- * associated paths to the specified core
- * updater list entry */
+/* Parses core filename string and sets all associated paths of a
+ * fresh core updater list entry.  The four strings go in one
+ * allocation, remote_filename first, which is the one freed
+ * (core_updater_list_free_entry): one malloc per core rather than
+ * four. */
 static bool core_updater_list_set_paths(
       core_updater_list_entry_t *entry,
       const char *path_dir_libretro,
       const char *path_libretro_info,
       const char *network_buildbot_url,
-      const char *filename_str,
+      const char *filename_str, size_t filename_len, bool is_archive,
       enum core_updater_list_type list_type)
 {
    size_t _len;
-   bool is_archive;
+   size_t filename_size;
+   size_t remote_core_size;
+   size_t local_core_size;
+   size_t local_info_size;
    bool resolve_symlinks;
+   char *block;
    char remote_core_path[PATH_MAX_LENGTH];
    char local_core_path[PATH_MAX_LENGTH];
    char local_info_path[PATH_MAX_LENGTH];
@@ -596,57 +623,21 @@ static bool core_updater_list_set_paths(
        && (!network_buildbot_url || !*network_buildbot_url))
       return false;
 
-   is_archive       = path_is_compressed_file(filename_str);
    resolve_symlinks = (list_type != CORE_UPDATER_LIST_TYPE_PFD);
 
-   /* remote_filename - reuse buffer if large enough */
-   _len = strlen(filename_str) + 1;
-   if (entry->remote_filename)
-   {
-      char *tmp = (char*)realloc(entry->remote_filename, _len);
-      if (!tmp)
-         return false;
-      entry->remote_filename = tmp;
-   }
-   else
-   {
-      entry->remote_filename = (char*)malloc(_len);
-      if (!entry->remote_filename)
-         return false;
-   }
-   memcpy(entry->remote_filename, filename_str, _len);
-
-   /* remote_core_path */
+   /* remote_core_path: the URL is joined in local_core_path, free
+    * until the local path is built, and encoded from there */
    remote_core_path[0] = '\0';
    if (list_type == CORE_UPDATER_LIST_TYPE_BUILDBOT)
    {
       fill_pathname_join_special(
-            remote_core_path,
+            local_core_path,
             network_buildbot_url,
             filename_str,
-            sizeof(remote_core_path));
-      /* URL-encode in place using local_core_path as temp buffer */
-      strlcpy(local_core_path, remote_core_path, sizeof(local_core_path));
-      remote_core_path[0] = '\0';
+            sizeof(local_core_path));
       net_http_urlencode_full(
             remote_core_path, local_core_path, sizeof(remote_core_path));
    }
-
-   _len = strlen(remote_core_path) + 1;
-   if (entry->remote_core_path)
-   {
-      char *tmp = (char*)realloc(entry->remote_core_path, _len);
-      if (!tmp)
-         return false;
-      entry->remote_core_path = tmp;
-   }
-   else
-   {
-      entry->remote_core_path = (char*)malloc(_len);
-      if (!entry->remote_core_path)
-         return false;
-   }
-   memcpy(entry->remote_core_path, remote_core_path, _len);
 
    /* local_core_path */
    fill_pathname_join_special(
@@ -661,22 +652,6 @@ static bool core_updater_list_set_paths(
    path_resolve_realpath(local_core_path, sizeof(local_core_path),
          resolve_symlinks);
 
-   _len = strlen(local_core_path) + 1;
-   if (entry->local_core_path)
-   {
-      char *tmp = (char*)realloc(entry->local_core_path, _len);
-      if (!tmp)
-         return false;
-      entry->local_core_path = tmp;
-   }
-   else
-   {
-      entry->local_core_path = (char*)malloc(_len);
-      if (!entry->local_core_path)
-         return false;
-   }
-   memcpy(entry->local_core_path, local_core_path, _len);
-
    /* local_info_path */
    fill_pathname_join_special(
          local_info_path,
@@ -690,108 +665,93 @@ static bool core_updater_list_set_paths(
       path_remove_extension(local_info_path);
 
    last_underscore = (char*)strrchr(local_info_path, '_');
-   if (last_underscore && *last_underscore)
-      if (memcmp(last_underscore, "_libretro", 9) != 0)
-         *last_underscore = '\0';
+   if (last_underscore && strncmp(last_underscore, "_libretro", 9) != 0)
+      *last_underscore = '\0';
 
    _len = strlen(local_info_path);
-   strlcpy(
+   _len += strlcpy(
          local_info_path         + _len,
          FILE_PATH_CORE_INFO_EXTENSION,
          sizeof(local_info_path) - _len);
 
-   _len = strlen(local_info_path) + 1;
-   if (entry->local_info_path)
-   {
-      char *tmp = (char*)realloc(entry->local_info_path, _len);
-      if (!tmp)
-         return false;
-      entry->local_info_path = tmp;
-   }
-   else
-   {
-      entry->local_info_path = (char*)malloc(_len);
-      if (!entry->local_info_path)
-         return false;
-   }
-   memcpy(entry->local_info_path, local_info_path, _len);
+   /* One allocation for all four */
+   filename_size    = filename_len + 1;
+   remote_core_size = strlen(remote_core_path) + 1;
+   local_core_size  = strlen(local_core_path)  + 1;
+   local_info_size  = _len < sizeof(local_info_path)
+         ? _len + 1 : sizeof(local_info_path);
+
+   if (!(block = (char*)malloc(filename_size + remote_core_size
+               + local_core_size + local_info_size)))
+      return false;
+
+   entry->remote_filename  = block;
+   memcpy(block, filename_str, filename_size);
+   block                  += filename_size;
+   entry->remote_core_path = block;
+   memcpy(block, remote_core_path, remote_core_size);
+   block                  += remote_core_size;
+   entry->local_core_path  = block;
+   memcpy(block, local_core_path, local_core_size);
+   block                  += local_core_size;
+   entry->local_info_path  = block;
+   memcpy(block, local_info_path, local_info_size);
 
    return true;
 }
 
-/* Reads info file associated with core and
- * adds relevant information to updater list
- * entry */
+/* Reads the info file associated with a core into a fresh
+ * updater list entry (all info fields NULL).  The info strings are
+ * the config file's own, taken rather than copied, read into a
+ * struct on the stack; a core with no info file, or an info file
+ * with no display name, shows its file name.  A missing description
+ * stays NULL rather than an allocated "": every reader of
+ * entry->description checks for NULL. */
 static bool core_updater_list_set_core_info(
-      core_updater_list_entry_t *entry,
-      const char *local_info_path,
-      const char *filename_str)
+      core_updater_list_entry_t *entry)
 {
-   core_updater_info_t *core_info = NULL;
+   core_updater_info_t core_info;
 
-   if (  !entry
-       || (!local_info_path || !*local_info_path)
-       || (!filename_str || !*filename_str))
+   if (!entry || !entry->local_info_path || !*entry->local_info_path
+         || !entry->remote_filename || !*entry->remote_filename)
       return false;
 
-   /* Clear any existing core info */
-   if (entry->display_name)
+   if (core_info_get_core_updater_info(entry->local_info_path, &core_info))
    {
-      free(entry->display_name);
-      entry->display_name = NULL;
+      entry->is_experimental = core_info.is_experimental;
+
+      if (core_info.display_name && *core_info.display_name)
+      {
+         entry->display_name    = core_info.display_name;
+         core_info.display_name = NULL;
+      }
+
+      entry->description        = core_info.description;
+      core_info.description     = NULL;
+
+      if (core_info.licenses && *core_info.licenses)
+      {
+         entry->licenses        = core_info.licenses;
+         core_info.licenses     = NULL;
+      }
+
+      if (     core_info.supported_extensions
+            && *core_info.supported_extensions)
+      {
+         entry->supported_extensions     = core_info.supported_extensions;
+         entry->supported_extensions_len = core_info.supported_extensions_len;
+         core_info.supported_extensions  = NULL;
+      }
+
+      entry->system_name        = core_info.system_name;
+      core_info.system_name     = NULL;
+
+      /* What was not taken: empty strings */
+      core_info_clear_core_updater_info(&core_info);
    }
 
-   if (entry->description)
-   {
-      free(entry->description);
-      entry->description = NULL;
-   }
-
-   if (entry->licenses_list)
-   {
-      /* Note: We can safely leave this as NULL if
-       * the core info file is invalid */
-      string_list_free(entry->licenses_list);
-      entry->licenses_list = NULL;
-   }
-
-   entry->is_experimental = false;
-
-   /* Read core info file
-    * > Note: It's a bit rubbish that we have to
-    *   read the actual core info files here...
-    *   Would be better to cache this globally
-    *   (at present, we only cache info for
-    *    *installed* cores...) */
-   if ((core_info = core_info_get_core_updater_info(local_info_path)))
-   {
-      entry->is_experimental    = (core_info->is_experimental);
-
-      /* display name */
-      if (core_info->display_name && *core_info->display_name)
-         entry->display_name    = strdup(core_info->display_name);
-      else
-         entry->display_name    = strdup(filename_str);
-
-      /* description */
-      if (core_info->description && *core_info->description)
-         entry->description     = strdup(core_info->description);
-      else
-         entry->description     = strldup("", sizeof(""));
-
-      /* licenses_list */
-      if (core_info->licenses && *core_info->licenses)
-         entry->licenses_list   = string_split(core_info->licenses, "|");
-
-      /* Clean up */
-      core_info_free_core_updater_info(core_info);
-   }
-   else
-   {
-      /* If info file is missing, use core filename */
-      entry->display_name       = strdup(filename_str);
-      entry->description        = strldup("", sizeof(""));
-   }
+   if (!entry->display_name)
+      entry->display_name = entry->remote_filename;
 
    return true;
 }
@@ -804,49 +764,24 @@ static bool core_updater_list_set_core_info(
 static bool core_updater_list_push_entry(
       core_updater_list_t *core_list, core_updater_list_entry_t *entry)
 {
-   core_updater_list_entry_t *list_entry = NULL;
    size_t num_entries;
 
    if (!core_list || !entry)
       return false;
 
    /* Get current number of list entries */
-   num_entries = RBUF_LEN(core_list->entries);
+   num_entries = core_list->entries_size.count;
 
    /* Attempt to allocate memory for new entry */
-   if (!RBUF_TRYFIT(core_list->entries, num_entries + 1))
+   if (!RETRO_ARRAY_RESERVE(core_updater_list_entry_t, core_list->entries,
+            core_list->entries_size, num_entries + 1))
       return false;
 
    /* Allocation successful - increment array size */
-   RBUF_RESIZE(core_list->entries, num_entries + 1);
+   core_list->entries_size.count++;
 
-   /* Get handle of new entry at end of list, and
-    * zero-initialise members */
-   list_entry = &core_list->entries[num_entries];
-   memset(list_entry, 0, sizeof(*list_entry));
-
-   /* Assign paths */
-   list_entry->remote_filename  = entry->remote_filename;
-   list_entry->remote_core_path = entry->remote_core_path;
-   list_entry->local_core_path  = entry->local_core_path;
-   list_entry->local_info_path  = entry->local_info_path;
-
-   /* Assign core info */
-   list_entry->display_name     = entry->display_name;
-   list_entry->description      = entry->description;
-   list_entry->licenses_list    = entry->licenses_list;
-   list_entry->is_experimental  = entry->is_experimental;
-
-   /* Copy crc */
-   list_entry->crc              = entry->crc;
-
-   /* Copy installed core metadata */
-   list_entry->local_size       = entry->local_size;
-   list_entry->local_mtime      = entry->local_mtime;
-   list_entry->local_metadata   = entry->local_metadata;
-
-   /* Copy date */
-   memcpy(&list_entry->date, &entry->date, sizeof(core_updater_list_date_t));
+   /* The new entry takes the strings it is handed */
+   core_list->entries[num_entries] = *entry;
 
    return true;
 }
@@ -864,21 +799,25 @@ static bool core_updater_list_add_entry(
       const char *network_buildbot_url,
       const char *date_str,
       const char *crc_str,
-      const char *filename_str,
-      bool installed_only)
+      const char *filename_str, size_t filename_len,
+      unsigned char hash, bool installed_only)
 {
-   const core_updater_list_entry_t *search_entry = NULL;
-   core_updater_list_entry_t entry               = {0};
-   bool well_formed                              = false;
+   core_updater_list_entry_t entry = {0};
+   bool well_formed                = false;
+   const char *ext;
+   bool is_archive;
+   size_t count = core_list->entries_size.count;
+   const char *hashes = core_list->parse_buf;
+   const char *p = hashes;
 
-   /* Check whether core file is already included
-    * in the list (this is *not* an error condition,
-    * it just means we can skip the current listing) */
-   if (core_updater_list_get_filename(core_list,
-         filename_str, &search_entry))
+   /* Entries stay in insertion order until the final sort. A hash
+    * match only selects a candidate; compare the exact filename. */
+   while ((p = (const char*)memchr(p, hash, hashes + count - p)))
    {
-      well_formed = true;
-      goto error;
+      if (string_is_equal(filename_str,
+               core_list->entries[p - hashes].remote_filename))
+         return true;
+      p++;
    }
 
    /* Parse individual listing strings */
@@ -888,29 +827,32 @@ static bool core_updater_list_add_entry(
    if (!core_updater_list_set_crc(&entry, crc_str))
       goto error;
 
+   ext        = path_get_extension(filename_str);
+   is_archive = path_extension_is_compressed(ext);
+
    /* Not an error either: a core that is not installed is left
     * out - before its paths are built (a URL-encode, a realpath and
-    * four allocations) and before its info file is read.  The walk
+    * a path block) and before its info file is read.  The walk
     * of the libretro directory answers that, and gives the metadata
     * the CRC cache is keyed on.  The line has parsed by now, so it
     * counts as well-formed either way. */
-   if (installed_only && core_list->installed)
+   if (installed_only
+         && (core_list->parse_flags & CORE_UPDATER_LIST_PARSE_INDEXED))
    {
-      char local_name[PATH_MAX_LENGTH];
+      /* The installed name is the listing's with any archive
+       * extension left off: looked up in place, not copied */
       const core_updater_installed_t *installed;
-
-      strlcpy(local_name, filename_str, sizeof(local_name));
-      if (path_is_compressed_file(local_name))
-         path_remove_extension(local_name);
+      size_t local_len = is_archive
+            ? (size_t)(ext - filename_str - 1) : filename_len;
       if (!(installed = core_updater_list_find_installed(
-                  core_list, local_name)))
+                  core_list, filename_str, local_len)))
       {
          well_formed = true;
          goto error;
       }
       entry.local_size     = installed->size;
       entry.local_mtime    = installed->mtime;
-      entry.local_metadata = installed->metadata;
+      entry.local_metadata = installed->mtime > 0;
    }
 
    if (!core_updater_list_set_paths(
@@ -918,7 +860,7 @@ static bool core_updater_list_add_entry(
             path_dir_libretro,
             path_libretro_info,
             network_buildbot_url,
-            filename_str,
+            filename_str, filename_len, is_archive,
             CORE_UPDATER_LIST_TYPE_BUILDBOT))
       goto error;
 
@@ -926,20 +868,20 @@ static bool core_updater_list_add_entry(
 
    /* A libretro directory that could not be walked: a stat each */
    if (     installed_only
-         && !core_list->installed
+         && !(core_list->parse_flags & CORE_UPDATER_LIST_PARSE_INDEXED)
          && !path_is_valid(entry.local_core_path))
       goto error;
 
-   if (!core_updater_list_set_core_info(
-         &entry,
-         entry.local_info_path,
-         filename_str))
+   if (!core_updater_list_set_core_info(&entry))
       goto error;
 
    /* Add entry to list */
    if (!core_updater_list_push_entry(core_list, &entry))
       goto error;
 
+   /* Each accepted row consumed at least one complete line. Its
+    * strings have been copied, so this byte is free even across yields. */
+   core_list->parse_buf[count] = (char)hash;
    return true;
 
 error:
@@ -978,7 +920,7 @@ static void core_updater_list_qsort(core_updater_list_t *core_list)
 
    if (!core_list)
       return;
-   if ((num_entries = RBUF_LEN(core_list->entries)) < 2)
+   if ((num_entries = core_list->entries_size.count) < 2)
       return;
    if (core_list->entries)
       qsort(
@@ -990,16 +932,13 @@ static void core_updater_list_qsort(core_updater_list_t *core_list)
 
 /* Starts an incremental parse of a buildbot core listing into
  * @core_list, which is emptied first.  Takes ownership of @data, a
- * heap buffer of @len bytes that need not be NUL-terminated: it is
- * grown by one byte for the terminator, normally in place, and freed
- * by the list.  Returns false on a missing listing or OOM, having
+ * heap buffer of @len bytes. Only an unterminated final line needs
+ * an extra byte. Returns false on a missing listing or OOM, having
  * freed @data either way. */
 bool core_updater_list_parse_network_take(
       core_updater_list_t *core_list,
       char *data, size_t len, unsigned flags)
 {
-   char *buf;
-
    if (!core_list)
    {
       free(data);
@@ -1008,20 +947,31 @@ bool core_updater_list_parse_network_take(
 
    core_updater_list_reset(core_list);
 
-   if (!data || (len < 1) || !*data)
+   if (!data || !len || len == (size_t)-1 || !*data)
    {
       free(data);
       return false;
    }
 
-   if (!(buf = (char*)realloc(data, len + 1)))
+   /* Every line ends in a writable newline. The parser replaces it
+    * with NUL in place, including the last line of the download. */
+   if (data[len - 1] != '\n')
    {
-      free(data);
-      return false;
+      if (data[len - 1])
+      {
+         char *grown = (char*)realloc(data, len + 1);
+         if (!grown)
+         {
+            free(data);
+            return false;
+         }
+         data = grown;
+         len++;
+      }
+      data[len - 1] = '\n';
    }
 
-   buf[len]               = '\0';
-   core_list->parse_buf   = buf;
+   core_list->parse_buf   = data;
    core_list->parse_len   = len;
    core_list->parse_pos   = 0;
    core_list->parse_flags = flags;
@@ -1071,13 +1021,13 @@ bool core_updater_list_parse_network_step(
       char *elem0    = NULL; /* date     */
       char *elem1    = NULL; /* crc      */
       char *elem2    = NULL; /* filename */
+      uint32_t hash  = 2166136261u;
 
       if (within_budget && !within_budget(budget, 0, 0))
          return false;
 
       /* Find end of current line and terminate it */
-      for (line_end = line; line_end < data_end && *line_end != '\n'; line_end++)
-         ;
+      line_end = (char*)memchr(line, '\n', data_end - line);
       *line_end = '\0';
       core_list->parse_pos = (size_t)(line_end - core_list->parse_buf) + 1;
 
@@ -1118,7 +1068,10 @@ bool core_updater_list_parse_network_step(
       {
          elem2 = p;
          while (*p != ' ' && *p != '\0')
-            p++;
+         {
+            hash ^= (unsigned char)*p++;
+            hash *= 16777619u;
+         }
          if (*p == ' ')
             *p = '\0';
       }
@@ -1133,7 +1086,7 @@ bool core_updater_list_parse_network_step(
                path_dir_libretro,
                path_libretro_info,
                network_buildbot_url,
-               elem0, elem1, elem2,
+               elem0, elem1, elem2, (size_t)(p - elem2), (unsigned char)(hash >> 24),
                (core_list->parse_flags
                 & CORE_UPDATER_LIST_PARSE_INSTALLED_ONLY) != 0))
          core_list->parse_flags |= CORE_UPDATER_LIST_PARSE_WELL_FORMED;
@@ -1170,11 +1123,13 @@ bool core_updater_list_parse_network_data(
 {
    char *copy;
 
-   if (!data || (len < 1))
+   if (!data || !len || len == (size_t)-1)
       return false;
-   if (!(copy = (char*)malloc(len)))
+   if (!(copy = (char*)malloc(len + 1)))
       return false;
    memcpy(copy, data, len);
+   if (copy[len - 1] && copy[len - 1] != '\n')
+      copy[len++] = '\n';
 
    if (!core_updater_list_parse_network_take(core_list, copy, len, 0))
       return false;
@@ -1183,7 +1138,7 @@ bool core_updater_list_parse_network_data(
          path_dir_libretro, path_libretro_info, network_buildbot_url,
          NULL, NULL);
 
-   return RBUF_LEN(core_list->entries) > 0;
+   return core_list->entries_size.count > 0;
 }
 
 /* Parses a single play feature delivery core
@@ -1218,14 +1173,11 @@ static void core_updater_list_add_pfd_entry(
             path_dir_libretro,
             path_libretro_info,
             NULL,
-            filename_str,
+            filename_str, strlen(filename_str), path_is_compressed_file(filename_str),
             CORE_UPDATER_LIST_TYPE_PFD))
       goto error;
 
-   if (!core_updater_list_set_core_info(
-         &entry,
-         entry.local_info_path,
-         filename_str))
+   if (!core_updater_list_set_core_info(&entry))
       goto error;
 
    /* Add entry to list */
@@ -1255,12 +1207,12 @@ bool core_updater_list_parse_pfd_data(
       core_updater_list_t *core_list,
       const char *path_dir_libretro,
       const char *path_libretro_info,
-      const struct string_list *pfd_cores)
+      char *const *pfd_cores)
 {
    size_t i;
 
    /* Sanity check */
-   if (!core_list || !pfd_cores || (pfd_cores->size < 1))
+   if (!core_list || !pfd_cores || !pfd_cores[0])
       return false;
 
    /* We're populating a list 'from scratch' - remove
@@ -1268,9 +1220,9 @@ bool core_updater_list_parse_pfd_data(
    core_updater_list_reset(core_list);
 
    /* Loop over play feature delivery core list */
-   for (i = 0; i < pfd_cores->size; i++)
+   for (i = 0; pfd_cores[i]; i++)
    {
-      const char *filename_str = pfd_cores->elems[i].data;
+      const char *filename_str = pfd_cores[i];
 
       if (!filename_str || !*filename_str)
          continue;
@@ -1285,7 +1237,7 @@ bool core_updater_list_parse_pfd_data(
    }
 
    /* Sanity check */
-   if (RBUF_LEN(core_list->entries) < 1)
+   if (core_list->entries_size.count < 1)
       return false;
 
    /* Sort completed list */

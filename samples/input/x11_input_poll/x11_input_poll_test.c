@@ -99,6 +99,12 @@ void linux_set_illuminance_sensor_rate(linux_illuminance_sensor_t *sensor,
 static input_pointer_frame_t published[MAX_USERS];
 static unsigned published_count;
 static unsigned publishes;
+input_pointer_frame_t *input_driver_pointers_lend(void)
+{
+   static input_pointer_frame_t lent[MAX_USERS];
+   return lent;
+}
+
 void input_driver_publish_pointers(const input_pointer_frame_t *frames,
       unsigned count, unsigned flags)
 {
@@ -120,8 +126,8 @@ uintptr_t video_driver_window_get(void) { return (uintptr_t)g_x11_win; }
 void video_driver_display_type_set(enum rarch_display_type type) { (void)type; }
 void video_driver_display_set(uintptr_t idx) { (void)idx; }
 void video_driver_window_set(uintptr_t idx) { (void)idx; }
-size_t video_driver_get_window_title(char *s, size_t len)
-{ (void)len; s[0] = '\0'; return 0; }
+const char *video_driver_lend_window_title(size_t *len, bool held)
+{ (void)len; (void)held; return NULL; }
 
 static int failures;
 static Display *inj;
@@ -180,6 +186,14 @@ static void frame(x11_input_t *x11)
 static bool held(x11_input_t *x11)
 {
    return x_keyboard_pressed(x11, RETROK_a);
+}
+
+static bool x11_test_bound_key(x11_input_t *x11)
+{
+   const uint16_t key_id = RETROK_a;
+   uint32_t down = 0;
+   x_input_keys_down(x11, 0, &key_id, NULL, 1, &down);
+   return (down & 1) != 0;
 }
 
 /* Events reach the connections asynchronously; give them up to 2 s. */
@@ -326,7 +340,10 @@ int main(void)
    CHECK(x11 && x11->event_display, "driver opens its key connection");
    if (!x11 || !x11->event_display)
       return 1;
-   CHECK(settles_to(x11, true), "key held before init reads held");
+   CHECK(!held(x11) && !x11_test_bound_key(x11),
+         "held keys are hidden before the first poll");
+   CHECK(settles_to(x11, true) && x11_test_bound_key(x11),
+         "key held before init reads held");
    key(false);
    CHECK(settles_to(x11, false), "release reads released");
 
@@ -389,7 +406,8 @@ int main(void)
    key(true);
    CHECK(settles_to(x11, true), "press reads held");
    focus(root);
-   CHECK(settles_to(x11, false), "unfocused reads released");
+   CHECK(settles_to(x11, false) && !x11_test_bound_key(x11),
+         "unfocused reads released");
    key(false);
    focus(g_x11_win);
    CHECK(settles_to(x11, false), "released while away reads released");

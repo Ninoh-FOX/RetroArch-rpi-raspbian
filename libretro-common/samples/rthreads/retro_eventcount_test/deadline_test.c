@@ -15,6 +15,7 @@ static long deadline_syscall(long number, ...);
 
 static uint64_t now_ns, step_ns;
 static unsigned clocks, parks;
+static int bitset_error = ETIMEDOUT;
 static int64_t parked_ns;
 static retro_eventcount_t *wake_target;
 
@@ -40,6 +41,17 @@ static long deadline_syscall(long number, ...)
    op = va_arg(args, int);
    (void)va_arg(args, int);
 #if defined(RETRO_EC_ADDR_LINUX)
+#if defined(FUTEX_WAIT_BITSET_PRIVATE) && LONG_MAX > 2147483647L
+   if (op == FUTEX_WAIT_BITSET_PRIVATE)
+   {
+      const struct timespec *ts = va_arg(args, const struct timespec*);
+      parks++;
+      parked_ns = (int64_t)ts->tv_sec * 1000000000 + ts->tv_nsec;
+      va_end(args);
+      errno = bitset_error;
+      return -1;
+   }
+#endif
    if (op == FUTEX_WAIT_PRIVATE)
    {
       const struct timespec *ts = va_arg(args, const struct timespec*);
@@ -103,6 +115,58 @@ int main(void)
          failed++;
       }
    }
+   /* The deadline wait parks at once: no spin, so no clock read either,
+    * and the bound goes to the kernel as given; a notify that came
+    * before the commit is seen without a park. */
+   for (i = 0; i < 2; i++)
+   {
+      clocks = parks = 0;
+      parked_ns = 0;
+      now_ns = UINT64_C(1999990000);
+      step_ns = 20000;
+      wake_target = NULL;
+      key = retro_eventcount_prepare_wait(&ec);
+      if (i == 1)
+         retro_eventcount_notify(&ec);
+      result = retro_eventcount_commit_wait_deadline(&ec, key, 100);
+      if (retro_atomic_load_acquire_int(&ec.waiters) != 0
+            || clocks
+            || (i == 0 && (parks != 1 || parked_ns != 100000 || result))
+            || (i == 1 && (parks || !result)))
+      {
+         printf("FAIL deadline wait case %u: clocks=%u parks=%u ns=%ld"
+               " result=%d\n", i, clocks, parks, (long)parked_ns, result);
+         failed++;
+      }
+   }
+#if defined(FUTEX_WAIT_BITSET_PRIVATE) && LONG_MAX > 2147483647L
+   parks = 0;
+   key = retro_eventcount_prepare_wait(&ec);
+   result = retro_eventcount_commit_wait_until(&ec, key, 2000123, 100);
+   if (result || parks != 1 || parked_ns != INT64_C(2000123000)
+         || retro_atomic_load_acquire_int(&ec.waiters) != 0)
+   {
+      puts("FAIL absolute monotonic deadline");
+      failed++;
+   }
+   /* If the absolute operation is unavailable, the relative wait
+    * gets only the time still left. An expired deadline just polls. */
+   for (i = 0; i < 4; i++)
+   {
+      bitset_error = i < 2 ? ENOSYS : EPERM;
+      now_ns = i % 2 ? UINT64_C(2000123000) : UINT64_C(2000100000);
+      parks = 0;
+      key = retro_eventcount_prepare_wait(&ec);
+      result = retro_eventcount_commit_wait_until(&ec, key, 2000123, 100);
+      if (result || parks != (i % 2 ? 1u : 2u)
+            || (!(i % 2) && parked_ns != 23000)
+            || retro_atomic_load_acquire_int(&ec.waiters) != 0)
+      {
+         printf("FAIL absolute fallback case %u\n", i);
+         failed++;
+      }
+   }
+#endif
    retro_eventcount_free(&ec);
    if (!failed) puts("PASS Linux deadlines, polling and bounded spin overrides");
    return failed != 0;

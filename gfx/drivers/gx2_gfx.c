@@ -24,6 +24,7 @@
 
 #include <encodings/utf.h>
 #include <formats/image.h>
+#include <streams/image_texture_file.h>
 #include <file/file_path.h>
 #include <string/stdstring.h>
 
@@ -55,10 +56,11 @@
 #include "gx2_shaders/frame.h"
 #include "gx2_shaders/tex.h"
 #include "gx2_shaders/sprite.h"
-#include "gx2_shaders/menu_shaders.h"
+#include "gx2_shaders/effects/menu_shaders.h"
 #include "../../os/wiiu/system/memory.h"
 #include "../../os/wiiu/wiiu_dbg.h"
 
+#include "../common/menu_bloom.h"
 #include "../font_driver.h"
 
 #undef _X
@@ -111,6 +113,7 @@ typedef struct
    unsigned overlays;
    bool overlay_enable;
    bool overlay_full_screen;
+   bool overlay_secondary;
    /* overlay[].tex are the overlay pack's (load_textures) */
    bool overlay_borrowed;
 #endif
@@ -130,7 +133,12 @@ typedef struct
    int width;
    int height;
 
-   float* menu_shader_vbo;
+   unsigned ribbon_offset;
+   unsigned ribbon_vertices;
+   /* Whether the ribbon being drawn has its dust */
+   bool ribbon_dust;
+   /* The mesh whose positions were last flushed for the GPU */
+   uint32_t positions_mesh_id;
    menu_shader_uniform_t* menu_shader_ubo;
 
    struct
@@ -151,6 +159,31 @@ typedef struct
    void *tv_scan_buffer;
    void *cmd_buffer;
    GX2ColorBuffer color_buffer;
+   struct
+   {
+      tex_shader_vertex_t *v;
+      GX2_mat4x4 *mvp;
+      GX2PixelShader ps;
+      GX2ColorBuffer cb[2];
+      GX2Texture tex[2];
+      menu_bloom_pass_t plan[MENU_BLOOM_PASSES];
+      unsigned dims;
+      unsigned passes;
+      bool failed;
+   } bloom;
+   /* The menu's backdrop blur, drawn with the glow's shader: the rect
+    * halved straight from the colour buffer, through screen, into
+    * tex[MENU_BLUR_COPY] and blurred between tex[0] and tex[1]. Made
+    * once, at the first rect's size, so nothing the GPU may still read
+    * is ever freed before the driver is. */
+   struct
+   {
+      GX2ColorBuffer cb[3];
+      GX2Texture tex[3];
+      GX2Texture screen;
+      unsigned dims;
+      bool failed;
+   } blur;
    GX2ContextState *ctx_state;
    struct video_shader *shader_preset;
    struct
@@ -174,16 +207,25 @@ typedef struct
       unsigned count[2];
       /* Each quad's place on its display */
       video_views_rect_t dst[2][RETRO_VIDEO_VIEWS_MAX];
+      /* The quads drawn black, a bit each: blank insets */
+      unsigned blank[2];
       /* The part of the last frame the texture holds */
       unsigned frame_dims;
       bool drc_mem1;
       bool split;
       bool active;
       bool direct_seen;
+      /* The quads' memory could not be had */
+      bool failed;
    } views;
 
    wiiu_render_mode_t render_mode;
    video_viewport_t vp;
+   /* The frame texture's two images: the one the last frame shows is
+    * texture.surface.image, and the other is written next - by the
+    * copy, or by a core it was lent to */
+   void *frame_image[2];
+   unsigned frame_slot;
    int frames;
    OSTime last_vsync;
    unsigned rotation;
@@ -392,47 +434,44 @@ static void gfx_display_wiiu_draw(gfx_display_ctx_draw_t *draw,
    if (!wiiu || !draw)
       return;
 
-   if (draw->pipeline_id)
+   if (draw->effect)
    {
+      const gfx_display_effect_desc_t *fx =
+         (const gfx_display_effect_desc_t*)draw->effect;
       GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
+      GX2SetShader((GX2Shader*)fx->gx2);
 
-      switch(draw->pipeline_id)
+      switch ((fx->flags & GFX_EFFECT_RIBBON) ? 0
+            : (fx->flags & GFX_EFFECT_MESH) ? 1 : 2)
       {
-         case VIDEO_SHADER_MENU:
-            GX2SetShader(&ribbon_shader);
-            break;
-         case VIDEO_SHADER_MENU_2:
-            GX2SetShader(&ribbon_simple_shader);
-            break;
-         case VIDEO_SHADER_MENU_3:
-            GX2SetShader(&snow_simple_shader);
-            break;
-         case VIDEO_SHADER_MENU_4:
-            GX2SetShader(&snow_shader);
-            break;
-         case VIDEO_SHADER_MENU_5:
-            GX2SetShader(&bokeh_shader);
-            break;
-         case VIDEO_SHADER_MENU_6:
-            GX2SetShader(&snowflake_shader);
-            break;
-         default:
-            break;
-      }
-
-      switch(draw->pipeline_id)
-      {
-         case VIDEO_SHADER_MENU:
-         case VIDEO_SHADER_MENU_2:
-            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, draw->coords->vertices, 0, 1);
+         case 0:
+            if (draw->coords->vertices)
+               GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP,
+                     draw->coords->vertices, 0, 1);
+            if (wiiu->ribbon_dust && wiiu->ribbon_vertices)
+            {
+               GX2SetShader(&ribbon_stars_shader);
+               GX2SetAttribBuffer(0, wiiu->vertex_cache_tex.size
+                     * sizeof(*wiiu->vertex_cache_tex.v),
+                     sizeof(*wiiu->vertex_cache_tex.v),
+                     wiiu->vertex_cache_tex.v);
+               GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP,
+                     wiiu->ribbon_vertices, wiiu->ribbon_offset, 1);
+            }
             GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA,
                   GX2_BLEND_COMBINE_MODE_ADD,
                   GX2_ENABLE,          GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA,
                   GX2_BLEND_COMBINE_MODE_ADD);
-         case VIDEO_SHADER_MENU_3:
-         case VIDEO_SHADER_MENU_4:
-         case VIDEO_SHADER_MENU_5:
-         case VIDEO_SHADER_MENU_6:
+            break;
+         case 1:
+            GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, draw->coords->vertices,
+                  0, 1);
+            GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA,
+                  GX2_BLEND_COMBINE_MODE_ADD,
+                  GX2_ENABLE,          GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA,
+                  GX2_BLEND_COMBINE_MODE_ADD);
+            break;
+         default:
             GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
             break;
       }
@@ -575,6 +614,17 @@ static void gfx_display_wiiu_draw(gfx_display_ctx_draw_t *draw,
          wiiu->vertex_cache.v);
 }
 
+/* Mesh positions never change once made: flush them once */
+static void wiiu_mesh_positions(wiiu_video_t *wiiu,
+      const gfx_display_mesh_t *mesh)
+{
+   if (wiiu->positions_mesh_id == mesh->id)
+      return;
+   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, mesh->positions,
+         mesh->vertex_count * 2 * sizeof(float));
+   wiiu->positions_mesh_id = mesh->id;
+}
+
 static void gfx_display_wiiu_draw_pipeline(
       gfx_display_ctx_draw_t *draw,
       gfx_display_t *p_disp,
@@ -582,28 +632,68 @@ static void gfx_display_wiiu_draw_pipeline(
 {
    struct video_coords *ca        = NULL;
    wiiu_video_t             *wiiu = (wiiu_video_t*)data;
+   const gfx_display_effect_desc_t *fx;
 
-   if (!wiiu || !draw)
+   if (!wiiu || !draw || !(fx = (const gfx_display_effect_desc_t*)draw->effect))
       return;
 
-   switch(draw->pipeline_id)
+   switch ((fx->flags & GFX_EFFECT_RIBBON) ? 0
+         : (fx->flags & GFX_EFFECT_MESH) ? 1 : 2)
    {
-      case VIDEO_SHADER_MENU:
-      case VIDEO_SHADER_MENU_2:
+      case 0:
+         {
+            /* The sheet on the GPU from the mesh in place; the dust here */
+            const gfx_display_mesh_t *mesh = p_disp->effect_mesh;
+            const float *ribbon            = gfx_display_ribbon_data(p_disp);
+            unsigned first;
+            if (     !mesh || !ribbon || !mesh->positions
+                  || mesh->vertex_count < GFX_DISPLAY_RIBBON_STAR_VERTICES)
+               return;
+            first = mesh->vertex_count - GFX_DISPLAY_RIBBON_STAR_VERTICES;
+            /* A fine-light cohort has no sheet and new frame constants. */
+            if (!first)
+               wiiu->ribbon_vertices = 0;
+            wiiu->ribbon_dust = p_disp->effect_vertices >= mesh->vertex_count;
+            wiiu_mesh_positions(wiiu, mesh);
+            if (wiiu->ribbon_dust && !wiiu->ribbon_vertices)
+            {
+               unsigned i;
+               tex_shader_vertex_t *vertices;
+               if (wiiu->vertex_cache_tex.current
+                     + GFX_DISPLAY_RIBBON_STAR_VERTICES
+                     > (unsigned)wiiu->vertex_cache_tex.size)
+                  return;
+               wiiu->ribbon_offset   = wiiu->vertex_cache_tex.current;
+               wiiu->ribbon_vertices = GFX_DISPLAY_RIBBON_STAR_VERTICES;
+               vertices = wiiu->vertex_cache_tex.v + wiiu->ribbon_offset;
+               for (i = 0; i < GFX_DISPLAY_RIBBON_STAR_VERTICES; i++)
+                  gfx_display_ribbon_vertex(ribbon,
+                        mesh->positions + (first + i) * 2,
+                        (float*)&vertices[i], &vertices[i].color.r);
+               GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER,
+                     vertices,
+                     GFX_DISPLAY_RIBBON_STAR_VERTICES * sizeof(*vertices));
+               wiiu->vertex_cache_tex.current += GFX_DISPLAY_RIBBON_STAR_VERTICES;
+            }
+            draw->coords->vertices = first;
+            GX2SetAttribBuffer(0, mesh->vertex_count * 2 * sizeof(float),
+                  2 * sizeof(float), mesh->positions);
+         }
+         GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ONE,
+               GX2_BLEND_MODE_ONE, GX2_BLEND_COMBINE_MODE_ADD,
+               GX2_ENABLE, GX2_BLEND_MODE_ZERO, GX2_BLEND_MODE_ONE,
+               GX2_BLEND_COMBINE_MODE_ADD);
+         break;
+      case 1:
          if (!(ca = gfx_display_effect_coords(p_disp)))
             return;
-         if (!wiiu->menu_shader_vbo)
-         {
-            wiiu->menu_shader_vbo = MEM2_alloc(ca->vertices * 2 * sizeof(float), GX2_VERTEX_BUFFER_ALIGNMENT);
-            memcpy(wiiu->menu_shader_vbo, ca->vertex, ca->vertices * 2 * sizeof(float));
-            GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, wiiu->menu_shader_vbo, ca->vertices * 2 * sizeof(float));
-         }
-
-         draw->coords->vertex             = wiiu->menu_shader_vbo;
+         /* Read in place: mesh positions are allocated GPU-aligned */
+         wiiu_mesh_positions(wiiu, p_disp->effect_mesh);
+         draw->coords->vertex             = ca->vertex;
          draw->coords->vertices           = ca->vertices;
          GX2SetAttribBuffer(0,
-               draw->coords->vertices * 2 * sizeof(float),
-               2 * sizeof(float), wiiu->menu_shader_vbo);
+               p_disp->effect_mesh->vertex_count * 2 * sizeof(float),
+               2 * sizeof(float), (void*)ca->vertex);
          GX2SetBlendControl(GX2_RENDER_TARGET_0,
                GX2_BLEND_MODE_SRC_ALPHA,
                GX2_BLEND_MODE_ONE,
@@ -611,16 +701,11 @@ static void gfx_display_wiiu_draw_pipeline(
                GX2_DISABLE, 0, 0, 0);
 
          break;
-      case VIDEO_SHADER_MENU_3:
-      case VIDEO_SHADER_MENU_4:
-      case VIDEO_SHADER_MENU_5:
-      case VIDEO_SHADER_MENU_6:
+      default:
          GX2SetAttribBuffer(0,
                4 * sizeof(*wiiu->v),
                sizeof(*wiiu->v), wiiu->v);
          break;
-      default:
-         return;
    }
 
    if (!wiiu->menu_shader_ubo)
@@ -633,21 +718,327 @@ static void gfx_display_wiiu_draw_pipeline(
       wiiu->menu_shader_ubo->OutputSize.height = wiiu->color_buffer.surface.height;
       wiiu->menu_shader_ubo->time = 0.0f;
    }
-   else
+   wiiu->menu_shader_ubo->time = p_disp->effect_time;
+   if (fx->flags & GFX_EFFECT_RIBBON)
    {
-      wiiu->menu_shader_ubo->time += 0.01f;
-      /* Wrap at 65536 to keep fp32 increments precise. 0.01 stays
-       * exactly representable up to t ~ 167772 (where 0.5*ulp first
-       * exceeds 0.01), so 65536 has wide margin and wraps roughly
-       * every 30 h of cumulative menu time, making the discontinuity
-       * effectively unobservable. */
-      if (wiiu->menu_shader_ubo->time > 65536.0f)
-         wiiu->menu_shader_ubo->time -= 65536.0f;
+      const float *ribbon = gfx_display_ribbon_data(p_disp);
+      wiiu->menu_shader_ubo->ribbon_time  = ribbon[0];
+      wiiu->menu_shader_ubo->ribbon_alpha = ribbon[49 * 4 + 2];
    }
 
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_UNIFORM_BLOCK, wiiu->menu_shader_ubo, sizeof(*wiiu->menu_shader_ubo));
    GX2SetVertexUniformBlock(1, sizeof(*wiiu->menu_shader_ubo), wiiu->menu_shader_ubo);
    GX2SetPixelUniformBlock(1, sizeof(*wiiu->menu_shader_ubo), wiiu->menu_shader_ubo);
+}
+
+
+/* The shaders are built in and set up with the driver, so the
+ * description, which names its shader, is the program */
+static void *gfx_display_wiiu_effect_install(void *data,
+      const gfx_display_effect_desc_t *desc)
+{
+   (void)data;
+   return (desc && desc->gx2) ? (void*)desc : NULL;
+}
+
+/* The glow's pixel shader and the identity matrix its passes draw
+ * with, made the first time they are asked for; the blur draws with
+ * them too */
+static bool gx2_bloom_shader(wiiu_video_t *wiiu)
+{
+   size_t size;
+   const void *code;
+   if (wiiu->bloom.ps.program && wiiu->bloom.mvp)
+      return true;
+   code                   = gx2_bloom_program(&size);
+   wiiu->bloom.ps         = tex_shader.ps;
+   wiiu->bloom.ps.program = MEM2_alloc(size, GX2_SHADER_ALIGNMENT);
+   wiiu->bloom.ps.size    = size;
+   wiiu->bloom.ps.regs.sq_pgm_resources_ps.num_gprs = 6;
+   wiiu->bloom.mvp        = MEM2_alloc(sizeof(*wiiu->bloom.mvp),
+         GX2_UNIFORM_BLOCK_ALIGNMENT);
+   if (!wiiu->bloom.ps.program || !wiiu->bloom.mvp)
+      return false;
+   memcpy(wiiu->bloom.ps.program, code, size);
+   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, wiiu->bloom.ps.program, size);
+   matrix_4x4_identity((*wiiu->bloom.mvp));
+   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_UNIFORM_BLOCK,
+         wiiu->bloom.mvp, sizeof(*wiiu->bloom.mvp));
+   return true;
+}
+
+static unsigned gfx_display_wiiu_bloom_begin(void *data, unsigned dims,
+      bool defer)
+{
+   wiiu_video_t *wiiu = (wiiu_video_t*)data;
+   unsigned small_dims = menu_bloom_dims(VIDEO_SCALE_PACK(
+         wiiu->color_buffer.surface.width, wiiu->color_buffer.surface.height));
+   unsigned i, j;
+   (void)dims;
+   (void)defer;
+   if (wiiu->bloom.failed)
+      return 0;
+   if (!wiiu->bloom.dims)
+   {
+      if (!gx2_bloom_shader(wiiu))
+         goto error;
+      wiiu->bloom.v = MEM2_alloc(MENU_BLOOM_PASSES * 4 * sizeof(*wiiu->bloom.v), GX2_VERTEX_BUFFER_ALIGNMENT);
+      if (!wiiu->bloom.v)
+         goto error;
+      wiiu->bloom.passes = menu_bloom_plan(wiiu->bloom.plan, small_dims, true);
+      for (i = 0; i < wiiu->bloom.passes; i++)
+         for (j = 0; j < 4; j++)
+         {
+            tex_shader_vertex_t *v = &wiiu->bloom.v[i * 4 + j];
+            v->coord.u = (float)(j & 1);
+            v->coord.v = (float)(j >> 1);
+            v->pos.x = v->coord.u * 2.0f - 1.0f;
+            v->pos.y = 1.0f - v->coord.v * 2.0f;
+            memcpy(&v->color.r, wiiu->bloom.plan[i].params,
+                  sizeof(wiiu->bloom.plan[i].params));
+         }
+      GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER,
+            wiiu->bloom.v, MENU_BLOOM_PASSES * 4 * sizeof(*wiiu->bloom.v));
+      for (i = 0; i < 2; i++)
+      {
+         GX2Texture *t = &wiiu->bloom.tex[i];
+         GX2ColorBuffer *cb = &wiiu->bloom.cb[i];
+         t->surface.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+         t->surface.width = VIDEO_SCALE_W(small_dims);
+         t->surface.height = VIDEO_SCALE_H(small_dims);
+         t->surface.depth = 1;
+         t->surface.mipLevels = 1;
+         t->surface.format = GX2_SURFACE_FORMAT_FLOAT_R16_G16_B16_A16;
+         t->surface.use = GX2_SURFACE_USE_TEXTURE | GX2_SURFACE_USE_COLOR_BUFFER;
+         t->viewNumSlices = 1;
+         t->viewNumMips = 1;
+         t->compMap = GX2_COMP_SEL(_R, _G, _B, _A);
+         GX2CalcSurfaceSizeAndAlignment(&t->surface);
+         t->surface.image = MEM2_alloc(t->surface.imageSize, t->surface.alignment);
+         if (!t->surface.image)
+            goto error;
+         GX2Invalidate(GX2_INVALIDATE_MODE_CPU, t->surface.image, t->surface.imageSize);
+         GX2InitTextureRegs(t);
+         cb->surface = t->surface;
+         cb->viewNumSlices = 1;
+         GX2InitColorBufferRegs(cb);
+      }
+      wiiu->bloom.dims = small_dims;
+   }
+   GX2ClearColor(&wiiu->bloom.cb[0], 0, 0, 0, 0);
+   GX2SetColorBuffer(&wiiu->bloom.cb[0], GX2_RENDER_TARGET_0);
+   GX2SetViewport(0, 0, VIDEO_SCALE_W(small_dims), VIDEO_SCALE_H(small_dims), 0, 1);
+   GX2SetScissor(0, 0, VIDEO_SCALE_W(small_dims), VIDEO_SCALE_H(small_dims));
+   return small_dims;
+error:
+   wiiu->bloom.failed = true;
+   return 0;
+}
+
+static void gfx_display_wiiu_bloom_end(void *data, unsigned dims, bool defer)
+{
+   wiiu_video_t *wiiu = (wiiu_video_t*)data;
+   unsigned i;
+   (void)defer;
+   for (i = 0; i < wiiu->bloom.passes; i++)
+   {
+      const menu_bloom_pass_t *pass = &wiiu->bloom.plan[i];
+      bool output                   = pass->dst == MENU_BLOOM_OUTPUT;
+      GX2Texture *source            = &wiiu->bloom.tex[pass->src];
+      unsigned target_dims          = output ? dims : wiiu->bloom.dims;
+      /* Added onto a cleared image is written over it */
+      if (!output && !pass->add)
+         GX2ClearColor(&wiiu->bloom.cb[pass->dst], 0, 0, 0, 0);
+      GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, source->surface.image,
+            source->surface.imageSize);
+      GX2SetColorBuffer(output ? &wiiu->color_buffer
+            : &wiiu->bloom.cb[pass->dst], GX2_RENDER_TARGET_0);
+      GX2SetViewport(0, 0, VIDEO_SCALE_W(target_dims), VIDEO_SCALE_H(target_dims), 0, 1);
+      GX2SetScissor(0, 0, VIDEO_SCALE_W(target_dims), VIDEO_SCALE_H(target_dims));
+      GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
+      GX2SetShader(&tex_shader);
+      GX2SetPixelShader(&wiiu->bloom.ps);
+      GX2SetVertexUniformBlock(1, sizeof(*wiiu->bloom.mvp), wiiu->bloom.mvp);
+      GX2SetAttribBuffer(0, MENU_BLOOM_PASSES * 4 * sizeof(*wiiu->bloom.v), sizeof(*wiiu->bloom.v), wiiu->bloom.v);
+      GX2SetPixelTexture(source, 0);
+      GX2SetPixelSampler(&wiiu->sampler_linear[RARCH_WRAP_EDGE], 0);
+      GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ONE,
+            GX2_BLEND_MODE_ONE, GX2_BLEND_COMBINE_MODE_ADD,
+            GX2_ENABLE, GX2_BLEND_MODE_ZERO, GX2_BLEND_MODE_ONE, GX2_BLEND_COMBINE_MODE_ADD);
+      GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, i * 4, 1);
+   }
+}
+
+/* A quad over the whole of the target from @u0, @v0 to @u1, @v1 of the
+ * source, at @x0 .. @x1 and @y0 .. @y1 of normalised device space,
+ * with the glow's parameters in its colour */
+static void gx2_blur_quad(tex_shader_vertex_t *v,
+      float x0, float y0, float x1, float y1,
+      float u0, float v0, float u1, float v1, const float *params)
+{
+   unsigned j;
+   for (j = 0; j < 4; j++)
+   {
+      v[j].pos.x   = (j & 1)  ? x1 : x0;
+      v[j].pos.y   = (j >> 1) ? y1 : y0;
+      v[j].coord.u = (j & 1)  ? u1 : u0;
+      v[j].coord.v = (j >> 1) ? v1 : v0;
+      memcpy(&v[j].color.r, params, 4 * sizeof(float));
+   }
+}
+
+/* One pass from @src into @cb over @w x @h, its quad @first in the
+ * vertex cache */
+static void gx2_blur_pass(wiiu_video_t *wiiu, GX2Texture *src,
+      GX2ColorBuffer *cb, unsigned w, unsigned h, unsigned first)
+{
+   GX2Invalidate(GX2_INVALIDATE_MODE_TEXTURE, src->surface.image,
+         src->surface.imageSize);
+   GX2SetColorBuffer(cb, GX2_RENDER_TARGET_0);
+   GX2SetViewport(0, 0, w, h, 0, 1);
+   GX2SetScissor(0, 0, w, h);
+   GX2SetPixelTexture(src, 0);
+   GX2DrawEx(GX2_PRIMITIVE_MODE_TRIANGLE_STRIP, 4, first, 1);
+}
+
+static bool gfx_display_wiiu_blur_rect(void *data, unsigned video_dims,
+      int x, int y, unsigned dims, float alpha, float dim)
+{
+   static const float still[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+   wiiu_video_t *wiiu = (wiiu_video_t*)data;
+   menu_bloom_pass_t plan[MENU_BLUR_PASSES];
+   tex_shader_vertex_t *v;
+   float params[4], u0, v0, u1, v1, c;
+   unsigned i, first, blur_size, copy;
+   unsigned cw = wiiu->color_buffer.surface.width;
+   unsigned ch = wiiu->color_buffer.surface.height;
+   float vw    = (float)VIDEO_SCALE_W(video_dims);
+   float vh    = (float)VIDEO_SCALE_H(video_dims);
+   if (     wiiu->blur.failed || !vw || !vh
+         || wiiu->vertex_cache_tex.current + (MENU_BLUR_PASSES + 2) * 4
+            > (unsigned)wiiu->vertex_cache_tex.size)
+      return false;
+   /* The rect in the colour buffer's terms, clipped to it */
+   u0 = (float)x / vw;
+   v0 = (float)y / vh;
+   u1 = (float)(x + (int)VIDEO_SCALE_W(dims)) / vw;
+   v1 = (float)(y + (int)VIDEO_SCALE_H(dims)) / vh;
+   if (u0 < 0.0f) u0 = 0.0f;
+   if (v0 < 0.0f) v0 = 0.0f;
+   if (u1 > 1.0f) u1 = 1.0f;
+   if (v1 > 1.0f) v1 = 1.0f;
+   if ((u1 - u0) * cw < 8.0f || (v1 - v0) * ch < 8.0f)
+      return false;
+   if (!wiiu->blur.dims)
+   {
+      if (!gx2_bloom_shader(wiiu))
+         goto error;
+      blur_size = menu_blur_dims(VIDEO_SCALE_PACK(
+               (unsigned)((u1 - u0) * cw + 0.5f),
+               (unsigned)((v1 - v0) * ch + 0.5f)));
+      for (i = 0; i < 3; i++)
+      {
+         unsigned d         = i == MENU_BLUR_COPY
+            ? MENU_BLUR_COPY_DIMS(blur_size) : blur_size;
+         GX2Texture *t      = &wiiu->blur.tex[i];
+         GX2ColorBuffer *cb = &wiiu->blur.cb[i];
+         t->surface.dim       = GX2_SURFACE_DIM_TEXTURE_2D;
+         t->surface.width     = VIDEO_SCALE_W(d);
+         t->surface.height    = VIDEO_SCALE_H(d);
+         t->surface.depth     = 1;
+         t->surface.mipLevels = 1;
+         t->surface.format    = GX2_SURFACE_FORMAT_FLOAT_R16_G16_B16_A16;
+         t->surface.use       = GX2_SURFACE_USE_TEXTURE
+                              | GX2_SURFACE_USE_COLOR_BUFFER;
+         t->viewNumSlices     = 1;
+         t->viewNumMips       = 1;
+         t->compMap           = GX2_COMP_SEL(_R, _G, _B, _A);
+         GX2CalcSurfaceSizeAndAlignment(&t->surface);
+         t->surface.image = MEM2_alloc(t->surface.imageSize,
+               t->surface.alignment);
+         if (!t->surface.image)
+            goto error;
+         GX2Invalidate(GX2_INVALIDATE_MODE_CPU, t->surface.image,
+               t->surface.imageSize);
+         GX2InitTextureRegs(t);
+         cb->surface       = t->surface;
+         cb->viewNumSlices = 1;
+         GX2InitColorBufferRegs(cb);
+      }
+      wiiu->blur.dims = blur_size;
+   }
+   /* The colour buffer read in place, through a texture of its own */
+   if (wiiu->blur.screen.surface.image != wiiu->color_buffer.surface.image)
+   {
+      wiiu->blur.screen.surface       = wiiu->color_buffer.surface;
+      wiiu->blur.screen.viewNumSlices = 1;
+      wiiu->blur.screen.viewNumMips   = 1;
+      wiiu->blur.screen.compMap       = GX2_COMP_SEL(_R, _G, _B, _A);
+      GX2InitTextureRegs(&wiiu->blur.screen);
+   }
+   blur_size = wiiu->blur.dims;
+   copy  = MENU_BLUR_COPY_DIMS(blur_size);
+
+   /* The halving, the passes and the composite, in the vertex cache */
+   first = wiiu->vertex_cache_tex.current;
+   v     = wiiu->vertex_cache_tex.v + first;
+   gx2_blur_quad(v, -1.0f, 1.0f, 1.0f, -1.0f, u0, v0, u1, v1, still);
+   menu_blur_plan(plan, blur_size);
+   for (i = 0; i < MENU_BLUR_PASSES; i++)
+      gx2_blur_quad(v + (i + 1) * 4, -1.0f, 1.0f, 1.0f, -1.0f,
+            0.0f, 0.0f, 1.0f, 1.0f, plan[i].params);
+   /* The gain darkens the blurred image and fades it in, the blend
+    * factor darkens what it is faded over -
+    * blurred * (1 - dim) * alpha + drawn * (1 - alpha) * (1 - dim) */
+   params[0] = params[1] = params[2] = 0.0f;
+   params[3] = (1.0f - dim) * alpha;
+   gx2_blur_quad(v + (MENU_BLUR_PASSES + 1) * 4,
+         u0 * 2.0f - 1.0f, 1.0f - v0 * 2.0f,
+         u1 * 2.0f - 1.0f, 1.0f - v1 * 2.0f,
+         0.0f, 0.0f, 1.0f, 1.0f, params);
+   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v,
+         (MENU_BLUR_PASSES + 2) * 4 * sizeof(*v));
+   wiiu->vertex_cache_tex.current += (MENU_BLUR_PASSES + 2) * 4;
+
+   GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
+   GX2SetShader(&tex_shader);
+   GX2SetPixelShader(&wiiu->bloom.ps);
+   GX2SetVertexUniformBlock(1, sizeof(*wiiu->bloom.mvp), wiiu->bloom.mvp);
+   GX2SetAttribBuffer(0, wiiu->vertex_cache_tex.size
+         * sizeof(*wiiu->vertex_cache_tex.v),
+         sizeof(*wiiu->vertex_cache_tex.v), wiiu->vertex_cache_tex.v);
+   GX2SetPixelSampler(&wiiu->sampler_linear[RARCH_WRAP_EDGE], 0);
+   /* Each pass writes its whole target */
+   GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ONE,
+         GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD,
+         GX2_ENABLE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO,
+         GX2_BLEND_COMBINE_MODE_ADD);
+   gx2_blur_pass(wiiu, &wiiu->blur.screen,
+         &wiiu->blur.cb[MENU_BLUR_COPY],
+         VIDEO_SCALE_W(copy), VIDEO_SCALE_H(copy), first);
+   for (i = 0; i < MENU_BLUR_PASSES; i++)
+      gx2_blur_pass(wiiu, &wiiu->blur.tex[plan[i].src],
+            &wiiu->blur.cb[plan[i].dst],
+            VIDEO_SCALE_W(blur_size), VIDEO_SCALE_H(blur_size), first + (i + 1) * 4);
+
+   c = 1.0f - (1.0f - alpha) * (1.0f - dim);
+   GX2SetBlendConstantColor(c, c, c, c);
+   GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ONE,
+         GX2_BLEND_MODE_INV_BLEND_FACTOR, GX2_BLEND_COMBINE_MODE_ADD,
+         GX2_ENABLE, GX2_BLEND_MODE_ZERO, GX2_BLEND_MODE_ONE,
+         GX2_BLEND_COMBINE_MODE_ADD);
+   gx2_blur_pass(wiiu, &wiiu->blur.tex[0], &wiiu->color_buffer, cw, ch,
+         first + (MENU_BLUR_PASSES + 1) * 4);
+
+   /* Back to the blend the menu draws with */
+   GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA,
+         GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD,
+         GX2_ENABLE, GX2_BLEND_MODE_SRC_ALPHA, GX2_BLEND_MODE_INV_SRC_ALPHA,
+         GX2_BLEND_COMBINE_MODE_ADD);
+   return true;
+error:
+   wiiu->blur.failed = true;
+   return false;
 }
 
 static void gfx_display_wiiu_scissor_begin(void *data, unsigned video_dims,
@@ -1081,6 +1472,7 @@ static void gx2_set_aspect_ratio(void *data, unsigned aspect_ratio_idx)
 }
 
 static uint32_t gx2_get_flags(void *data);
+static void gx2_views_seed(const wiiu_video_t *wiiu);
 static uintptr_t gx2_load_texture(void *video_data, void *data,
       bool threaded, enum texture_filter_type filter_type);
 
@@ -1187,6 +1579,7 @@ static void *gx2_init(const video_info_t *video)
    GX2InitShader(&sprite_shader);
    GX2InitShader(&ribbon_simple_shader);
    GX2InitShader(&ribbon_shader);
+   GX2InitShader(&ribbon_stars_shader);
    GX2InitShader(&bokeh_shader);
    GX2InitShader(&snow_shader);
    GX2InitShader(&snow_simple_shader);
@@ -1281,7 +1674,7 @@ static void *gx2_init(const video_info_t *video)
    wiiu->vertex_cache.v                = MEM2_alloc(wiiu->vertex_cache.size
          * sizeof(*wiiu->vertex_cache.v), GX2_VERTEX_BUFFER_ALIGNMENT);
 
-   wiiu->vertex_cache_tex.size         = 0x1000;
+   wiiu->vertex_cache_tex.size         = 0x4000;
    wiiu->vertex_cache_tex.current      = 0;
    wiiu->vertex_cache_tex.v            = MEM2_alloc(wiiu->vertex_cache_tex.size
          * sizeof(*wiiu->vertex_cache_tex.v), GX2_VERTEX_BUFFER_ALIGNMENT);
@@ -1384,6 +1777,7 @@ static void *gx2_init(const video_info_t *video)
       type                        = video_shader_parse_type(shader_preset);
       gx2_set_shader(wiiu, type, shader_preset);
    }
+   gx2_views_seed(wiiu);
 
    return wiiu;
 }
@@ -1586,6 +1980,11 @@ static void gx2_render_overlay(void *data)
 
 }
 
+static void gx2_overlay_secondary_display(void *data, bool secondary)
+{
+   ((wiiu_video_t*)data)->overlay_secondary = secondary;
+}
+
 static const video_overlay_interface_t gx2_overlay_interface =
 {
    gx2_overlay_enable,
@@ -1595,6 +1994,7 @@ static const video_overlay_interface_t gx2_overlay_interface =
    gx2_overlay_vertex_geom,
    gx2_overlay_full_screen,
    gx2_overlay_set_alpha,
+   gx2_overlay_secondary_display,
 };
 
 static void gx2_get_overlay_interface(void *data,
@@ -1625,16 +2025,49 @@ enum
    GX2_VIEWS_DRC
 };
 
-/* For get_flags, which has no driver: the last frame with a map was
- * drawn whole */
+/* For get_flags, which has no driver: a map is drawn whole: the last
+ * frame's, or with none what one would get */
 static retro_atomic_int_t gx2_views_fallback;
 
 /* Where the GamePad's touches land, for the input driver */
 static video_views_touch_t gx2_views_touch_map;
+/* A controller-only DRC has no core content beneath the overlay.
+ * Input runs on the app thread even with threaded video. */
+static retro_atomic_int_t gx2_gamepad_output;
+static retro_atomic_int_t gx2_gamepad_present;
+
+void gx2_overlay_gamepad_connected(bool connected)
+{
+   retro_atomic_store_release_int(&gx2_gamepad_present, connected ? 1 : 0);
+}
+
+bool gx2_overlay_uses_gamepad(void)
+{
+   return retro_atomic_load_acquire_int(&gx2_gamepad_output) != 0;
+}
+
+bool gx2_overlay_controller_only(void)
+{
+   return retro_atomic_load_acquire_int(&gx2_gamepad_output) == 2;
+}
 
 bool gx2_views_touch(int16_t x, int16_t y, int16_t *res_x, int16_t *res_y)
 {
    return video_views_touch_point(&gx2_views_touch_map, x, y, res_x, res_y);
+}
+
+bool gx2_views_touch_no_input(int16_t x, int16_t y)
+{
+   video_driver_state_t *video_st = video_state_get_ptr();
+   long w = (long)VIDEO_SCALE_W(video_st->views_frame_dims);
+   long h = (long)VIDEO_SCALE_H(video_st->views_frame_dims);
+   long px, py;
+   if (!video_st->views_fallback)
+      return false;
+   px = ((long)x + 0x7fff) * w / 0xfffe;
+   py = ((long)y + 0x7fff) * h / 0xfffe;
+   return video_views_point_no_input(&video_st->views_core,
+         (int)(px < w ? px : w - 1), (int)(py < h ? py : h - 1));
 }
 
 /* The GamePad's colour buffer, made on first use */
@@ -1681,12 +2114,12 @@ static void gx2_views_drc_free(wiiu_video_t *wiiu)
    wiiu->views.drc.surface.image = NULL;
 }
 
-/* Screens [@first, @first + @screens) of @map laid out on display @d
- * of size @dims, a quad each; published for touches when the GamePad
- * shows it (@touch) */
+/* The screens of @roots of @map and their insets laid out on display
+ * @d of size @dims by @settings, a quad each; published for touches
+ * when the GamePad shows it (@touch) */
 static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
-      unsigned first, unsigned screens, unsigned dims, unsigned d,
-      bool touch)
+      const video_views_layout_settings_t *settings, unsigned roots,
+      unsigned dims, unsigned d, bool touch)
 {
    unsigned i;
    video_views_map_t sub;
@@ -1696,20 +2129,35 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
    GX2Surface *tex   = &wiiu->texture.surface;
 
    wiiu->views.count[d] = 0;
-   if (!video_views_select_screens(map, first, screens, &sub, index))
+   wiiu->views.blank[d] = 0;
+   if (!video_views_select_screens(map, roots, &sub, index))
+   {
+      if (touch)
+         video_views_touch_publish(&gx2_views_touch_map, NULL, NULL, NULL,
+               0, 0);
       return;
+   }
    /* The custom viewport is the TV's */
-   video_driver_views_layout_flat(&sub, dims, d == GX2_VIEWS_TV, &layout);
+   video_driver_views_layout_flat(&sub, settings, dims, d == GX2_VIEWS_TV,
+         &layout);
    for (i = 0; i < layout.num_placements
          && wiiu->views.count[d] < RETRO_VIDEO_VIEWS_MAX; i++)
    {
-      frame_vertex_t *q                = v + wiiu->views.count[d]++ * 4;
-      const struct retro_video_view *rv = &map->views[
-         index[layout.placements[i].view]];
+      frame_vertex_t *q;
+      const video_views_placement_t *p  = &layout.placements[i];
+      const struct retro_video_view *rv = &map->views[index[p->view]];
       float u0 = (float)rv->x / tex->width;
       float v0 = (float)rv->y / tex->height;
       float u1 = (float)(rv->x + rv->width)  / tex->width;
       float v1 = (float)(rv->y + rv->height) / tex->height;
+      if (p->flags & VIDEO_VIEWS_PLACEMENT_BLANK)
+      {
+         if (!(p->flags & VIDEO_VIEWS_PLACEMENT_INSET))
+            continue;
+         wiiu->views.blank[d] |= 1u << wiiu->views.count[d];
+      }
+      wiiu->views.dst[d][wiiu->views.count[d]] = p->dst;
+      q            = v + wiiu->views.count[d]++ * 4;
       q[0].pos.x   = 0.0f; q[0].pos.y   = 0.0f;
       q[1].pos.x   = 1.0f; q[1].pos.y   = 0.0f;
       q[2].pos.x   = 1.0f; q[2].pos.y   = 1.0f;
@@ -1719,9 +2167,6 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
       q[2].coord.u = u1;   q[2].coord.v = v1;
       q[3].coord.u = u0;   q[3].coord.v = v1;
    }
-   /* The placements' rectangles go with their quads */
-   for (i = 0; i < wiiu->views.count[d]; i++)
-      wiiu->views.dst[d][i] = layout.placements[i].dst;
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v,
          wiiu->views.count[d] * 4 * sizeof(*v));
    if (touch)
@@ -1729,11 +2174,25 @@ static void gx2_views_place(wiiu_video_t *wiiu, const video_views_map_t *map,
             dims, wiiu->views.frame_dims);
 }
 
+/* Without a map, whether one would be drawn whole: under a preset, or
+ * once the views' vertices could not be had */
+static bool gx2_views_whole(const wiiu_video_t *wiiu)
+{
+   return wiiu->shader_preset || wiiu->views.failed;
+}
+
+/* Read before the first frame */
+static void gx2_views_seed(const wiiu_video_t *wiiu)
+{
+   retro_atomic_store_release_int(&gx2_views_fallback,
+         gx2_views_whole(wiiu) ? 1 : 0);
+}
+
 /* Whether this frame draws its views: no preset, and the map fits the
  * frame. Sets views.split, the GamePad taking the screens after the
  * first. */
 static bool gx2_views_setup(wiiu_video_t *wiiu,
-      const video_views_map_t *map, bool prefer_drc)
+      const video_views_map_t *map, bool prefer_drc, bool secondary)
 {
    bool views = map->num_views
       && !wiiu->shader_preset
@@ -1745,11 +2204,17 @@ static bool gx2_views_setup(wiiu_video_t *wiiu,
       wiiu->views.v = (frame_vertex_t*)MEM2_alloc(2 * RETRO_VIDEO_VIEWS_MAX
             * 4 * sizeof(frame_vertex_t), GX2_VERTEX_BUFFER_ALIGNMENT);
       views         = wiiu->views.v != NULL;
+      wiiu->views.failed = !views;
    }
    split = views && !prefer_drc && map->num_screens > 1
       && gx2_views_drc_make(wiiu);
    if (!split)
-      gx2_views_drc_free(wiiu);
+   {
+      if (secondary)
+         gx2_views_drc_make(wiiu);
+      else
+         gx2_views_drc_free(wiiu);
+   }
    wiiu->views.split = split;
    if (views != wiiu->views.active)
    {
@@ -1760,8 +2225,9 @@ static bool gx2_views_setup(wiiu_video_t *wiiu,
          video_views_touch_publish(&gx2_views_touch_map, map, NULL, NULL,
                0, 0);
    }
+   /* Without a map, what one would get */
    retro_atomic_store_release_int(&gx2_views_fallback,
-         (map->num_views && !views) ? 1 : 0);
+         (map->num_views ? !views : gx2_views_whole(wiiu)) ? 1 : 0);
    if (views && !wiiu->views.direct_seen)
    {
       wiiu->views.direct_seen = true;
@@ -1778,10 +2244,22 @@ static void gx2_views_draw(wiiu_video_t *wiiu, unsigned d)
    for (i = 0; i < wiiu->views.count[d]; i++)
    {
       const video_views_rect_t *r = &wiiu->views.dst[d][i];
+      bool blank                  = (wiiu->views.blank[d] >> i) & 1;
       GX2SetAttribBuffer(0, 4 * sizeof(*v), sizeof(*v), v + i * 4);
       GX2SetViewport(VIDEO_POS_X(r->pos), VIDEO_POS_Y(r->pos),
             VIDEO_SCALE_W(r->dims), VIDEO_SCALE_H(r->dims), 0.0f, 1.0f);
+      /* Black whatever the texture holds: the blend drops both sides */
+      if (blank)
+         GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_ZERO,
+               GX2_BLEND_MODE_ZERO, GX2_BLEND_COMBINE_MODE_ADD,
+               GX2_ENABLE, GX2_BLEND_MODE_ONE, GX2_BLEND_MODE_ZERO,
+               GX2_BLEND_COMBINE_MODE_ADD);
       GX2DrawEx(GX2_PRIMITIVE_MODE_QUADS, 4, 0, 1);
+      if (blank)
+         GX2SetBlendControl(GX2_RENDER_TARGET_0, GX2_BLEND_MODE_SRC_ALPHA,
+               GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD,
+               GX2_ENABLE, GX2_BLEND_MODE_SRC_ALPHA,
+               GX2_BLEND_MODE_INV_SRC_ALPHA, GX2_BLEND_COMBINE_MODE_ADD);
    }
 }
 
@@ -1807,10 +2285,19 @@ static void gx2_free(void *data)
    GX2SetDRCEnable(GX2_DISABLE);
 
    GX2DestroyShader(&frame_shader);
+   MEM2_free(wiiu->bloom.v);
+   MEM2_free(wiiu->bloom.mvp);
+   MEM2_free(wiiu->bloom.ps.program);
+   MEM2_free(wiiu->bloom.tex[0].surface.image);
+   MEM2_free(wiiu->bloom.tex[1].surface.image);
+   MEM2_free(wiiu->blur.tex[0].surface.image);
+   MEM2_free(wiiu->blur.tex[1].surface.image);
+   MEM2_free(wiiu->blur.tex[2].surface.image);
    GX2DestroyShader(&tex_shader);
    GX2DestroyShader(&sprite_shader);
    GX2DestroyShader(&ribbon_simple_shader);
    GX2DestroyShader(&ribbon_shader);
+   GX2DestroyShader(&ribbon_stars_shader);
    GX2DestroyShader(&bokeh_shader);
    GX2DestroyShader(&snow_shader);
    GX2DestroyShader(&snow_simple_shader);
@@ -1823,6 +2310,7 @@ static void gx2_free(void *data)
    gx2_free_overlay(wiiu);
 #endif
 
+   retro_atomic_store_release_int(&gx2_gamepad_output, 0);
    video_views_touch_publish(&gx2_views_touch_map, NULL, NULL, NULL, 0, 0);
    gx2_views_drc_free(wiiu);
    if (wiiu->views.v)
@@ -1830,7 +2318,9 @@ static void gx2_free(void *data)
 
    MEM2_free(wiiu->ctx_state);
    MEM2_free(wiiu->cmd_buffer);
-   MEM2_free(wiiu->texture.surface.image);
+   video_driver_cached_frame_retire();
+   MEM2_free(wiiu->frame_image[0]);
+   MEM2_free(wiiu->frame_image[1]);
    MEM2_free(wiiu->menu.texture.surface.image);
    if (wiiu->white_texture)
    {
@@ -1841,7 +2331,6 @@ static void gx2_free(void *data)
    MEM2_free(wiiu->menu.v);
    MEM2_free(wiiu->vertex_cache.v);
    MEM2_free(wiiu->vertex_cache_tex.v);
-   MEM2_free(wiiu->menu_shader_vbo);
    MEM2_free(wiiu->menu_shader_ubo);
 
    MEM1_free(wiiu->color_buffer.surface.image);
@@ -1861,7 +2350,13 @@ static bool wiiu_init_frame_textures(wiiu_video_t *wiiu, unsigned width, unsigne
 {
    unsigned i;
 
-   MEM2_free(wiiu->texture.surface.image);
+   /* The cached frame may be a lent image */
+   if (wiiu->frame_image[0] || wiiu->frame_image[1])
+      video_driver_cached_frame_retire();
+   MEM2_free(wiiu->frame_image[0]);
+   MEM2_free(wiiu->frame_image[1]);
+   wiiu->frame_image[0] = wiiu->frame_image[1] = NULL;
+   wiiu->texture.surface.image = NULL;
 
    if (wiiu->shader_preset)
    {
@@ -1899,14 +2394,26 @@ static bool wiiu_init_frame_textures(wiiu_video_t *wiiu, unsigned width, unsigne
    GX2CalcSurfaceSizeAndAlignment(&wiiu->texture.surface);
    GX2InitTextureRegs(&wiiu->texture);
 
-   wiiu->texture.surface.image = MEM2_alloc(wiiu->texture.surface.imageSize,
-                                 wiiu->texture.surface.alignment);
-   memset(wiiu->texture.surface.image, 0x0, wiiu->texture.surface.imageSize);
-   GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, wiiu->texture.surface.image,
-                 wiiu->texture.surface.imageSize);
+   for (i = 0; i < 2; i++)
+   {
+      if (!(wiiu->frame_image[i] = MEM2_alloc(
+                  wiiu->texture.surface.imageSize,
+                  wiiu->texture.surface.alignment)))
+         continue;
+      memset(wiiu->frame_image[i], 0x0, wiiu->texture.surface.imageSize);
+      GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, wiiu->frame_image[i],
+            wiiu->texture.surface.imageSize);
+   }
+   wiiu->frame_slot            = 0;
+   wiiu->texture.surface.image = wiiu->frame_image[0];
 
    if (wiiu->shader_preset)
    {
+      /* The frame as the core made it: width and height move on with
+       * each pass, and an "original" pass is sized from this instead */
+      unsigned orig_width  = width;
+      unsigned orig_height = height;
+
       for (i = 0; i < wiiu->shader_preset->passes; i++)
       {
          struct video_shader_pass *pass = &wiiu->shader_preset->pass[i];
@@ -1925,6 +2432,10 @@ static bool wiiu_init_frame_textures(wiiu_video_t *wiiu, unsigned width, unsigne
                width = pass->fbo.abs_x;
                break;
 
+            case RARCH_SCALE_ORIGINAL:
+               width = orig_width * pass->fbo.scale_x;
+               break;
+
             default:
                break;
          }
@@ -1941,6 +2452,10 @@ static bool wiiu_init_frame_textures(wiiu_video_t *wiiu, unsigned width, unsigne
 
             case RARCH_SCALE_ABSOLUTE:
                height = pass->fbo.abs_y;
+               break;
+
+            case RARCH_SCALE_ORIGINAL:
+               height = orig_height * pass->fbo.scale_y;
                break;
 
             default:
@@ -2116,7 +2631,9 @@ static void gx2_update_uniform_block(wiiu_video_t *wiiu,
          GX2Surface *source   = (pass > 0) ? &wiiu->pass[pass - 1].texture.surface : &wiiu->texture.surface;
          float w              = source->width;
          float h              = source->height;
-         if (pass == 0 && wiiu->shader_preset->sim_source_dims)
+         if (pass < GFX_MAX_SHADERS
+               && wiiu->shader_preset->pass[pass].use_simulated_res
+               && wiiu->shader_preset->sim_source_dims)
          {
             w                 = VIDEO_SCALE_W(wiiu->shader_preset->sim_source_dims);
             h                 = VIDEO_SCALE_H(wiiu->shader_preset->sim_source_dims);
@@ -2213,6 +2730,73 @@ static void gx2_update_uniform_block(wiiu_video_t *wiiu,
    GX2Invalidate(GX2_INVALIDATE_MODE_CPU_UNIFORM_BLOCK, ubo, size);
 }
 
+/* A frame into the frame texture's image the last frame does not show,
+ * which then becomes the shown one: copied there, or already there when
+ * the core wrote it into that image as lent. */
+static void gx2_frame_upload(wiiu_video_t *wiiu, const void *frame,
+      unsigned width, unsigned height, unsigned pitch)
+{
+   unsigned i;
+   unsigned next = wiiu->frame_slot ^ 1;
+   /* A frame the core wrote into the image it was lent is shown
+    * from there */
+   bool     lent = wiiu->frame_image[next]
+      && frame == wiiu->frame_image[next]
+      && pitch == wiiu->texture.surface.pitch * sizeof(uint32_t);
+
+   if (     !lent
+         && (    (width  != wiiu->texture.surface.width)
+              || (height != wiiu->texture.surface.height)))
+   {
+      wiiu_init_frame_textures(wiiu, width, height);
+      next = wiiu->frame_slot ^ 1;
+   }
+
+   wiiu->width  = width;
+   wiiu->height = height;
+
+   if (!wiiu->frame_image[next])
+      next = wiiu->frame_slot;
+
+   if (!wiiu->frame_image[next] || lent)
+      ;
+   else if (wiiu->rgb32)
+   {
+      const uint8_t *src = (const uint8_t*)frame;
+      uint8_t       *dst = (uint8_t*)wiiu->frame_image[next];
+      size_t   dst_pitch = wiiu->texture.surface.pitch * sizeof(uint32_t);
+
+      for (i = 0; i < height; i++)
+      {
+         memcpy(dst, src, width * sizeof(uint32_t));
+         dst += dst_pitch;
+         src += pitch;
+      }
+   }
+   else
+   {
+      const uint16_t *src = frame;
+      uint16_t       *dst = (uint16_t *)wiiu->frame_image[next];
+
+      for (i = 0; i < height; i++)
+      {
+         unsigned j;
+
+         for (j = 0; j < width; j++)
+            dst[j] = __builtin_bswap16(src[j]);
+
+         dst += wiiu->texture.surface.pitch;
+         src += pitch / 2;
+      }
+   }
+
+   if (wiiu->frame_image[next])
+      GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE,
+            wiiu->frame_image[next], wiiu->texture.surface.imageSize);
+   wiiu->frame_slot            = next;
+   wiiu->texture.surface.image = wiiu->frame_image[next];
+}
+
 static bool gx2_frame(void *data, const void *frame,
       unsigned dims, uint64_t frame_count,
       unsigned pitch, const char *msg, video_frame_info_t *video_info)
@@ -2231,6 +2815,12 @@ static bool gx2_frame(void *data, const void *frame,
       &video_info->osd_stat_params;
    bool statistics_show           = video_info->statistics_show;
    bool views                     = false;
+#ifdef HAVE_OVERLAY
+   bool secondary = wiiu->overlay_enable && wiiu->overlay_secondary
+      && !wiiu->menu.enable && retro_atomic_load_acquire_int(&gx2_gamepad_present);
+#else
+   bool secondary = false;
+#endif
 
    if (wiiu->vsync)
    {
@@ -2258,12 +2848,13 @@ static bool gx2_frame(void *data, const void *frame,
    if (frame)
       wiiu->views.frame_dims = dims;
    views = gx2_views_setup(wiiu, &video_info->views,
-         video_info->video_wiiu_prefer_drc);
+         video_info->video_wiiu_prefer_drc, secondary);
+   secondary = secondary && wiiu->views.drc.surface.image;
 
    if (wiiu->should_resize)
       gx2_update_viewport(wiiu);
 
-   if (wiiu->views.split)
+   if (wiiu->views.drc.surface.image)
       GX2ClearColor(&wiiu->views.drc, 0.0f, 0.0f, 0.0f, 1.0f);
    GX2ClearColor(&wiiu->color_buffer, 0.0f, 0.0f, 0.0f, 1.0f);
    /* Can't call GX2ClearColor after GX2SetContextState for whatever reason */
@@ -2271,64 +2862,24 @@ static bool gx2_frame(void *data, const void *frame,
 
    if (frame)
    {
-      if (    (width  != wiiu->texture.surface.width)
-           || (height != wiiu->texture.surface.height))
-         wiiu_init_frame_textures(wiiu, width, height);
-
-      wiiu->width  = width;
-      wiiu->height = height;
-
-      if (wiiu->rgb32)
-      {
-         const uint32_t *src = frame;
-         uint32_t       *dst = (uint32_t *)wiiu->texture.surface.image;
-
-         for (i = 0; i < height; i++)
-         {
-            uint32_t j;
-
-            for (j = 0; j < width; j++)
-               dst[j] = src[j];
-
-            dst += wiiu->texture.surface.pitch;
-            src += pitch / 4;
-         }
-      }
-      else
-      {
-         const uint16_t *src = frame;
-         uint16_t       *dst = (uint16_t *)wiiu->texture.surface.image;
-
-         for (i = 0; i < height; i++)
-         {
-            unsigned j;
-
-            for (j = 0; j < width; j++)
-               dst[j] = __builtin_bswap16(src[j]);
-
-            dst += wiiu->texture.surface.pitch;
-            src += pitch / 2;
-         }
-      }
-
-      GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, wiiu->texture.surface.image,
-                    wiiu->texture.surface.imageSize);
-
+      gx2_frame_upload(wiiu, frame, width, height, pitch);
       gx2_set_tex_coords(wiiu->v, &wiiu->texture, 0, 0, width, height, wiiu->rotation);
    }
 
    if (views)
    {
       const video_views_map_t *map = &video_info->views;
+      unsigned roots               = video_views_roots(map);
       unsigned tv_dims             = VIDEO_SCALE_PACK(
             wiiu->color_buffer.surface.width,
             wiiu->color_buffer.surface.height);
       /* The GamePad's touches land on what it shows */
-      gx2_views_place(wiiu, map, 0,
-            wiiu->views.split ? 1 : map->num_screens, tv_dims,
+      gx2_views_place(wiiu, map, &video_info->views_settings,
+            wiiu->views.split ? (roots & 1u) : roots, tv_dims,
             GX2_VIEWS_TV, !wiiu->views.split);
       if (wiiu->views.split)
-         gx2_views_place(wiiu, map, 1, map->num_screens - 1,
+         gx2_views_place(wiiu, map, &video_info->views_settings,
+               roots & ~1u,
                VIDEO_SCALE_PACK(GX2_VIEWS_DRC_WIDTH, GX2_VIEWS_DRC_HEIGHT),
                GX2_VIEWS_DRC, true);
    }
@@ -2545,7 +3096,23 @@ static bool gx2_frame(void *data, const void *frame,
 
 #ifdef HAVE_OVERLAY
    if (wiiu->overlay_enable)
+   {
+      if (secondary)
+      {
+         GX2SetColorBuffer(&wiiu->views.drc, GX2_RENDER_TARGET_0);
+         GX2SetViewport(0, 0, GX2_VIEWS_DRC_WIDTH, GX2_VIEWS_DRC_HEIGHT, 0, 1);
+         GX2SetScissor(0, 0, GX2_VIEWS_DRC_WIDTH, GX2_VIEWS_DRC_HEIGHT);
+      }
       gx2_render_overlay(wiiu);
+      if (secondary)
+      {
+         unsigned w = wiiu->color_buffer.surface.width;
+         unsigned h = wiiu->color_buffer.surface.height;
+         GX2SetColorBuffer(&wiiu->color_buffer, GX2_RENDER_TARGET_0);
+         GX2SetViewport(0, 0, w, h, 0, 1);
+         GX2SetScissor(0, 0, w, h);
+      }
+   }
 #endif
 
 #ifdef HAVE_MENU
@@ -2564,6 +3131,7 @@ static bool gx2_frame(void *data, const void *frame,
 
    wiiu->vertex_cache.current     = 0;
    wiiu->vertex_cache_tex.current = 0;
+   wiiu->ribbon_vertices = 0;
    GX2SetAttribBuffer(0, wiiu->vertex_cache.size * sizeof(*wiiu->vertex_cache.v),
                       sizeof(*wiiu->vertex_cache.v), wiiu->vertex_cache.v);
    GX2SetPixelSampler(&wiiu->sampler_linear[RARCH_WRAP_EDGE],
@@ -2605,7 +3173,12 @@ static bool gx2_frame(void *data, const void *frame,
    if (wiiu->menu.enable)
       GX2DrawDone();
 
-   GX2CopyColorBufferToScanBuffer(wiiu->views.split
+#ifdef HAVE_OVERLAY
+   /* Only the output that was actually presented owns raw touches. */
+   retro_atomic_store_release_int(&gx2_gamepad_output,
+         secondary ? (wiiu->views.split ? 1 : 2) : 0);
+#endif
+   GX2CopyColorBufferToScanBuffer(wiiu->views.drc.surface.image
          ? &wiiu->views.drc : &wiiu->color_buffer, GX2_SCAN_TARGET_DRC);
    GX2CopyColorBufferToScanBuffer(&wiiu->color_buffer, GX2_SCAN_TARGET_TV);
 
@@ -2861,6 +3434,10 @@ static bool gx2_bc_to_format(enum texture_gpu_format fmt,
          *out = GX2_SURFACE_FORMAT_UNORM_BC2; *block_bytes = 16; return true;
       case TEXTURE_GPU_FORMAT_BC3:
          *out = GX2_SURFACE_FORMAT_UNORM_BC3; *block_bytes = 16; return true;
+      case TEXTURE_GPU_FORMAT_BC4:
+         *out = GX2_SURFACE_FORMAT_UNORM_BC4; *block_bytes = 8;  return true;
+      case TEXTURE_GPU_FORMAT_BC5:
+         *out = GX2_SURFACE_FORMAT_UNORM_BC5; *block_bytes = 16; return true;
       default:
          break;
    }
@@ -2907,7 +3484,13 @@ static uintptr_t gx2_load_texture_compressed(void *video_data,
    texture->surface.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
    texture->surface.format   = f;
    texture->viewNumSlices    = 1;
-   texture->compMap          = GX2_COMP_SEL(_R, _G, _B, _A);
+   /* BC4/BC5 store only R / RG: missing channels read 0, alpha 1 */
+   if (tc->format == TEXTURE_GPU_FORMAT_BC4)
+      texture->compMap       = GX2_COMP_SEL(_R, _0, _0, _1);
+   else if (tc->format == TEXTURE_GPU_FORMAT_BC5)
+      texture->compMap       = GX2_COMP_SEL(_R, _G, _0, _1);
+   else
+      texture->compMap       = GX2_COMP_SEL(_R, _G, _B, _A);
 
    GX2CalcSurfaceSizeAndAlignment(&texture->surface);
    GX2InitTextureRegs(texture);
@@ -2939,6 +3522,30 @@ static uintptr_t gx2_load_texture_compressed(void *video_data,
    return (uintptr_t)texture;
 }
 
+/* The frame texture's image the last frame does not show: the frame
+ * before it, which GX2WaitForFlip() in that last frame saw finished.
+ * XRGB8888 only, at the texture's own size - an RGB565 frame is
+ * byte-swapped on its way in. */
+static bool gx2_get_current_software_framebuffer(void *data,
+      struct retro_framebuffer *fb)
+{
+   wiiu_video_t *wiiu = (wiiu_video_t*)data;
+   unsigned next;
+
+   if (     !wiiu || !fb || !wiiu->rgb32
+         || fb->width  != wiiu->texture.surface.width
+         || fb->height != wiiu->texture.surface.height)
+      return false;
+   next = wiiu->frame_slot ^ 1;
+   if (!wiiu->frame_image[next])
+      return false;
+   fb->data         = wiiu->frame_image[next];
+   fb->pitch        = wiiu->texture.surface.pitch * sizeof(uint32_t);
+   fb->format       = RETRO_PIXEL_FORMAT_XRGB8888;
+   fb->memory_flags = RETRO_MEMORY_TYPE_CACHED;
+   return true;
+}
+
 static const video_poke_interface_t gx2_poke_interface = {
    gx2_get_flags,
    gx2_load_texture,
@@ -2959,7 +3566,7 @@ static const video_poke_interface_t gx2_poke_interface = {
    NULL, /* show_mouse */
    NULL, /* grab_mouse_toggle */
    gx2_get_current_shader,
-   NULL, /* get_current_software_framebuffer */
+   gx2_get_current_software_framebuffer,
    NULL, /* get_hw_render_interface */
    NULL, /* set_hdr_menu_nits */
    NULL, /* set_hdr_paper_white_nits */
@@ -3049,5 +3656,13 @@ gfx_display_ctx_driver_t gfx_display_ctx_wiiu = {
    true,
    true,
    gfx_display_wiiu_scissor_begin,
-   gfx_display_wiiu_scissor_end
+   gfx_display_wiiu_scissor_end,
+   NULL,
+   gfx_display_wiiu_bloom_begin,
+   gfx_display_wiiu_bloom_end,
+   NULL,
+   gfx_display_wiiu_effect_install,
+   NULL,                                     /* media_shader_draw */
+   gfx_display_wiiu_blur_rect,
+   NULL /* music_upload_row */,
 };

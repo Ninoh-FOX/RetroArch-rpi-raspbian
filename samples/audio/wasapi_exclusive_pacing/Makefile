@@ -11,13 +11,11 @@ TARGET    := wasapi_exclusive_pacing_test
 GEN       := wasapi_sim.c
 SOURCES_C := wasapi_exclusive_pacing_test.c fake_wasapi.c stubs_retroarch.c $(GEN) \
 	../../../audio/audio_upmix.c \
-	../../../audio/audio_binaural.c \
 	$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_frame.c \
 	$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_decode.c \
 	$(LIBRETRO_COMM_DIR)/formats/ac3/rac3_encode.c \
 	$(LIBRETRO_COMM_DIR)/formats/iec61937/iec61937.c \
 	$(LIBRETRO_COMM_DIR)/lists/string_list.c \
-	$(LIBRETRO_COMM_DIR)/queues/fifo_queue.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/rthreads.c \
 	$(LIBRETRO_COMM_DIR)/rthreads/retro_eventcount.c \
 	$(LIBRETRO_COMM_DIR)/queues/retro_spsc.c \
@@ -47,12 +45,21 @@ $(GEN): $(WASAPI_SRC)
 	    -e 's|#include "../common/mmdevice_common_inline.h"||' \
 	    -e 's|#include "../common/wasapi.h"||' \
 	    -e 's|#include "../audio_driver.h"|#include "$(CORE_DIR)/audio/audio_driver.h"|' \
+	    -e 's|#include "../device_list.h"|#include "$(CORE_DIR)/audio/device_list.h"|' \
 	    -e 's|#include "../../verbosity.h"|#include "$(CORE_DIR)/verbosity.h"|' \
 	    -e 's|#include "../../configuration.h"|#include "$(CORE_DIR)/configuration.h"|' \
 	    $< > $@
 
+threadless_write_test.o: $(GEN)
+
+threadless_write_test: threadless_write_test.o $(filter-out wasapi_exclusive_pacing_test.o wasapi_sim.o,$(OBJS))
+	$(CC) -o $@ $^ $(LDFLAGS) -lm -lpthread
+
 threadless-check: $(GEN)
 	$(CC) $(CFLAGS) -UHAVE_THREADS -std=gnu99 -Werror=implicit-function-declaration -fsyntax-only $(GEN)
+
+threadless-run: threadless_write_test
+	./threadless_write_test
 
 $(TARGET): $(OBJS)
 	$(CC) -o $@ $(OBJS) $(LDFLAGS) -lm -lpthread
@@ -66,6 +73,6 @@ $(SAMPLE_OBJDIR)/%.o: $$(call sample_src,$$*).c
 
 clean:
 	rm -rf $(SAMPLE_OBJDIR)
-	rm -f $(OBJS) $(TARGET) $(GEN)
+	rm -f $(OBJS) $(TARGET) $(GEN) threadless_write_test.o threadless_write_test
 
 .PHONY: all clean threadless-check

@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <memalign.h>
 
 #include <retro_inline.h>
 #include <string/stdstring.h>
@@ -300,9 +301,59 @@ static void sdl3_stream_upload(sdl3_tex_t *target, const void *src,
    SDL_UnlockTexture(target->tex);
 }
 
+static void sdl3_menu_lend_close(sdl3_video_t *vid)
+{
+   if (!vid->menu_lend.pixels)
+      return;
+   SDL_UnlockTexture(vid->menu.tex);
+   memset(&vid->menu_lend, 0, sizeof(vid->menu_lend));
+}
+
+/* Final writes go straight into a matching native texture. Converted
+ * formats keep the cached source the widening path reads. */
+static void *sdl3_get_menu_framebuffer(void *data, bool rgb32,
+      unsigned dims, size_t *pitch)
+{
+   sdl3_video_t *vid = (sdl3_video_t*)data;
+   unsigned bpp = rgb32 ? 4 : 2;
+   void *pixels;
+   int row_pitch;
+   if (!vid || !pitch || !VIDEO_SCALE_W(dims) || !VIDEO_SCALE_H(dims))
+      return NULL;
+   if (vid->menu_lend.pixels && (vid->menu_lend.dims != dims
+            || vid->menu_lend.rgb32 != rgb32))
+      sdl3_menu_lend_close(vid);
+   if (!vid->menu.tex || vid->menu.w != VIDEO_SCALE_W(dims)
+         || vid->menu.h != VIDEO_SCALE_H(dims) || vid->menu.rgb32 != rgb32
+         || vid->menu.widen != SDL_PIXELFORMAT_UNKNOWN)
+      return NULL;
+   if (!vid->menu_lend.pixels)
+   {
+      if (!SDL_LockTexture(vid->menu.tex, NULL, &pixels, &row_pitch))
+         return NULL;
+      if (row_pitch <= 0 || (size_t)row_pitch < (size_t)VIDEO_SCALE_W(dims) * bpp
+            || (unsigned)row_pitch % bpp)
+      {
+         SDL_UnlockTexture(vid->menu.tex);
+         return NULL;
+      }
+      vid->menu_lend.pixels = pixels;
+      vid->menu_lend.pitch = (size_t)row_pitch;
+      vid->menu_lend.dims = dims;
+      vid->menu_lend.rgb32 = rgb32;
+   }
+   *pitch = vid->menu_lend.pitch;
+   return vid->menu_lend.pixels;
+}
+
+static void sdl3_views_init(sdl3_video_t *vid);
+static bool sdl3_views_whole(const sdl3_video_t *vid, unsigned stereo,
+      bool ui);
+
 static void *sdl3_gfx_init(const video_info_t *video)
 {
    int i;
+   unsigned stereo;
    sdl3_video_t *vid = NULL;
 
    sdl3_set_app_metadata();
@@ -353,6 +404,12 @@ static void *sdl3_gfx_init(const video_info_t *video)
 
    sdl3_input_driver(config_get_ptr()->arrays.input_joypad_driver);
 
+   /* Read before the first frame */
+   stereo = config_get_ptr()->uints.video_stereo_mode;
+   if (stereo != VIDEO_STEREO_MODE_2D)
+      sdl3_views_init(vid);
+   retro_atomic_store_release_int(&vid->views.fallback,
+         sdl3_views_whole(vid, stereo, false) ? 1 : 0);
    retro_atomic_store_release_int(&vid->views.allowed, 1);
 
    return vid;
@@ -501,6 +558,8 @@ struct sdl3_views_draw
 static void sdl3_views_draw_direct(sdl3_video_t *vid,
       const struct sdl3_views_draw *d, unsigned view,
       const video_views_rect_t *dst, const video_views_rect_t *cut);
+static void sdl3_views_fill(sdl3_video_t *vid,
+      const video_views_rect_t *cut, unsigned alpha);
 static bool sdl3_views_target_make(sdl3_video_t *vid, SDL_Texture **t,
       unsigned dims);
 static bool sdl3_views_target_retire(sdl3_video_t *vid, SDL_Texture **t);
@@ -513,18 +572,20 @@ static bool sdl3_display_geometry_reserve(sdl3_video_t *vid,
 #define VV_FN(name)                     sdl3_vv_##name
 #define VV_DRV                          sdl3_video_t
 #define VV_CHAIN                        void
-#define VV_CREATE_STOCK(drv)            ((void*)(drv))
+#define VV_CREATE_STOCK(drv, n)         ((void*)(drv))
 #define VV_SYNC_PARAMS(drv, c)          ((void)0)
 #define VV_DRAW                         struct sdl3_views_draw
-#define VV_DIRECT(p, d, v, r, c)        sdl3_views_draw_direct(p, d, v, r, c)
+#define VV_DIRECT(p, d, v, r, c, n)     sdl3_views_draw_direct(p, d, v, r, c)
 #define VV_PASS(p, d, f, r, c, a)       ((void)0)
+#define VV_ALPHA(p, d, a)               ((p)->views.alpha = ((a) < 255) ? (a) : 0)
+#define VV_FILL(p, d, c, a)             sdl3_views_fill(p, c, a)
 #define VV_TARGET                       SDL_Texture *
 #define VV_TARGET_MAKE(drv, t, dims)    sdl3_views_target_make(drv, t, dims)
 #define VV_TARGET_RETIRE(drv, t)        sdl3_views_target_retire(drv, t)
 #include "../video_views_draw.h"
 
-/* The premultiplied blend, found on first use: most sessions never
- * draw views */
+/* The premultiplied blend, found on first use or in a stereo mode:
+ * most sessions never draw views */
 static void sdl3_views_init(sdl3_video_t *vid)
 {
    SDL_Texture *probe;
@@ -544,6 +605,17 @@ static void sdl3_views_init(sdl3_video_t *vid)
    if (!vid->views.layer)
       RARCH_LOG("[SDL3] Views drawn without the UI layer: the renderer "
             "blends no premultiplied colour.\n");
+}
+
+/* Without a map, whether one would be drawn whole: in anaglyph, after
+ * a view could not be written, and with @ui in each eye once the layer
+ * is known missing */
+static bool sdl3_views_whole(const sdl3_video_t *vid, unsigned stereo,
+      bool ui)
+{
+   return vid->views.write_failed
+      || stereo == VIDEO_STEREO_MODE_ANAGLYPH
+      || (vid->views.tried && !vid->views.layer && ui);
 }
 
 static bool sdl3_views_target_retire(sdl3_video_t *vid, SDL_Texture **t)
@@ -664,12 +736,30 @@ static void sdl3_views_draw_direct(sdl3_video_t *vid,
       r.w     = r.h;
       r.h     = w;
    }
+   SDL_SetTextureBlendMode(vid->views.tex[view], vid->views.alpha
+         ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+   SDL_SetTextureAlphaModFloat(vid->views.tex[view], vid->views.alpha
+         ? (float)vid->views.alpha / 255.0f : 1.0f);
    if (clip)
       SDL_SetRenderClipRect(vid->renderer, &c);
    SDL_RenderTextureRotated(vid->renderer, vid->views.tex[view], NULL, &r,
          vid->rotation, NULL, SDL_FLIP_NONE);
    if (clip)
       SDL_SetRenderClipRect(vid->renderer, NULL);
+}
+
+/* @cut black at @alpha, for a blank inset */
+static void sdl3_views_fill(sdl3_video_t *vid,
+      const video_views_rect_t *cut, unsigned alpha)
+{
+   SDL_FRect c;
+   sdl3_views_frect(cut, &c);
+   SDL_SetRenderDrawBlendMode(vid->renderer, (alpha < 255)
+         ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE);
+   SDL_SetRenderDrawColor(vid->renderer, 0, 0, 0, (Uint8)alpha);
+   SDL_RenderFillRect(vid->renderer, &c);
+   SDL_SetRenderDrawBlendMode(vid->renderer, SDL_BLENDMODE_NONE);
+   SDL_SetRenderDrawColor(vid->renderer, 0, 0, 0, 255);
 }
 
 /* Whether the UI is drawn this frame into the layer per eye: @menu the
@@ -687,19 +777,23 @@ static bool sdl3_views_ui_wanted(sdl3_video_t *vid,
 }
 
 /* Whether this frame draws its views, with each drawn view's chain
- * picked and the rectangle its first placement takes, and in *blend
- * whether into the canvas. Drawn whole for anaglyph, whose colours no
+ * picked and the rectangle its first placement takes, in *blend
+ * whether into the canvas, and in *fallback whether a map, sent or
+ * not, is drawn whole. Drawn whole for anaglyph, whose colours no
  * blend makes, and when the UI would need a layer the renderer can't
  * blend. */
 static bool sdl3_views_setup(sdl3_video_t *vid,
       video_frame_info_t *video_info, const char *msg, bool *blend,
-      void **chains, video_views_rect_t *rects)
+      bool *fallback, void **chains, video_views_rect_t *rects,
+      video_views_picks_t *picks)
 {
-   bool views;
+   bool views, whole;
    const video_views_layout_t *layout = &video_info->views_layout;
-   bool offscreen = video_info->views.num_views && layout->offscreen;
+   bool offscreen  = video_info->views.num_views && layout->offscreen;
+   unsigned stereo = video_info->views_settings.stereo_mode;
 
-   if (video_info->views.num_views && !vid->views.tried)
+   if (     (video_info->views.num_views || stereo != VIDEO_STEREO_MODE_2D)
+         && !vid->views.tried)
       sdl3_views_init(vid);
    *blend = offscreen
       && layout->stereo_mode == VIDEO_STEREO_MODE_INTERLACED
@@ -717,8 +811,16 @@ static bool sdl3_views_setup(sdl3_video_t *vid,
       && video_views_fit_frame(&video_info->views, vid->views.frame_dims)
       && sdl3_vv_pick_chains(vid, &vid->views.chains, &video_info->views,
             layout, true, *blend || !layout->offscreen,
-            *blend ? layout->canvas_dims : video_info->dims, chains, rects);
+            *blend ? layout->canvas_dims : video_info->dims, chains, rects,
+            picks);
    *blend = views && *blend;
+   /* Without a map, what one would get */
+   whole = sdl3_views_whole(vid, stereo, sdl3_views_ui_wanted(vid,
+            video_info, msg,
+               stereo == VIDEO_STEREO_MODE_SBS_HALF
+            || stereo == VIDEO_STEREO_MODE_SBS_FULL
+            || stereo == VIDEO_STEREO_MODE_TOP_BOTTOM));
+   *fallback = video_info->views.num_views ? !views : whole;
    if (views && !vid->views.direct_seen)
    {
       vid->views.direct_seen = true;
@@ -800,7 +902,8 @@ static void sdl3_views_render(sdl3_video_t *vid)
    else
       SDL_SetRenderViewport(vid->renderer, NULL);
    sdl3_vv_draw_placements(vid, &d, layout, vid->views.drawn,
-         blend || !layout->offscreen, dims, true);
+         blend || !layout->offscreen, dims, &vid->views.picks,
+         vid->views.picks.stocked);
    if (blend)
    {
       SDL_FRect src;
@@ -905,13 +1008,14 @@ static void sdl3_views_ui_end(sdl3_video_t *vid,
 static void sdl3_views_menu_rect(sdl3_video_t *vid, SDL_FRect *out)
 {
    struct video_viewport vp;
-   memset(&vp, 0, sizeof(vp));
+   vp.pos       = 0;
+   vp.dims      = 0;
    vp.full_dims = vid->vp.full_dims;
    video_driver_update_viewport(&vp, false, vid->video.force_aspect, true);
-   out->x = (float)VIDEO_POS_X(vp.pos);
-   out->y = (float)VIDEO_POS_Y(vp.pos);
-   out->w = (float)VIDEO_SCALE_W(vp.dims);
-   out->h = (float)VIDEO_SCALE_H(vp.dims);
+   out->x       = (float)VIDEO_POS_X(vp.pos);
+   out->y       = (float)VIDEO_POS_Y(vp.pos);
+   out->w       = (float)VIDEO_SCALE_W(vp.dims);
+   out->h       = (float)VIDEO_SCALE_H(vp.dims);
 }
 
 static void sdl3_set_view_count(void *data, unsigned count)
@@ -1024,6 +1128,129 @@ static void sdl3_render_ui(sdl3_video_t *vid, const char *msg,
    SDL_SetRenderViewport(vid->renderer, &saved_vp);
 }
 
+/* Whether @frame lies in the texture lent to the core */
+static bool sdl3_sw_lend_holds(const sdl3_video_t *vid, const void *frame)
+{
+   uintptr_t base = (uintptr_t)vid->sw_lend.pixels;
+   uintptr_t p    = (uintptr_t)frame;
+   return base && p >= base && p - base
+      < VIDEO_SCALE_H(vid->sw_lend.dims) * vid->sw_lend.pitch;
+}
+
+/* Unlocked, its memory gone: a cached frame in it goes first */
+static void sdl3_sw_lend_close(sdl3_video_t *vid, bool retire)
+{
+   if (!vid->sw_lend.pixels)
+      return;
+   if (retire)
+      video_driver_cached_frame_retire();
+   SDL_UnlockTexture(vid->frame.tex);
+   vid->sw_lend.pixels = NULL;
+}
+
+/* A frame pushed with the texture lent. True when it is the loan, now
+ * in the texture. A window of the loan comes out into scratch first;
+ * one that cannot be is dropped, *frame NULL. A core pushing windows
+ * is lent no more. */
+static bool sdl3_sw_lend_take(sdl3_video_t *vid, const void **frame,
+      unsigned dims, unsigned *pitch)
+{
+   bool held;
+   if (!vid->sw_lend.pixels)
+      return false;
+   held = sdl3_sw_lend_holds(vid, *frame);
+   if (     *frame == vid->sw_lend.pixels && dims == vid->sw_lend.dims
+         && *pitch == vid->sw_lend.pitch)
+   {
+      sdl3_sw_lend_close(vid, true);
+      return true;
+   }
+   if (held)
+   {
+      unsigned y;
+      unsigned bpp      = vid->video.rgb32 ? 4 : 2;
+      size_t tight      = (size_t)VIDEO_SCALE_W(dims) * bpp;
+      size_t rows       = VIDEO_SCALE_H(dims);
+      size_t room       = VIDEO_SCALE_H(vid->sw_lend.dims) * vid->sw_lend.pitch
+         - (size_t)((uintptr_t)*frame - (uintptr_t)vid->sw_lend.pixels);
+      const uint8_t *in = (const uint8_t*)*frame;
+      if (     !tight || !rows || room < tight
+            || rows * tight > vid->sw_lend.scratch_size
+            || (rows - 1) * (size_t)*pitch > room - tight)
+         *frame = NULL;
+      else
+      {
+         for (y = 0; y < rows; y++, in += *pitch)
+            memcpy(vid->sw_lend.scratch + y * tight, in, tight);
+         *frame = vid->sw_lend.scratch;
+         *pitch = (unsigned)tight;
+      }
+      /* The texture goes to the window's size for this and would have
+       * to be remade, blank, for every loan: not lent at this size again */
+      vid->sw_lend.declined_dims = vid->sw_lend.dims;
+   }
+   sdl3_sw_lend_close(vid, held);
+   return false;
+}
+
+/* Lends the frame texture itself where SDL hands out memory at the
+ * frame's tight pitch and the format needs no widening. Write only:
+ * what SDL hands out may be a mapping that reads back slowly or not at
+ * all. A loan left open across a dupe is lent again. */
+static bool sdl3_get_current_software_framebuffer(void *data,
+      struct retro_framebuffer *fb)
+{
+   sdl3_video_t *vid = (sdl3_video_t*)data;
+   unsigned dims, bpp;
+   size_t tight, size;
+   void *pixels;
+   int pitch;
+
+   if (     !vid || !fb || !vid->renderer || !fb->width || !fb->height
+         || (fb->access_flags & RETRO_MEMORY_ACCESS_READ))
+      return false;
+   dims  = VIDEO_SCALE_PACK(fb->width, fb->height);
+   bpp   = vid->video.rgb32 ? 4 : 2;
+   tight = (size_t)fb->width * bpp;
+   if (vid->sw_lend.pixels && vid->sw_lend.dims != dims)
+      sdl3_sw_lend_close(vid, false);
+   if (!vid->sw_lend.pixels)
+   {
+      if (vid->sw_lend.declined_dims == dims)
+         return false;
+      size = tight * fb->height;
+      if (size > vid->sw_lend.scratch_size)
+      {
+         uint8_t *tmp = (uint8_t*)realloc(vid->sw_lend.scratch, size);
+         if (!tmp)
+            return false;
+         vid->sw_lend.scratch      = tmp;
+         vid->sw_lend.scratch_size = size;
+      }
+      sdl3_refresh_input_size(vid, false, vid->video.rgb32,
+            fb->width, fb->height);
+      if (     !vid->frame.tex
+            || vid->frame.widen != SDL_PIXELFORMAT_UNKNOWN
+            || !SDL_LockTexture(vid->frame.tex, NULL, &pixels, &pitch))
+         return false;
+      if ((size_t)pitch != tight)
+      {
+         SDL_UnlockTexture(vid->frame.tex);
+         vid->sw_lend.declined_dims = dims;
+         return false;
+      }
+      vid->sw_lend.pixels = pixels;
+      vid->sw_lend.pitch  = tight;
+      vid->sw_lend.dims   = dims;
+   }
+   fb->data         = vid->sw_lend.pixels;
+   fb->pitch        = vid->sw_lend.pitch;
+   fb->format       = vid->video.rgb32
+      ? RETRO_PIXEL_FORMAT_XRGB8888 : RETRO_PIXEL_FORMAT_RGB565;
+   fb->memory_flags = 0;
+   return true;
+}
+
 static bool sdl3_gfx_frame(void *data, const void *frame,
       unsigned dims, uint64_t frame_count,
       unsigned pitch, const char *msg, video_frame_info_t *video_info)
@@ -1033,7 +1260,9 @@ static bool sdl3_gfx_frame(void *data, const void *frame,
    sdl3_video_t *vid = (sdl3_video_t*)data;
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
+   video_views_picks_t view_picks;
    bool views_blend  = false;
+   bool views_whole  = false;
    bool views_per_eye, views_ui, views;
 
    /* No programmable pipeline: XMB's animated backgrounds can't draw,
@@ -1047,13 +1276,14 @@ static bool sdl3_gfx_frame(void *data, const void *frame,
       vid->views.frame_dims = dims;
    }
    views = sdl3_views_setup(vid, video_info, msg, &views_blend,
-         view_chains, view_rects);
+         &views_whole, view_chains, view_rects, &view_picks);
    if (     views && frame
          && !sdl3_views_write(vid, &video_info->views, view_chains,
             frame, pitch))
    {
       vid->views.write_failed = true;
       views                   = false;
+      views_whole             = true;
    }
    /* vid->vp is the whole window while views draw. */
    if (views != vid->views.active)
@@ -1065,8 +1295,9 @@ static bool sdl3_gfx_frame(void *data, const void *frame,
       if (!views && !video_info->views.num_views)
          sdl3_views_release_textures(vid);
    }
-   retro_atomic_store_release_int(&vid->views.fallback,
-         (video_info->views.num_views && !views) ? 1 : 0);
+   if (!video_views_chains_behind(&vid->views.chains, &video_info->views))
+      retro_atomic_store_release_int(&vid->views.fallback,
+            views_whole ? 1 : 0);
 
    if (vid->flags & SDL3_FLAG_SHOULD_RESIZE)
       sdl3_refresh_viewport(vid);
@@ -1085,12 +1316,16 @@ static bool sdl3_gfx_frame(void *data, const void *frame,
       vid->views.blend  = views_blend;
       for (i = 0; i < RETRO_VIDEO_VIEWS_MAX; i++)
          vid->views.drawn[i] = view_chains[i];
+      vid->views.picks  = view_picks;
       sdl3_views_render(vid);
       sdl3_refresh_renderer(vid);
+      if (frame)
+         sdl3_sw_lend_close(vid, sdl3_sw_lend_holds(vid, frame));
    }
    else
    {
-      if (frame)
+      bool in_place = frame && sdl3_sw_lend_take(vid, &frame, dims, &pitch);
+      if (frame && !in_place)
       {
          sdl3_refresh_input_size(vid, false, vid->video.rgb32, width, height);
          sdl3_stream_upload(&vid->frame, frame, pitch);
@@ -1176,14 +1411,63 @@ static bool sdl3_gfx_has_windowed(void *data)
    return !string_is_equal(SDL_GetCurrentVideoDriver(), "kmsdrm");
 }
 
+#ifdef HAVE_THREADS
+/* The streaming upload consumes its cached source before returning. */
+static void *sdl3_menu_mem_alloc(void *data, size_t size, uintptr_t *id)
+{
+   sdl3_video_t *vid = (sdl3_video_t*)data;
+   unsigned i;
+   if (!id)
+      return NULL;
+   *id = 0;
+   if (!vid || !size)
+      return NULL;
+   for (i = 0; i < SDL3_MENU_MEM_MAX; i++)
+      if (!vid->menu_mem[i])
+      {
+         if (!(vid->menu_mem[i] = memalign_alloc(64, size)))
+            return NULL;
+         *id = (uintptr_t)i + 1;
+         return vid->menu_mem[i];
+      }
+   return NULL;
+}
+
+static bool sdl3_menu_mem_ready(void *data, uintptr_t id)
+{
+   (void)data;
+   (void)id;
+   return true;
+}
+
+static void sdl3_menu_mem_free(void *data, uintptr_t id)
+{
+   sdl3_video_t *vid = (sdl3_video_t*)data;
+   if (!vid || !id || id > SDL3_MENU_MEM_MAX)
+      return;
+   memalign_free(vid->menu_mem[id - 1]);
+   vid->menu_mem[id - 1] = NULL;
+}
+#endif
+
 static void sdl3_gfx_free(void *data)
 {
    sdl3_video_t *vid = (sdl3_video_t*)data;
+#ifdef HAVE_THREADS
+   unsigned i;
+#endif
    if (!vid)
       return;
 
    /* Make sure the on-screen display font is cleared out. */
 
+   sdl3_sw_lend_close(vid, true);
+   free(vid->sw_lend.scratch);
+   sdl3_menu_lend_close(vid);
+#ifdef HAVE_THREADS
+   for (i = 0; i < SDL3_MENU_MEM_MAX; i++)
+      sdl3_menu_mem_free(vid, (uintptr_t)i + 1);
+#endif
    sdl3_tex_zero(&vid->frame);
    sdl3_tex_zero(&vid->menu);
    if (vid->renderer)
@@ -1414,6 +1698,14 @@ static void sdl3_poke_set_texture_frame(void *data,
    sdl3_video_t *vid = (sdl3_video_t*)data;
    if (!vid || !frame)
       return;
+   if (vid->menu_lend.pixels)
+   {
+      bool borrowed = frame == vid->menu_lend.pixels;
+      sdl3_menu_lend_close(vid);
+      /* Never read an unlocked mapping, including an invalid publication. */
+      if (borrowed)
+         return;
+   }
    sdl3_refresh_input_size(vid, true, rgb32, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims));
    sdl3_stream_upload(&vid->menu, frame, VIDEO_SCALE_W(dims) * (rgb32 ? 4 : 2));
 }
@@ -2175,8 +2467,10 @@ static int sdl3_raster_font_get_message_width(void *data, const char *msg,
 static void sdl3_raster_font_render_message(
       sdl3_raster_t *font, const char *msg, size_t msg_len, float scale,
       const SDL_FColor col, float pos_x, float pos_y,
-      enum text_alignment align, unsigned width, unsigned height)
+      enum text_alignment align, unsigned width, unsigned height,
+      float x_scale)
 {
+   float scale_x                          = scale * x_scale;
    struct font_line_metrics *line_metrics = NULL;
    float line_height_norm                 = 0.0f;
    SDL_Vertex *verts                      = font->verts;
@@ -2237,9 +2531,9 @@ static void sdl3_raster_font_render_message(
       y = (1.0f - (pos_y - (float)(line) * line_height_norm)) \
          * (float)height; \
       if (align == TEXT_ALIGN_RIGHT) \
-         x -= (int)((float)(line_width) * scale); \
+         x -= (int)((float)(line_width) * scale_x); \
       else if (align == TEXT_ALIGN_CENTER) \
-         x -= (int)((float)(line_width) * scale) * 0.5f; \
+         x -= (int)((float)(line_width) * scale_x) * 0.5f; \
       inv_w = 1.0f / (float)VIDEO_SCALE_W(font->tex_dims); \
       inv_h = 1.0f / (float)VIDEO_SCALE_H(font->tex_dims); \
       n_glyphs = 0; \
@@ -2254,9 +2548,9 @@ static void sdl3_raster_font_render_message(
       (void)(pen_y); \
       if (!line_ok) \
          break; \
-      gx = x + (glyph)->draw_offset_x * scale; \
+      gx = x + (glyph)->draw_offset_x * scale_x; \
       gy = y + (glyph)->draw_offset_y * scale; \
-      gw = VIDEO_SCALE_W((glyph)->dims) * scale; \
+      gw = VIDEO_SCALE_W((glyph)->dims) * scale_x; \
       gh = VIDEO_SCALE_H((glyph)->dims) * scale; \
       u0 = (float)VIDEO_SCALE_W((glyph)->atlas_pos) * inv_w; \
       v0 = (float)VIDEO_SCALE_H((glyph)->atlas_pos) * inv_h; \
@@ -2289,7 +2583,7 @@ static void sdl3_raster_font_render_message(
       idx[n_glyphs * 6 + 3] = base + 2; \
       idx[n_glyphs * 6 + 4] = base + 1; \
       idx[n_glyphs * 6 + 5] = base + 3; \
-      x += (glyph)->advance_x * scale; \
+      x += (glyph)->advance_x * scale_x; \
       if (++n_glyphs >= SDL3_FONT_MAX_GLYPHS) \
       { \
          SDL_RenderGeometry(font->vid->renderer, font->tex, \
@@ -2369,13 +2663,13 @@ static void sdl3_raster_font_render_msg(
       col_drop.a = col.a * drop_alpha;
 
       sdl3_raster_font_render_message(font, msg, msg_len, scale, col_drop,
-            x + scale * drop_x / (float)width,
+            x + scale * drop_x * rp.x_scale / (float)width,
             y + scale * drop_y / (float)height,
-            align, width, height);
+            align, width, height, rp.x_scale);
    }
 
    sdl3_raster_font_render_message(font, msg, msg_len, scale, col,
-         x, y, align, width, height);
+         x, y, align, width, height, rp.x_scale);
 }
 
 static const struct font_glyph *sdl3_raster_font_get_glyph(
@@ -2674,7 +2968,7 @@ static video_poke_interface_t sdl3_video_poke_interface = {
    sdl3_show_mouse,
    sdl3_grab_mouse_toggle,
    NULL,                            /* get_current_shader */
-   NULL,                            /* get_current_software_framebuffer */
+   sdl3_get_current_software_framebuffer,
    NULL,                            /* get_hw_render_interface */
    NULL,                            /* set_hdr_menu_nits */
    NULL,                            /* set_hdr_paper_white_nits */
@@ -2700,7 +2994,30 @@ static video_poke_interface_t sdl3_video_poke_interface = {
    NULL,                            /* texture_lend */
    NULL,                            /* texture_lend_ready */
    NULL,                            /* get_last_present_wait */
-   sdl3_set_view_count
+   sdl3_set_view_count,
+   NULL, /* hw_context_destroying */
+   NULL, /* get_headset_refresh */
+   NULL, /* set_frame_format */
+   NULL, /* frame_mem_alloc */
+#ifdef HAVE_THREADS
+   sdl3_menu_mem_ready,
+   sdl3_menu_mem_free,
+#else
+   NULL, /* frame_mem_ready */
+   NULL, /* frame_mem_free */
+#endif
+   NULL, /* get_device */
+   NULL, /* import_texture */
+   NULL, /* get_last_present_sync */
+   NULL, /* record_read */
+   NULL, /* import_movie_frame */
+   sdl3_get_menu_framebuffer,
+#ifdef HAVE_THREADS
+   sdl3_menu_mem_alloc,
+#else
+   NULL, /* menu_mem_alloc */
+#endif
+   0 /* menu_mem_pitch_align */
 };
 
 static void sdl3_gfx_poke_interface(void *data, const video_poke_interface_t **iface)
@@ -2759,5 +3076,6 @@ gfx_display_ctx_driver_t gfx_display_ctx_sdl3 = {
    false,
    true,
    gfx_display_sdl3_scissor_begin,
-   gfx_display_sdl3_scissor_end
+   gfx_display_sdl3_scissor_end,
+   NULL /* music_upload_row */,
 };

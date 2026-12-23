@@ -24,6 +24,7 @@ static int mediacodec_inventory_select_internal(JNIEnv *env, const char *mime,
       size_t capacity, const mediacodec_encoder_request_t *request)
 {
    jclass version, lists, infos, formats, caps;
+   jclass unsupported = NULL;
    jfieldID sdk;
    jmethodID construct, get_infos, is_encoder, is_alias, is_hw, is_sw, get_name,
          get_caps;
@@ -32,7 +33,7 @@ static int mediacodec_inventory_select_internal(JNIEnv *env, const char *mime,
    jobjectArray codecs;
    jstring media, key;
    jsize i, count;
-   int result = 0, inner = 0;
+   int result = 0;
    if (name && capacity)
       name[0] = 0;
    if (!env || !name || capacity < 2 || capacity > 4096 || !mime || profile <= 0
@@ -180,14 +181,10 @@ static int mediacodec_inventory_select_internal(JNIEnv *env, const char *mime,
    }
    for (i = 0; i < count; i++)
    {
-      jobject info, capability;
-      jstring codec_name;
-      const char *utf;
-      jsize length;
+      jobject info, capability = NULL;
+      jstring codec_name = NULL;
+      jsize length, offset;
       jboolean value;
-      if ((*env)->PushLocalFrame(env, 8) < 0)
-         goto failed;
-      inner = 1;
       info = (*env)->GetObjectArrayElement(env, codecs, i);
       MC_CHECK(info);
       value = (*env)->CallBooleanMethod(env, info, is_encoder);
@@ -214,18 +211,23 @@ static int mediacodec_inventory_select_internal(JNIEnv *env, const char *mime,
       if ((*env)->ExceptionCheck(env))
       {
          jthrowable exception = (*env)->ExceptionOccurred(env);
-         jclass unsupported;
          (*env)->ExceptionClear(env);
-         unsupported
-               = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
-         MC_CHECK(unsupported);
+         if (!unsupported)
+         {
+            unsupported
+                  = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+            MC_CHECK(unsupported);
+         }
          /* Android throws this for an unsupported MIME on an otherwise
           * valid codec. Do not convert allocation/vendor failures to BUSY. */
          if (!exception || !(*env)->IsInstanceOf(env, exception, unsupported))
             goto failed;
-         goto next;
+         (*env)->DeleteLocalRef(env, exception);
+         (*env)->DeleteLocalRef(env, info);
+         continue;
       }
-      MC_CHECK(capability);
+      if (!capability)
+         goto failed;
       value = (*env)->CallBooleanMethod(env, capability, supports, format);
       if ((*env)->ExceptionCheck(env))
          goto failed;
@@ -233,35 +235,42 @@ static int mediacodec_inventory_select_internal(JNIEnv *env, const char *mime,
          goto next;
       codec_name = (jstring)(*env)->CallObjectMethod(env, info, get_name);
       MC_CHECK(codec_name);
-      length = (*env)->GetStringUTFLength(env, codec_name);
+      length = (*env)->GetStringLength(env, codec_name);
       if ((*env)->ExceptionCheck(env))
          goto failed;
       if (length <= 0 || (size_t)length >= capacity)
          goto next;
-      utf = (*env)->GetStringUTFChars(env, codec_name, NULL);
-      MC_CHECK(utf);
-      /* Codec component names are ASCII; refuse modified-UTF8/NUL tricks. */
+      /* Printable ASCII takes one UTF-16 unit per output byte. */
+      for (offset = 0; offset < length; )
       {
-         jsize n;
-         int ascii = 1;
-         for (n = 0; n < length; n++)
-            if ((unsigned char)utf[n] < 33 || (unsigned char)utf[n] > 126)
-               ascii = 0;
-         if (ascii)
+         enum { region_size = 128 };
+         jchar units[region_size];
+         jsize n, count = length - offset;
+         if (count > region_size)
+            count = region_size;
+         (*env)->GetStringRegion(env, codec_name, offset, count, units);
+         if ((*env)->ExceptionCheck(env))
+            goto failed;
+         for (n = 0; n < count; n++)
          {
-            memcpy(name, utf, (size_t)length);
-            name[length] = 0;
-            result = 1;
+            if (units[n] < 33 || units[n] > 126)
+            {
+               name[0] = 0;
+               goto next;
+            }
+            name[offset++] = (char)units[n];
          }
       }
-      (*env)->ReleaseStringUTFChars(env, codec_name, utf);
-      if ((*env)->ExceptionCheck(env))
-         goto failed;
-      if (result)
-         goto done;
+      name[length] = 0;
+      result = 1;
+      goto done;
    next:
-      (*env)->PopLocalFrame(env, NULL);
-      inner = 0;
+      /* Bound references across the scan. Early rejects own only info. */
+      if (codec_name)
+         (*env)->DeleteLocalRef(env, codec_name);
+      if (capability)
+         (*env)->DeleteLocalRef(env, capability);
+      (*env)->DeleteLocalRef(env, info);
    }
    goto done;
 failed:
@@ -269,8 +278,6 @@ failed:
    result = -1;
    name[0] = 0;
 done:
-   if (inner)
-      (*env)->PopLocalFrame(env, NULL);
    (*env)->PopLocalFrame(env, NULL);
    return result;
 }

@@ -21,6 +21,7 @@ endif
 SOURCES_C := 	\
 	$(CORE_DIR)/rpng_test.c \
 	$(LIBRETRO_PNG_DIR)/rpng.c \
+	$(LIBRETRO_PNG_DIR)/../image/image_cms.c \
 	$(LIBRETRO_PNG_DIR)/rpng_encode.c \
 	$(LIBRETRO_COMM_DIR)/file/rpng_file.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
@@ -54,8 +55,10 @@ SOURCES_C := 	\
 TEST_SOURCES_C := \
 	$(CORE_DIR)/rpng_chunk_overflow_test.c \
 	$(LIBRETRO_PNG_DIR)/rpng.c \
+	$(LIBRETRO_PNG_DIR)/../image/image_cms.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
 	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
+	$(LIBRETRO_COMM_DIR)/time/rtime.c \
 	$(LIBRETRO_COMM_DIR)/compat/compat_strl.c \
 	$(LIBRETRO_COMM_DIR)/streams/trans_stream.c \
 	$(LIBRETRO_COMM_DIR)/streams/trans_stream_pipe.c \
@@ -69,6 +72,7 @@ TEST_SOURCES_C := \
 TEST2_SOURCES_C := \
 	$(CORE_DIR)/rpng_roundtrip_test.c \
 	$(LIBRETRO_PNG_DIR)/rpng.c \
+	$(LIBRETRO_PNG_DIR)/../image/image_cms.c \
 	$(LIBRETRO_PNG_DIR)/rpng_encode.c \
 	$(LIBRETRO_COMM_DIR)/file/rpng_file.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
@@ -106,6 +110,7 @@ TEST2_SOURCES_C := \
 TEST3_SOURCES_C := \
 	$(CORE_DIR)/rpng_decode_corpus_test.c \
 	$(LIBRETRO_PNG_DIR)/rpng.c \
+	$(LIBRETRO_PNG_DIR)/../image/image_cms.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
 	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
 	$(LIBRETRO_COMM_DIR)/time/rtime.c \
@@ -117,13 +122,14 @@ TEST3_SOURCES_C := \
 
 # The APNG bounds test builds animated PNGs in memory from stored
 # deflate blocks and opens them through the APNG stream, so it needs the
-# APNG indexer/compositor, the still decoder it hands each frame to, and
+# APNG indexer/compositor (included by the test to inspect its pool),
+# the still decoder it hands each frame to, and
 # the CRC that seals the chunks it writes.  rtime.c is there for
 # features_cpu.c, whose retro_sleep_us is a function only on Windows.
 TEST4_SOURCES_C := \
 	$(CORE_DIR)/rpng_apng_bounds_test.c \
-	$(LIBRETRO_PNG_DIR)/rpng_apng.c \
 	$(LIBRETRO_PNG_DIR)/rpng.c \
+	$(LIBRETRO_PNG_DIR)/../image/image_cms.c \
 	$(LIBRETRO_COMM_DIR)/encodings/encoding_crc32.c \
 	$(LIBRETRO_COMM_DIR)/features/features_cpu.c \
 	$(LIBRETRO_COMM_DIR)/time/rtime.c \
@@ -155,6 +161,9 @@ ifneq ($(SANITIZER),)
 endif
 
 all: $(TARGET) $(TARGET_TEST) $(TARGET_TEST2) $(TARGET_TEST3) $(TARGET_TEST4)
+
+$(call sample_objs,$(CORE_DIR)/rpng_apng_bounds_test.o): \
+	$(LIBRETRO_PNG_DIR)/rpng_apng.c $(LIBRETRO_PNG_DIR)/rpng_internal.h
 
 %.o: %.c
 	$(CC) -c -o $@ $< $(CFLAGS)

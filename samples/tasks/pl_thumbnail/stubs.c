@@ -1,7 +1,4 @@
-/* The frontend surface tasks/task_pl_thumbnail_download.c references
- * beyond what the test drives.  The per-entry handler the lanes run
- * starts on a handle the test builds, so none of these is reached;
- * they stand in only so the unit links. */
+/* Frontend stubs for playlist and single-entry thumbnail tasks. */
 #include <stdlib.h>
 
 #include <boolean.h>
@@ -24,14 +21,15 @@ void runloop_msg_queue_push(const char *msg, size_t len,
 
 gfx_thumbnail_path_data_t *gfx_thumbnail_path_init(void)
 { return (gfx_thumbnail_path_data_t*)calloc(1, sizeof(gfx_thumbnail_path_data_t)); }
+extern bool stub_thumbnails_resolve;
 bool gfx_thumbnail_set_system(gfx_thumbnail_path_data_t *path_data,
       const char *system, playlist_t *playlist)
-{ (void)path_data; (void)system; (void)playlist; return false; }
+{ (void)path_data; (void)system; (void)playlist; return stub_thumbnails_resolve; }
 bool gfx_thumbnail_set_content_playlist(gfx_thumbnail_path_data_t *path_data,
       playlist_t *playlist, size_t idx)
-{ (void)path_data; (void)playlist; (void)idx; return false; }
+{ (void)path_data; (void)playlist; (void)idx; return stub_thumbnails_resolve; }
 void gfx_thumbnail_dir_config_capture(gfx_thumbnail_dir_config_t *cfg)
-{ (void)cfg; }
+{ cfg->gfx_thumbnails = 3; }
 bool gfx_thumbnail_update_path_cfg(gfx_thumbnail_path_data_t *path_data,
       enum gfx_thumbnail_id thumbnail_id,
       const gfx_thumbnail_dir_config_t *cfg)
@@ -41,14 +39,18 @@ size_t gfx_thumbnail_get_content_dir(gfx_thumbnail_path_data_t *path_data,
 { (void)path_data; (void)s; (void)len; return 0; }
 
 bool playlist_config_copy(const playlist_config_t *src, playlist_config_t *dst)
-{ (void)src; (void)dst; return false; }
-void playlist_free(playlist_t *playlist) { (void)playlist; }
-size_t playlist_size(playlist_t *playlist) { (void)playlist; return 0; }
+{ *dst = *src; return true; }
 void playlist_update_thumbnail_name_flag(playlist_t *playlist, size_t idx,
      enum playlist_thumbnail_name_flags thumbnail_flags)
 { (void)playlist; (void)idx; (void)thumbnail_flags; }
+char stub_entry_path[32];
 enum playlist_thumbnail_name_flags playlist_get_next_thumbnail_name_flag(
       playlist_t *playlist, size_t idx)
-{ (void)playlist; (void)idx; return PLAYLIST_THUMBNAIL_FLAG_NONE; }
+{
+   (void)playlist;
+   (void)idx;
+   return *stub_entry_path ? PLAYLIST_THUMBNAIL_FLAG_STD_NAME
+         : PLAYLIST_THUMBNAIL_FLAG_NONE;
+}
 char *playlist_get_conf_path(playlist_t *playlist)
-{ (void)playlist; return NULL; }
+{ (void)playlist; return stub_entry_path; }

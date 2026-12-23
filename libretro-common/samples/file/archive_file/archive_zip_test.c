@@ -23,7 +23,7 @@
 /* Regression tests for ZIP central-directory hardening.
  *
  * These tests write hand-crafted malformed ZIP bytes to a temp file
- * and feed them to file_archive_get_file_list().  On patched code
+ * and feed them to file_archive_read_paths().  On patched code
  * every case parses cleanly (empty list or NULL).  On unpatched code
  * (commit e044ef6 and earlier), under AddressSanitizer:
  *
@@ -69,7 +69,6 @@
 #include <stdint.h>
 
 #include <file/archive_file.h>
-#include <lists/string_list.h>
 #include <encodings/crc32.h>
 #include <encodings/deflate.h>
 #ifdef HAVE_RZSTD
@@ -87,6 +86,7 @@ static int failures = 0;
 static const uint8_t *lend_map;
 static int64_t        lend_len;
 static uint64_t       lend_read;
+static unsigned       lend_seeks;
 
 static const uint8_t *lend_mapped_ptr(void *hfile, int64_t *len)
 {
@@ -98,10 +98,23 @@ static const uint8_t *lend_mapped_ptr(void *hfile, int64_t *len)
 static int64_t lend_read_cb(struct retro_vfs_file_handle *h, void *s,
       uint64_t len)
 {
-   int64_t r = retro_vfs_file_read_impl(h, s, len);
+   int64_t r = retro_vfs_file_read_impl(h, s, len > 251 ? 251 : len);
    if (r > 0)
       lend_read += (uint64_t)r;
    return r;
+}
+
+static int64_t RETRO_CALLCONV lend_write_cb(struct retro_vfs_file_handle *h,
+      const void *s, uint64_t len)
+{
+   return retro_vfs_file_write_impl(h, s, len > 997 ? 997 : len);
+}
+
+static int64_t RETRO_CALLCONV lend_seek_cb(struct retro_vfs_file_handle *h,
+      int64_t off, int origin)
+{
+   lend_seeks++;
+   return retro_vfs_file_seek_impl(h, off, origin);
 }
 
 static void lend_vfs(const uint8_t *map, int64_t len)
@@ -115,9 +128,10 @@ static void lend_vfs(const uint8_t *map, int64_t len)
    iface.close    = retro_vfs_file_close_impl;
    iface.size     = retro_vfs_file_size_impl;
    iface.tell     = retro_vfs_file_tell_impl;
-   iface.seek     = retro_vfs_file_seek_impl;
+   iface.seek     = lend_seek_cb;
+   lend_seeks = 0;
    iface.read     = lend_read_cb;
-   iface.write    = retro_vfs_file_write_impl;
+   iface.write    = lend_write_cb;
    iface.flush    = retro_vfs_file_flush_impl;
    iface.remove   = retro_vfs_file_remove_impl;
    iface.rename   = retro_vfs_file_rename_impl;
@@ -293,7 +307,7 @@ static bool parse_malformed_zip(const char *label,
       const void *bytes, size_t len)
 {
    const char        *tmp_path = "rarch_zip_regression_test.zip";
-   struct string_list *list    = NULL;
+   struct file_archive_paths *list    = NULL;
 
    write_file(tmp_path, bytes, len);
    /* The success criterion is "did not trigger a memory error".
@@ -302,10 +316,10 @@ static bool parse_malformed_zip(const char *label,
     * parser skips malformed entries and returns either NULL (init
     * failed) or an empty list (iterate skipped every entry) --
     * either is correct.  Reaching this line is the pass signal. */
-   list = file_archive_get_file_list(tmp_path, NULL);
+   list = file_archive_read_paths(tmp_path, NULL);
    remove(tmp_path);
    if (list)
-      string_list_free(list);
+      free(list);
    printf("[SUCCESS] %-40s parsed without memory error\n", label);
    return true;
 }
@@ -378,7 +392,7 @@ static void test_oversize_namelength(void)
 /* Case C: central-directory entry with a zero-length filename and
  * a valid local file header, used by the decompress callback path.
  * This specifically tests zip_file_decompressed()'s strlen-1 guard.
- * We only exercise it through file_archive_get_file_list, so the
+ * We only exercise it through file_archive_read_paths, so the
  * critical check is that parsing doesn't crash.                      */
 /* ================================================================== */
 static void test_empty_filename(void)
@@ -425,14 +439,14 @@ static void test_empty_filename(void)
     * as long as we don't crash. */
    {
       const char         *tmp_path = "rarch_zip_regression_test.zip";
-      struct string_list *list;
+      struct file_archive_paths *list;
       write_file(tmp_path, buf, len);
-      list = file_archive_get_file_list(tmp_path, NULL);
+      list = file_archive_read_paths(tmp_path, NULL);
       remove(tmp_path);
       /* NULL *or* list are both acceptable; the key point is we
        * reached this line without a SIGSEGV / ASan abort. */
       if (list)
-         string_list_free(list);
+         free(list);
       printf("[SUCCESS] empty-filename entry parsed without OOB read\n");
    }
 }
@@ -513,7 +527,7 @@ static void test_appledouble_exact_member_selection(void)
    const char *member_path            = "rarch_zip_regression_test.zip#game.nes";
    const char *rom_name               = "game.nes";
    const char *rom_payload            = "ROMDATA";
-   struct string_list *list           = NULL;
+   struct file_archive_paths *list           = NULL;
    file_archive_entry_source_t *src   = NULL;
    const struct file_archive_file_backend *zip_backend =
          file_archive_get_zlib_file_backend();
@@ -535,40 +549,50 @@ static void test_appledouble_exact_member_selection(void)
       failures++;
    }
 
-   list = file_archive_get_file_list(tmp_path, "nes");
+   if (!file_archive_has_member(tmp_path, rom_name)
+         || file_archive_has_member(tmp_path, "GAME.NES")
+         || file_archive_has_member(tmp_path, "game")
+         || file_archive_has_member(tmp_path, "__MACOSX/._game.nes")
+         || file_archive_has_member(tmp_path, ""))
+   {
+      printf("[FAIL] Exact member lookup disagrees with the archive listing\n");
+      failures++;
+   }
+
+   list = file_archive_read_paths(tmp_path, "nes");
    if (!list)
    {
       printf("[FAIL] AppleDouble archive produced no file list\n");
       failures++;
    }
    else if (list->size != 1
-         || strcmp(list->elems[0].data, rom_name) != 0)
+         || strcmp(list->names, rom_name) != 0)
    {
-      const char *selected = list->size ? list->elems[0].data : "<empty>";
+      const char *selected = list->size ? list->names : "<empty>";
       printf("[FAIL] AppleDouble archive selected \"%s\" instead of \"%s\"\n",
             selected, rom_name);
       failures++;
    }
    if (list)
-      string_list_free(list);
+      free(list);
    list = NULL;
 
-   list = file_archive_get_file_list(tmp_path, NULL);
+   list = file_archive_read_paths(tmp_path, NULL);
    if (!list)
    {
       printf("[FAIL] Unfiltered AppleDouble archive produced no file list\n");
       failures++;
    }
    else if (list->size != 1
-         || strcmp(list->elems[0].data, rom_name) != 0)
+         || strcmp(list->names, rom_name) != 0)
    {
-      const char *selected = list->size ? list->elems[0].data : "<empty>";
+      const char *selected = list->size ? list->names : "<empty>";
       printf("[FAIL] Unfiltered AppleDouble archive selected \"%s\" instead of \"%s\"\n",
             selected, rom_name);
       failures++;
    }
    if (list)
-      string_list_free(list);
+      free(list);
    list = NULL;
 
    if (!file_archive_compressed_read(member_path, &read_buf, NULL, &read_len)
@@ -588,6 +612,14 @@ static void test_appledouble_exact_member_selection(void)
    }
    else
    {
+      const uint8_t *view = file_archive_entry_source_view(src);
+      if (view && memcmp(view, rom_payload, (size_t)source_size))
+      {
+         printf("[FAIL] mapped ZIP view differs from stored member\n");
+         failures++;
+      }
+      if (view)
+         printf("[SUCCESS] borrowed mapped ZIP member\n");
       source_read = file_archive_entry_source_read(src,
             source_bytes, sizeof(source_bytes));
       if (source_read != (int64_t)strlen(rom_payload)
@@ -606,6 +638,47 @@ static void test_appledouble_exact_member_selection(void)
    if (read_buf)
       free(read_buf);
    remove(tmp_path);
+}
+
+/* Look up the same member after replacing its archive in place. The
+ * second '#' belongs to the member, and the shorter prefix is absent. */
+static void test_member_replacement(void)
+{
+   const char *path = "rarch_replace.zip";
+   const char *member = "rarch_replace.zip#art/a#1.jpg";
+   unsigned pass;
+   for (pass = 0; pass < 2; pass++)
+   {
+      uint8_t bytes[256], value = (uint8_t)(pass + 1), got = 0;
+      uint32_t crc = encoding_crc32(0, &value, 1);
+      size_t cd = write_stored_lfh(bytes, "art/a#1.jpg", &value, 1, crc);
+      size_t len = cd + write_stored_cfh(bytes + cd, "art/a#1.jpg", 1, crc, 0);
+      int64_t size = 0;
+      void *buf = NULL;
+      file_archive_entry_source_t *src;
+      len += write_eocd(bytes + len, 1, (uint32_t)(len - cd), (uint32_t)cd);
+      write_file(path, bytes, len);
+
+      src = file_archive_entry_source_open("rarch_replace.zip#art/a", &size);
+      if (src)
+      {
+         printf("[FAIL] entry source matched a member prefix\n");
+         failures++;
+         file_archive_entry_source_close(src);
+      }
+      src = file_archive_entry_source_open(member, &size);
+      if (!src || size != 1 || file_archive_entry_source_read(src, &got, 1) != 1
+            || got != value || !file_archive_compressed_read(member, &buf, NULL, &size)
+            || size != 1 || !buf || *(uint8_t*)buf != value)
+      {
+         printf("[FAIL] replaced ZIP member on pass %u\n", pass);
+         failures++;
+      }
+      if (src)
+         file_archive_entry_source_close(src);
+      free(buf);
+   }
+   remove(path);
 }
 
 static void test_init_failure_cleanup(void)
@@ -848,7 +921,7 @@ static void member_sequence(bool corrupt, bool lend)
 {
    static const unsigned methods[SEQ_MEMBERS] = { 8, 0, 8, SEQ_ZSTD, 8, 0, 8 };
    static const uint32_t sizes[SEQ_MEMBERS]   =
-      { 3000, 777, 512 * 1024, 20000, 5000, 1, 1 };
+      { 3000, 777, 512 * 1024, 20000, 5000, 777, 1 };
    const char *tmp_path = "rarch_zip_seq_test.zip";
    seq_member_t m[SEQ_MEMBERS];
    struct archive_extract_userdata userdata;
@@ -958,9 +1031,10 @@ static void member_sequence(bool corrupt, bool lend)
       state.type       = ARCHIVE_TRANSFER_INIT;
       userdata.cb_data = &extracted;
 
-      /* lent up to the fifth member's header */
+      /* End the view inside a stored member so its remaining bytes
+       * must come from the read fallback. */
       if (lend)
-         lend_vfs(buf, (int64_t)offsets[4]);
+         lend_vfs(buf, (int64_t)offsets[6] - 123);
 
       while (file_archive_parse_file_iterate(&state, &returnerr, tmp_path,
                NULL, seq_extract_cb, &userdata) == 0) { }
@@ -976,7 +1050,7 @@ static void member_sequence(bool corrupt, bool lend)
 
 
          /* the headers in the lent part are read, the members not */
-         if (iterate_read > len - offsets[4] + 4096)
+         if (iterate_read > len - offsets[6] + 123 + 4096)
          {
             printf("FAIL  lent members: %llu octets read, not lent\n",
                   (unsigned long long)iterate_read);
@@ -1012,6 +1086,26 @@ static void member_sequence(bool corrupt, bool lend)
                ok = false;
             }
          }
+         /* Refuse every loan. Even with 251-byte reads, the member
+          * only needs its initial seek. */
+         lend_len = 0;
+         done = 0;
+         if (got && (src = file_archive_entry_source_open(member, &usize)))
+         {
+            int64_t n;
+            lend_seeks = 0;
+            while ((n = file_archive_entry_source_read(src, got + done, 4096)) > 0)
+               done += n;
+            if (lend_seeks > 1 || done != (int64_t)m[2].size
+                  || memcmp(got, m[2].data, m[2].size))
+            {
+               printf("FAIL  short entry reads: %u seeks\n", lend_seeks);
+               ok = false;
+            }
+            file_archive_entry_source_close(src);
+         }
+         else
+            ok = false;
          free(got);
          lend_vfs(NULL, 0);
       }
@@ -1355,6 +1449,7 @@ int main(void)
    test_combined_offset_size_overflow();
    test_directory_size_overflow();
    test_appledouble_exact_member_selection();
+   test_member_replacement();
    test_init_failure_cleanup();
    test_missing_member_terminates();
    test_missing_backend_reports_failure();

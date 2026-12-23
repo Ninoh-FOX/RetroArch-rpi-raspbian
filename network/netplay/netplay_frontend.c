@@ -156,10 +156,6 @@ static bool netplay_internet_reachable(void)
 static void netplay_wifi_low_latency(bool on)
 {
 #ifdef ANDROID
-   static bool held = false;
-   if (on == held)
-      return;
-   held = on;
    android_netplay_wifi_lock(on);
 #else
    (void)on;
@@ -511,7 +507,7 @@ static bool netplay_lan_ad_client_query(void)
 
    /* And send it off */
    if (sendto(net_st->lan_ad_client_fd, (char*)&header, sizeof(header), 0,
-         addr->ai_addr, addr->ai_addrlen) == sizeof(header))
+         addr->ai_addr, (socklen_t)addr->ai_addrlen) == sizeof(header))
       ret = true;
    else
       RARCH_ERR("[Discovery] Failed to send netplay discovery query.\n");
@@ -799,7 +795,7 @@ static bool netplay_lan_ad_server(netplay_t *netplay)
       struct ad_packet ad_packet_buffer  = {0};
       struct retro_system_info *sysinfo  =
          &runloop_state_get_ptr()->system.info;
-      struct string_list *subsystem      = path_get_subsystem_list();
+      const struct subsystem_paths *subsystem      = path_get_subsystem_list();
       settings_t *settings               = config_get_ptr();
 
       /* Make sure it's a valid query */
@@ -877,7 +873,7 @@ static bool netplay_lan_ad_server(netplay_t *netplay)
 
          for (i = 0; i < subsystem->size && buf_len + 1 < avail; i++)
          {
-            const char *base = path_basename(subsystem->elems[i].data);
+            const char *base = path_basename(subsystem_path_at(subsystem, i));
             size_t      blen = strlen(base);
 
             if (i > 0)
@@ -1632,7 +1628,7 @@ static bool netplay_handshake_sync(netplay_t *netplay,
 
    /* Send basic sync info */
    cmd[0] = htonl(NETPLAY_CMD_SYNC);
-   cmd[1] = htonl(2*sizeof(uint32_t)
+   cmd[1] = htonl((uint32_t)(2*sizeof(uint32_t)
       /* Controller devices */
       + MAX_INPUT_DEVICES*sizeof(uint32_t)
       /* Share modes */
@@ -1642,7 +1638,7 @@ static bool netplay_handshake_sync(netplay_t *netplay,
       /* Client nick */
       + NETPLAY_NICK_LEN
       /* And finally, sram */
-      + sram_size);
+      + sram_size));
    cmd[2] = htonl(netplay->self_frame_count);
    cmd[3] = htonl(client_num);
 
@@ -2506,6 +2502,7 @@ static void netplay_bsv_input(netplay_t *netplay,
 {
    unsigned i;
    bsv_movie_t *movie;
+   uint16_t id_le = swap_if_big16((uint16_t)id);
    if (     !(netplay->flags & NETPLAY_FLAG_BSV_CAPTURING)
          || !(movie = input_driver_netplay_bsv_recording()))
       return;
@@ -2514,8 +2511,8 @@ static void netplay_bsv_input(netplay_t *netplay,
    for (i = 0; i < movie->input_event_count; i++)
    {
       const bsv_input_data_t *event = &movie->input_events[i];
-      if (event->port == port && event->device == device
-            && event->idx == idx && swap_if_big16(event->id) == id)
+      if (event->id == id_le && event->port == port
+            && event->device == device && event->idx == idx)
          return;
    }
    if (movie->input_event_count >= ARRAY_SIZE(movie->input_events))
@@ -2586,7 +2583,7 @@ static void netplay_bsv_commit(netplay_t *netplay)
       if (!(movie->netplay_flags & BSV_NETPLAY_FLAG_COMMITTED))
       {
          if (!bsv_movie_reset_recording_from_state(movie,
-                  frame->initial_state, frame->initial_size))
+                  &frame->initial_state, &frame->initial_size))
          {
             netplay_bsv_stop(netplay, "could not write the initial state");
             return;
@@ -2597,11 +2594,13 @@ static void netplay_bsv_commit(netplay_t *netplay)
       movie->key_event_count   = 0;
       memcpy(movie->input_events, frame->inputs,
             frame->input_count * sizeof(*frame->inputs));
+      /* A checkpoint's buffer is the movie's from here; the one it
+       * gives back is freed below with the slot's. */
       if (!input_driver_netplay_bsv_next_frame(
                (frame->flags & NETPLAY_BSV_FRAME_CHECKPOINT)
-               ? frame->checkpoint : NULL,
+               ? &frame->checkpoint : NULL,
                (frame->flags & NETPLAY_BSV_FRAME_CHECKPOINT)
-               ? frame->checkpoint_size : 0,
+               ? &frame->checkpoint_size : NULL,
                (frame->flags & NETPLAY_BSV_FRAME_FORCED) != 0))
       {
          netplay_bsv_stop(netplay, "could not write a confirmed frame");
@@ -2822,14 +2821,14 @@ static uint32_t netplay_lockstep_mmap_crc(bool *hashed)
 
    for (i = 0; i < mmaps->num_descriptors; i++)
    {
-      const struct retro_memory_descriptor *d = &mmaps->descriptors[i].core;
+      const struct retro_memory_descriptor *d = &mmaps->descriptors[i];
       if (d->ptr && d->len && (d->flags & RETRO_MEMDESC_SYSTEM_RAM))
          flagged = true;
    }
 
    for (i = 0; i < mmaps->num_descriptors; i++)
    {
-      const struct retro_memory_descriptor *d = &mmaps->descriptors[i].core;
+      const struct retro_memory_descriptor *d = &mmaps->descriptors[i];
       if (     !d->ptr || !d->len
             || (d->flags & RETRO_MEMDESC_CONST)
             || (flagged && !(d->flags & RETRO_MEMDESC_SYSTEM_RAM)))
@@ -4025,7 +4024,7 @@ static int handle_connection(netplay_t *netplay, netplay_address_t *addr,
 {
    struct sockaddr_storage their_addr;
    socklen_t addr_size = sizeof(their_addr);
-   int new_fd          = accept(netplay->listen_fd,
+   int new_fd          = (int)accept(netplay->listen_fd,
       (struct sockaddr*)&their_addr, &addr_size);
    if (new_fd < 0)
    {
@@ -4259,7 +4258,7 @@ static int handle_mitm_connection(netplay_t *netplay, netplay_address_t *addr,
                   break;
             if (i < ARRAY_SIZE(netplay->mitm_handler->pending))
             {
-               int fd = socket(
+               int fd = (int)socket(
                   netplay->mitm_handler->addr->ai_family,
                   netplay->mitm_handler->addr->ai_socktype,
                   netplay->mitm_handler->addr->ai_protocol
@@ -5184,7 +5183,7 @@ static void netplay_delayed_state_change(netplay_t *netplay)
 
       /* Something was delayed! Prepare the MODE command */
       payload.frame = htonl(connection->delay_frame);
-      payload.mode  = htonl(i + 1);
+      payload.mode  = htonl((uint32_t)(i + 1));
       memcpy(payload.nick, connection->nick, sizeof(payload.nick));
 
       netplay_send_raw_cmd_all(netplay, connection,
@@ -5228,7 +5227,7 @@ static bool send_input_frame(netplay_t *netplay, struct delta_frame *dframe,
          buffer[bufused+i] = htonl(istate->data[i]);
       bufused += istate->size;
    }
-   buffer[1] = htonl((bufused - 2) * sizeof(uint32_t));
+   buffer[1] = htonl((uint32_t)((bufused - 2) * sizeof(uint32_t)));
 
 #ifdef DEBUG_NETPLAY_STEPS
    RARCH_LOG("[Netplay] Sending input for client %u\n", (unsigned) client_num);
@@ -5341,7 +5340,7 @@ bool netplay_send_raw_cmd(netplay_t *netplay,
    uint32_t cmdbuf[2];
 
    cmdbuf[0] = htonl(cmd);
-   cmdbuf[1] = htonl(len);
+   cmdbuf[1] = htonl((uint32_t)len);
 
    if (!netplay_send(&connection->send_packet_buffer, connection->fd, cmdbuf,
          sizeof(cmdbuf)))
@@ -7749,7 +7748,7 @@ static int init_tcp_connection(netplay_t *netplay, const struct addrinfo *addr,
    char msg[512];
    char host[256], port[6];
    const char *_msg = NULL;
-   int fd           = socket(addr->ai_family, addr->ai_socktype,
+   int fd           = (int)socket(addr->ai_family, addr->ai_socktype,
       addr->ai_protocol);
 
    if (fd < 0)
@@ -7772,7 +7771,7 @@ static int init_tcp_connection(netplay_t *netplay, const struct addrinfo *addr,
             return fd;
       }
 
-      if (!getnameinfo_retro(addr->ai_addr, addr->ai_addrlen,
+      if (!getnameinfo_retro(addr->ai_addr, (socklen_t)addr->ai_addrlen,
             host, sizeof(host), port, sizeof(port),
             NI_NUMERICHOST | NI_NUMERICSERV))
       {
@@ -7827,7 +7826,7 @@ static int init_tcp_connection(netplay_t *netplay, const struct addrinfo *addr,
       }
       else
       {
-         if (!getnameinfo_retro(addr->ai_addr, addr->ai_addrlen,
+         if (!getnameinfo_retro(addr->ai_addr, (socklen_t)addr->ai_addrlen,
                host, sizeof(host), port, sizeof(port),
                NI_NUMERICHOST | NI_NUMERICSERV))
          {
@@ -7861,7 +7860,7 @@ static int init_tcp_connection(netplay_t *netplay, const struct addrinfo *addr,
       }
       else
       {
-         if (!getnameinfo_retro(addr->ai_addr, addr->ai_addrlen,
+         if (!getnameinfo_retro(addr->ai_addr, (socklen_t)addr->ai_addrlen,
                NULL, 0, port, sizeof(port), NI_NUMERICSERV))
          {
             snprintf(msg, sizeof(msg),
@@ -8293,9 +8292,14 @@ static uint32_t netplay_max_stall_frames(size_t state_size, bool is_server)
 
 static bool netplay_init_buffers(netplay_t *netplay)
 {
-   netplay->max_stall_frames = netplay_max_stall_frames(
-         core_serialize_size_special(),
-         (netplay->flags & NETPLAY_FLAG_IS_SERVER) ? true : false);
+   /* Only rollback keeps a state per frame */
+   if (     (netplay->flags & NETPLAY_FLAG_LOCKSTEP)
+         || netplay->modus == NETPLAY_MODUS_CORE_PACKET_INTERFACE)
+      netplay->max_stall_frames = NETPLAY_MAX_STALL_FRAMES;
+   else
+      netplay->max_stall_frames = netplay_max_stall_frames(
+            core_serialize_size_special(),
+            (netplay->flags & NETPLAY_FLAG_IS_SERVER) ? true : false);
    if (!netplay->max_stall_frames)
    {
       RARCH_ERR("[Netplay] Not enough memory for the save states of this core.\n");
@@ -8607,7 +8611,7 @@ static void netplay_send_savestate(netplay_t *netplay,
    header[0] = htonl(NETPLAY_CMD_LOAD_SAVESTATE);
    header[1] = htonl(wn + 2*sizeof(uint32_t));
    header[2] = htonl(netplay->run_frame_count);
-   header[3] = htonl(serial_info->size);
+   header[3] = htonl((uint32_t)serial_info->size);
 
    for (i = 0; i < netplay->connections_size; i++)
    {
@@ -9942,7 +9946,7 @@ static void netplay_announce(netplay_t *netplay)
    net_driver_state_t *net_st       = &networking_driver_st;
    struct netplay_room *host_room   = &net_st->host_room;
    struct retro_system_info *system = &runloop_state_get_ptr()->system.info;
-   struct string_list *subsystem    = path_get_subsystem_list();
+   const struct subsystem_paths *subsystem    = path_get_subsystem_list();
    settings_t *settings             = config_get_ptr();
 
    /* Local network only (a hotspot, a router with no uplink): the lobby
@@ -9974,7 +9978,7 @@ static void netplay_announce(netplay_t *netplay)
 
       for (i = 0; i < subsystem->size && buf_len + 1 < avail; i++)
       {
-         const char *base = path_basename(subsystem->elems[i].data);
+         const char *base = path_basename(subsystem_path_at(subsystem, i));
          size_t      blen = strlen(base);
 
          if (i > 0)
@@ -10423,7 +10427,9 @@ static void netplay_host_setup_cleanup(retro_task_t *task)
 static bool netplay_host_setup_finder(retro_task_t *task, void *user_data)
 {
    (void)user_data;
-   return task && task->handler == netplay_host_setup_handler;
+   return     task
+          &&  task->handler == netplay_host_setup_handler
+          && !(task_get_flags(task) & RETRO_TASK_FLG_FINISHED);
 }
 
 bool netplay_host_setup_pending(void)
@@ -10819,8 +10825,11 @@ bool init_netplay(const char *server, unsigned port, const char *mitm_session)
    if (!core_set_netplay_callbacks())
       goto failure;
 
-   /* Map the core's quirks to our quirks. */
-   if (serialization_quirks & RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE)
+   /* Map the core's quirks to our quirks. A core that sends packets of its
+    * own is never asked for a state, so there is none to wait for: waiting
+    * would leave the socket buffers without room for one packet. */
+   if (     (serialization_quirks & RETRO_SERIALIZATION_QUIRK_MUST_INITIALIZE)
+         && modus != NETPLAY_MODUS_CORE_PACKET_INTERFACE)
       quirks |= NETPLAY_QUIRK_INITIALIZATION;
    if (serialization_quirks & RETRO_SERIALIZATION_QUIRK_ENDIAN_DEPENDENT)
       quirks |= NETPLAY_QUIRK_ENDIAN_DEPENDENT;
@@ -11583,44 +11592,48 @@ bool netplay_compatible_version(const char *version)
 bool netplay_decode_hostname(const char *hostname,
       char *address, unsigned *port, char *session, size_t len)
 {
-   struct string_list hostname_data;
-   if (!hostname || !*hostname)
+   unsigned field;
+   const char *cursor = hostname;
+   if (!cursor || !*cursor)
       return false;
-   if (!string_list_initialize(&hostname_data))
-      return false;
-   if (!string_split_noalloc(&hostname_data, hostname, "|"))
-   {
-      string_list_deinitialize(&hostname_data);
-      return false;
-   }
 
-   if (hostname_data.size >= 1
-       && (hostname_data.elems[0].data && *hostname_data.elems[0].data))
+   /* Empty fields are skipped, and fields after the session are ignored. */
+   for (field = 0; field < 3; field++)
    {
-      if (address)
-         strlcpy(address, hostname_data.elems[0].data, len);
-   }
-   if (hostname_data.size >= 2
-       && (hostname_data.elems[1].data && *hostname_data.elems[1].data))
-   {
-      if (port)
+      const char *start;
+      size_t size;
+      while (*cursor == '|')
+         cursor++;
+      if (!*cursor)
+         break;
+      start = cursor;
+      while (*cursor && *cursor != '|')
+         cursor++;
+      size = cursor - start;
+      if (*cursor)
+         cursor++;
+
+      if (field == 1)
       {
-         unsigned long int tmp_port = (unsigned long int)
-            strtoul(hostname_data.elems[1].data, NULL, 10);
-
-         if (tmp_port && tmp_port <= 65535)
-            *port = (unsigned)tmp_port;
+         if (port)
+         {
+            unsigned long value = strtoul(start, NULL, 10);
+            if (value && value <= 65535)
+               *port = (unsigned)value;
+         }
+      }
+      else
+      {
+         char *out = field ? session : address;
+         if (out && len)
+         {
+            if (size >= len)
+               size = len - 1;
+            memmove(out, start, size);
+            out[size] = '\0';
+         }
       }
    }
-   if (hostname_data.size >= 3
-       && (hostname_data.elems[2].data && *hostname_data.elems[2].data))
-   {
-      if (session)
-         strlcpy(session, hostname_data.elems[2].data, len);
-   }
-
-   string_list_deinitialize(&hostname_data);
-
    return true;
 }
 
@@ -11648,7 +11661,7 @@ static void netplay_send_cmd_netpacket(netplay_t *netplay, size_t conn_idx,
    if (connection->mode != NETPLAY_CONNECTION_PLAYING) return;
 
    cmdbuf[0] = htonl(NETPLAY_CMD_NETPACKET);
-   cmdbuf[1] = htonl(len);
+   cmdbuf[1] = htonl((uint32_t)len);
    cmdbuf[2] = htonl(pkt_client_id);
 
    sbuf = &connection->send_packet_buffer;

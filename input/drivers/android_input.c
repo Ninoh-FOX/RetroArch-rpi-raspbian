@@ -66,7 +66,14 @@
 #include "../../configuration.h"
 #include "../../retroarch.h"
 #include "../../runloop.h"
+#include "../../audio/audio_driver.h"
 #include "../input_driver.h"
+#include "android_pointers.h"
+#include "android_input.h"
+
+#if MAX_TOUCH != ANDROID_MAIN_SLOTS
+#error Android main and secondary pointer capacities must match MAX_TOUCH
+#endif
 
 #ifdef HAVE_THREADS
 #include "../../gfx/video_thread_wrapper.h"
@@ -120,11 +127,36 @@ enum {
 
 #define MAX_KEYS ((LAST_KEYCODE + 7) / 8)
 
-/* First ports are used to keep track of gamepad states.
- * Last port is used for keyboard state.
- * Every bit index used against a row must be < LAST_KEYCODE;
- * writers bound incoming keycodes, readers bound bind keysyms. */
-static uint8_t android_key_state[DEFAULT_MAX_PADS + 1][MAX_KEYS];
+/* Each pad as the poll leaves it, lent to the readers by the joypad
+ * driver (input_pad_view.h): its keys are its buttons, its axes and
+ * its hat as android_app's events give them. A row of keys is the
+ * bytes of a view's buttons - bit n of byte k is key 8k+n, which on a
+ * little-endian machine is that bit of the words - and the keyboard has
+ * a row of its own (ANDROID_KEYBOARD_PORT). Every bit index used
+ * against a row must be < LAST_KEYCODE; writers bound incoming
+ * keycodes, readers bound bind keysyms. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "android_input.c: a row of keys is a view's buttons only little-endian"
+#endif
+static input_pad_view_t android_pad_views[DEFAULT_MAX_PADS];
+static uint8_t android_keyboard_row[MAX_KEYS];
+typedef char android_key_row_fits[
+   (MAX_KEYS <= sizeof(((input_pad_view_t*)0)->buttons)) ? 1 : -1];
+#define ANDROID_KEY_ROW(port) (((port) < DEFAULT_MAX_PADS) \
+      ? (uint8_t*)android_pad_views[(port)].buttons.data \
+      : android_keyboard_row)
+
+/* The hat's view bits from what android_app keeps of it */
+static void android_pad_view_hat(struct android_app *android_app,
+      unsigned port)
+{
+   const int8_t *hat = android_app->hat_state[port];
+   android_pad_views[port].hats = (uint16_t)(
+           ((hat[1] == -1) ? 1 : 0)
+         | ((hat[1] ==  1) ? 2 : 0)
+         | ((hat[0] == -1) ? 4 : 0)
+         | ((hat[0] ==  1) ? 8 : 0));
+}
 /* A poll keeps track of every key of every row (android_poll_changes.h) */
 typedef char android_poll_changes_rows_check[
    (     ANDROID_POLL_CHANGES_ROWS      >= DEFAULT_MAX_PADS + 1
@@ -171,11 +203,11 @@ static bool hover_guard_drop(float x, float y, int64_t now_ms, float eps_px)
 }
 
 
-#define ANDROID_KEYBOARD_INPUT_PRESSED(key) (BIT_GET(android_key_state[0], (key)))
+#define ANDROID_KEYBOARD_INPUT_PRESSED(key) (BIT_GET(ANDROID_KEY_ROW(0), (key)))
 
-uint8_t *android_keyboard_state_get(unsigned port)
+struct input_pad_view *android_input_pad_view(unsigned port)
 {
-   return android_key_state[port];
+   return (port < DEFAULT_MAX_PADS) ? &android_pad_views[port] : NULL;
 }
 
 typedef struct
@@ -184,15 +216,6 @@ typedef struct
    float y;
    float z;
 } sensor_t;
-
-/* A touch's position three ways, each x, y as VIDEO_POS_PACK: in the
- * viewport, confined to it, and in the whole screen. */
-struct input_pointer
-{
-   uint32_t pos;
-   uint32_t confined_pos;
-   uint32_t full_pos;
-};
 
 static input_groups_t android_groups;
 static int kbd_id[MAX_NUM_KEYBOARDS];
@@ -232,18 +255,16 @@ typedef struct android_input
    sensor_t accelerometer_state;                /* float alignment */
    sensor_t gyroscope_state;                    /* float alignment */
    float mouse_x_prev, mouse_y_prev;
-   struct input_pointer pointer[MAX_TOUCH];     /* int16_t alignment */
-   /* each pointer's contact, kept in step with pointer[] and handed to
-    * the frontend each poll (input_driver_publish_touch_contacts) */
-   uint32_t contact[MAX_TOUCH];
-   int16_t contact_angle[MAX_TOUCH];
+   struct android_main_pointers main_pointers;
    /* The second display's fingers (RARCH_DEVICE_POINTER_SECOND), by the
     * order they went down */
-   struct input_pointer second_pointer[MAX_TOUCH];
-   int32_t second_pointer_id[MAX_TOUCH];
+   struct android_second_pointer second_pointer[MAX_TOUCH];
    unsigned second_pointer_count;
    /* The bound_surface those fingers are on */
    int32_t second_surface;
+   /* ... and the window and generation they were placed in */
+   unsigned second_window;
+   unsigned second_generation;
    /* What this poll has changed */
    android_poll_changes_t changes;
    char device_model[256];
@@ -322,10 +343,10 @@ static void *libandroid_handle;
  * custom on-screen keyboard cannot).
  *
  * The Android soft keyboard runs on the UI thread, so committed/pasted
- * text arrives via the onSystemKeyboardInput JNI callback on that
+ * text arrives via the postSystemKeyboardInput JNI callback on that
  * thread. Each callback publishes an immutable snapshot - the whole
  * text plus the finished/cancel flags - into a one-slot atomic
- * mailbox: publish is exchange-in, freeing whatever snapshot was
+ * mailbox: publish is exchange-in, releasing whatever snapshot was
  * never taken, and android_keyboard_poll() on the RetroArch input
  * thread exchanges it out. Text events supersede each other and only
  * the latest matters (the Java side sends the whole line every
@@ -336,19 +357,12 @@ static void *libandroid_handle;
  * buffer and its cursors, the callback, the open flag's writers -
  * all live on the input thread alone. */
 #define ANDROID_KBD_BUFFER_SIZE INPUT_NATIVE_KEYBOARD_BUFFER_SIZE
+#include "android_kbd_mailbox.h"
 
-struct android_kbd_msg
-{
-   char text[ANDROID_KBD_BUFFER_SIZE];
-   bool finished;
-   bool cancel;
-};
-
-/* The mailbox, and the gate the UI thread checks before producing.
+/* The gate the UI thread checks before producing.
  * The gate is stored on the input thread at start/end; a snapshot
  * that slips in as the session closes sits in the mailbox unread
  * and is drained at the next start (and at end itself). */
-static retro_atomic_ptr_t android_kbd_pending;
 static retro_atomic_int_t android_kbd_open;
 
 /* Input-thread session state; no other thread touches these. */
@@ -358,48 +372,39 @@ static size_t  *android_kbd_ptr_ptr     = NULL;
 static input_keyboard_line_complete_t android_kbd_cb = NULL;
 static void    *android_kbd_userdata    = NULL;
 
-static void android_kbd_drain_pending(void)
-{
-   struct android_kbd_msg *stale = (struct android_kbd_msg *)
-         retro_atomic_exchange_ptr(&android_kbd_pending, NULL);
-   if (stale)
-      free(stale);
-}
-
 /* Called by Java (UI thread) on every text change, and once more with
  * finished = true on Done/Enter. A null text means the keyboard was
  * dismissed without confirming, i.e. cancel. */
-JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_onSystemKeyboardInput(
-      JNIEnv *env, jobject this_obj, jstring text_obj, jboolean finished)
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_postSystemKeyboardInput(
+      JNIEnv *env, jobject this_obj, jstring text_obj, jint units, jboolean finished)
 {
    struct android_kbd_msg *node;
-   struct android_kbd_msg *stale;
 
    if (!retro_atomic_load_acquire_int(&android_kbd_open))
       return;
 
-   if (!(node = (struct android_kbd_msg *)malloc(sizeof(*node))))
+   if (!(node = android_kbd_claim()))
       return;
 
-   node->text[0]  = '\0';
-   node->finished = (finished != JNI_FALSE);
-   node->cancel   = false;
-   if (text_obj)
+   /* Modified UTF-8 needs at most three bytes per UTF-16 code unit.
+    * JNI need not append a terminator. Claimed slots start zeroed and
+    * release clears all bytes written by the previous producer. */
+   if (text_obj && units > 0 && (size_t)units <= (sizeof(node->text) - 1) / 3)
    {
-      const char *text = (*env)->GetStringUTFChars(env, text_obj, NULL);
-      if (text)
-      {
-         strlcpy(node->text, text, sizeof(node->text));
-         (*env)->ReleaseStringUTFChars(env, text_obj, text);
-      }
+      (*env)->GetStringUTFRegion(env, text_obj, 0, units, node->text);
+      node->len      = strlen(node->text);
+      node->finished = finished != JNI_FALSE;
+      node->cancel   = false;
    }
    else
-      node->cancel = true;
-
-   stale = (struct android_kbd_msg *)
-         retro_atomic_exchange_ptr(&android_kbd_pending, node);
-   if (stale)
-      free(stale);
+   {
+      const char *text = text_obj && units
+            ? (*env)->GetStringUTFChars(env, text_obj, NULL) : NULL;
+      android_kbd_fill(node, text, finished != JNI_FALSE, !text_obj);
+      if (text)
+         (*env)->ReleaseStringUTFChars(env, text_obj, text);
+   }
+   android_kbd_publish(node);
 }
 
 /* Input devices the OS has removed, on their way from the UI thread
@@ -413,45 +418,24 @@ JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCom
    android_removed_post(&android_removed_box, (int)device_id);
 }
 
-bool android_keyboard_start(char **buffer_ptr, size_t *size_ptr,
-      size_t *ptr_ptr, const char *label,
-      input_keyboard_line_complete_t cb, void *userdata)
+bool android_keyboard_start(struct input_keyboard_line *line,
+      const char *label, const char *initial_text)
 {
    JNIEnv             *env;
-   char               *allocated;
-   size_t              len;
    struct android_app *android_app = (struct android_app*)g_android;
 
-   if (!android_app || !android_app->showKeyboard || !buffer_ptr || !size_ptr)
+   if (!android_app || !android_app->showKeyboard || !line
+         || !input_keyboard_line_init_native(line, initial_text))
       return false;
-
-   if (!(allocated = (char*)malloc(ANDROID_KBD_BUFFER_SIZE)))
-      return false;
-
-   /* Seed with any existing content (e.g. when editing a value). */
-   if (*buffer_ptr && **buffer_ptr)
-      strlcpy(allocated, *buffer_ptr, ANDROID_KBD_BUFFER_SIZE);
-   else
-      allocated[0] = '\0';
-
-   free(*buffer_ptr);
-
-   /* Repoint the keyboard line at our buffer; it is freed later by
-    * input_keyboard_line_free(), mirroring the iOS path. */
-   *buffer_ptr = allocated;
-   len         = strlen(allocated);
-   *size_ptr   = len;
-   if (ptr_ptr)
-      *ptr_ptr = len;
 
    /* A snapshot from a previous session that was never taken. */
    android_kbd_drain_pending();
 
-   android_kbd_buffer     = allocated;
-   android_kbd_size_ptr   = size_ptr;
-   android_kbd_ptr_ptr    = ptr_ptr;
-   android_kbd_cb         = cb;
-   android_kbd_userdata   = userdata;
+   android_kbd_buffer     = line->buffer;
+   android_kbd_size_ptr   = &line->size;
+   android_kbd_ptr_ptr    = &line->ptr;
+   android_kbd_cb         = line->cb;
+   android_kbd_userdata   = line->userdata;
    retro_atomic_store_release_int(&android_kbd_open, 1);
 
    /* Suppress the built-in OSK for as long as the IME owns the line;
@@ -461,7 +445,7 @@ bool android_keyboard_start(char **buffer_ptr, size_t *size_ptr,
    if ((env = jni_thread_getenv()))
    {
       jstring jlabel = label ? (*env)->NewStringUTF(env, label) : NULL;
-      jstring jinit  = (*env)->NewStringUTF(env, allocated);
+      jstring jinit  = (*env)->NewStringUTF(env, line->buffer);
       CALL_VOID_METHOD_PARAM(env, android_app->activity->clazz,
             android_app->showKeyboard, jlabel, jinit);
       if (jlabel)
@@ -517,8 +501,7 @@ void android_keyboard_poll(void)
    if (!retro_atomic_load_relaxed_int(&android_kbd_open))
       return;
 
-   node = (struct android_kbd_msg *)
-         retro_atomic_exchange_ptr(&android_kbd_pending, NULL);
+   node = android_kbd_take();
    if (!node)
       return;
 
@@ -526,13 +509,13 @@ void android_keyboard_poll(void)
     * displays it (same role as the iOS UITextField delegate). */
    if (!node->cancel && android_kbd_buffer)
    {
-      size_t len;
-      strlcpy(android_kbd_buffer, node->text, ANDROID_KBD_BUFFER_SIZE);
-      len = strlen(android_kbd_buffer);
+      size_t len = node->len;
+      memcpy(android_kbd_buffer, node->text, len + 1);
       if (android_kbd_size_ptr)
          *android_kbd_size_ptr = len;
       if (android_kbd_ptr_ptr)
          *android_kbd_ptr_ptr  = len;
+      input_driver_keyboard_line_changed();
    }
 
    finished = node->finished;
@@ -540,7 +523,7 @@ void android_keyboard_poll(void)
    cb       = android_kbd_cb;
    userdata = android_kbd_userdata;
    buffer   = android_kbd_buffer;
-   free(node);
+   android_kbd_release(node);
 
    if (finished)
    {
@@ -573,7 +556,7 @@ static void android_keyboard_free(void)
 
     for (i = 0; i < DEFAULT_MAX_PADS; i++)
         for (j = 0; j < MAX_KEYS; j++)
-            android_key_state[i][j] = 0;
+            ANDROID_KEY_ROW(i)[j] = 0;
 
     for (i = 0; i < (unsigned) kbd_num; i++)
         kbd_id[i] = -1;
@@ -581,163 +564,124 @@ static void android_keyboard_free(void)
     kbd_num = 0;
 }
 
-static bool android_input_lookup_name_prekitkat(char *s,
-      int *vendorId, int *productId, size_t len, int id)
+static bool android_input_device_present(int id)
 {
-   jobject name      = NULL;
-   jmethodID getName = NULL;
-   jobject device    = NULL;
-   jmethodID method  = NULL;
-   jclass    class   = 0;
-   const char *str   = NULL;
-   JNIEnv     *env   = (JNIEnv*)jni_thread_getenv();
+   JNIEnv *env             = jni_thread_getenv();
+   struct android_app *app = g_android;
+   jboolean present;
 
-   if (!env)
+   if (!env || !app || !app->activity || !app->isInputDevicePresent)
       return false;
 
-   FIND_CLASS(env, class, "android/view/InputDevice");
-   if (!class)
+   present = (*env)->CallBooleanMethod(env, app->activity->clazz,
+         app->isInputDevicePresent, (jint)id);
+   if ((*env)->ExceptionCheck(env))
+   {
+      JNI_EXCEPTION(env);
       return false;
-
-   GET_STATIC_METHOD_ID(env, method, class, "getDevice",
-         "(I)Landroid/view/InputDevice;");
-   if (!method)
-      return false;
-
-   CALL_OBJ_STATIC_METHOD_PARAM(env, device, class, method, (jint)id);
-   if (!device)
-      return false;
-
-   GET_METHOD_ID(env, getName, class, "getName", "()Ljava/lang/String;");
-   if (!getName)
-      return false;
-
-   CALL_OBJ_METHOD(env, name, device, getName);
-   if (!name)
-      return false;
-
-   s[0] = '\0';
-   str  = (*env)->GetStringUTFChars(env, name, 0);
-   if (str)
-      strlcpy(s, str, len);
-   (*env)->ReleaseStringUTFChars(env, name, str);
-
-   return true;
+   }
+   return present == JNI_TRUE;
 }
 
 static bool android_input_lookup_name(char *s,
       int *vendorId, int *productId, size_t len, int id)
 {
-   jmethodID getVendorId  = NULL;
-   jmethodID getProductId = NULL;
-   jmethodID getName      = NULL;
-   jobject device         = NULL;
-   jobject name           = NULL;
-   jmethodID method       = NULL;
-   jclass class           = NULL;
-   const char *str        = NULL;
-   JNIEnv     *env        = (JNIEnv*)jni_thread_getenv();
+   JNIEnv *env             = jni_thread_getenv();
+   struct android_app *app = g_android;
+   jobject device          = NULL;
+   jstring name;
+   const char *str;
 
-   if (!env)
+   if (!env || !app || !app->activity)
       return false;
 
-   FIND_CLASS(env, class, "android/view/InputDevice");
-   if (!class)
-      return false;
+   if (vendorId && productId)
+   {
+      /* Keep the same device for the name and hardware IDs. */
+      if (!app->lookupInputDevice || !app->getInputDeviceName
+            || !app->getInputDeviceHardwareIds)
+         return false;
+      device = (*env)->CallObjectMethod(env, app->activity->clazz,
+            app->lookupInputDevice, (jint)id);
+      if ((*env)->ExceptionCheck(env) || !device)
+         goto fail;
+      name = (jstring)(*env)->CallObjectMethod(env, app->activity->clazz,
+            app->getInputDeviceName, device);
+   }
+   else
+   {
+      if (!app->lookupInputDeviceName)
+         return false;
+      name = (jstring)(*env)->CallObjectMethod(env, app->activity->clazz,
+            app->lookupInputDeviceName, (jint)id);
+   }
+   if ((*env)->ExceptionCheck(env) || !name)
+      goto fail_device;
 
-   GET_STATIC_METHOD_ID(env, method, class, "getDevice",
-         "(I)Landroid/view/InputDevice;");
-   if (!method)
-      return false;
-
-   CALL_OBJ_STATIC_METHOD_PARAM(env, device, class, method, (jint)id);
-   if (!device)
-      return false;
-
-   GET_METHOD_ID(env, getName, class, "getName", "()Ljava/lang/String;");
-   if (!getName)
-      return false;
-
-   CALL_OBJ_METHOD(env, name, device, getName);
-   if (!name)
-      return false;
-
-   s[0] = '\0';
-
-   str = (*env)->GetStringUTFChars(env, name, 0);
-   if (str)
-      strlcpy(s, str, len);
+   str = (*env)->GetStringUTFChars(env, name, NULL);
+   if (!str)
+   {
+      (*env)->DeleteLocalRef(env, name);
+      goto fail_device;
+   }
+   strlcpy(s, str, len);
    (*env)->ReleaseStringUTFChars(env, name, str);
+   (*env)->DeleteLocalRef(env, name);
 
-   GET_METHOD_ID(env, getVendorId, class, "getVendorId", "()I");
-   if (!getVendorId)
-      return false;
-
-   CALL_INT_METHOD(env, *vendorId, device, getVendorId);
-
-   GET_METHOD_ID(env, getProductId, class, "getProductId", "()I");
-   if (!getProductId)
-      return false;
-
-   *productId = 0;
-   CALL_INT_METHOD(env, *productId, device, getProductId);
-
+   if (device)
+   {
+      jlong ids = (*env)->CallLongMethod(env, app->activity->clazz,
+            app->getInputDeviceHardwareIds, device);
+      (*env)->DeleteLocalRef(env, device);
+      if ((*env)->ExceptionCheck(env))
+         goto fail;
+      *vendorId  = (jint)(ids >> 32);
+      *productId = (jint)ids;
+   }
    return true;
+
+fail_device:
+   if (device)
+      (*env)->DeleteLocalRef(env, device);
+fail:
+   JNI_EXCEPTION(env);
+   return false;
 }
 
-static bool android_input_can_be_keyboard_jni(int id)
+static bool android_input_lookup_name_prekitkat(char *s,
+      int *vendorId, int *productId, size_t len, int id)
 {
-    jmethodID getKeyboardType  = NULL;
-    jobject device             = NULL;
-    jint keyboard_type         = -1;
-    jmethodID method           = NULL;
-    jclass class               = NULL;
-    const char *str            = NULL;
-    JNIEnv     *env            = (JNIEnv*)jni_thread_getenv();
-
-    if (!env)
-        return false;
-
-    FIND_CLASS(env, class, "android/view/InputDevice");
-    if (!class)
-        return false;
-
-    GET_STATIC_METHOD_ID(env, method, class, "getDevice",
-                         "(I)Landroid/view/InputDevice;");
-    if (!method)
-        return false;
-
-    CALL_OBJ_STATIC_METHOD_PARAM(env, device, class, method, (jint)id);
-    if (!device)
-        return false;
-
-    GET_METHOD_ID(env, getKeyboardType, class, "getKeyboardType", "()I");
-    if (!getKeyboardType)
-        return false;
-
-    CALL_INT_METHOD(env, keyboard_type, device, getKeyboardType);
-    if (keyboard_type < 0)
-        return false;
-
-    return keyboard_type == AINPUT_KEYBOARD_TYPE_ALPHABETIC;
+   return android_input_lookup_name(s, NULL, NULL, len, id);
 }
 
 bool android_input_can_be_keyboard(void *data, int port)
 {
-    android_input_t *android = (android_input_t *) data;
-    if (!android)
-        return false;
+   android_input_t *android = (android_input_t*)data;
+   struct android_app *app  = g_android;
+   const state_device_t *device;
+   JNIEnv *env;
+   jboolean alphabetic;
 
-    if (port < 0 || port >= android->pads_connected)
-        return false;
+   if (!android || port < 0 || port >= android->pads_connected)
+      return false;
 
-    state_device_t *device = &android->pad_states[port];
-    if (!device->id && !*device->name)
-        return false;
-    if (device->id == ANDROID_PAD_ID_REMOVED)
-        return false;
+   device = &android->pad_states[port];
+   if ((!device->id && !*device->name) || device->id == ANDROID_PAD_ID_REMOVED)
+      return false;
 
-    return android_input_can_be_keyboard_jni(device->id);
+   if (!app || !app->activity || !app->isAlphabeticKeyboard ||
+       !(env = jni_thread_getenv()))
+      return false;
+
+   alphabetic = (*env)->CallBooleanMethod(env, app->activity->clazz,
+         app->isAlphabeticKeyboard, (jint)device->id);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionDescribe(env);
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   return alphabetic == JNI_TRUE;
 }
 
 /* Set once the background flush has been performed, cleared again on
@@ -807,6 +751,10 @@ void android_input_flush_pending_state(void)
    if (!android_state_flushed)
    {
       android_state_flushed = true;
+      /* Stopped before the save, which can take a while: a device left
+       * running through it underruns and stutters on the way out */
+      if (runloop_get_flags() & RUNLOOP_FLAG_IDLE)
+         audio_driver_set_away(true);
       retroarch_save_for_suspend();
    }
 
@@ -943,8 +891,8 @@ static void android_input_focus_lost(struct android_app *android_app)
    retro_atomic_store_release_int(&android_app->unfocused, 1);
 }
 
-/* After a poll's rings and commands: acted on once, and only when the
- * focus of the two windows changed */
+/* After a poll's commands: acted on once, and only when the Activity's
+ * focus changed */
 static void android_input_focus_settle(struct android_app *android_app)
 {
    switch (android_focus_settle(&android_app->focus))
@@ -1060,6 +1008,10 @@ static void android_input_poll_main_cmd(void)
 
          if (cmd == APP_CMD_PAUSE)
          {
+            /* Away from here: the focus loss comes only once onPause()
+             * has returned, which is after the flush, so the core and
+             * the audio device are stopped for it now */
+            runloop_set_platform_paused(true);
             android_state_flush_pending = true;
             retro_atomic_store_release_int(&android_keypress_vibrate_pending, 0);
             if (hold_ack)
@@ -1067,6 +1019,11 @@ static void android_input_poll_main_cmd(void)
          }
          else
          {
+            /* A pause the focus never followed ends here; one it did
+             * ends with the focus gain */
+            if (     cmd == APP_CMD_RESUME
+                  && !retro_atomic_load_acquire_int(&android_app->unfocused))
+               runloop_set_platform_paused(false);
             /* A callback still waiting on a held-back acknowledgement
              * has timed out by now; this state supersedes it. */
             android_state_flush_pending = false;
@@ -1128,8 +1085,7 @@ static void android_input_poll_main_cmd(void)
       case APP_CMD_GAINED_FOCUS:
       case APP_CMD_LOST_FOCUS:
          android_focus_activity(&android_app->focus,
-               cmd == APP_CMD_GAINED_FOCUS,
-               (int64_t)cpu_features_get_time_usec());
+               cmd == APP_CMD_GAINED_FOCUS);
          break;
 
       case APP_CMD_DESTROY:
@@ -1140,24 +1096,20 @@ static void android_input_poll_main_cmd(void)
       case APP_CMD_SECOND_WINDOW_CHANGED:
          video_driver_restore_windows();
          break;
-
-      case APP_CMD_SECOND_GAINED_FOCUS:
-      case APP_CMD_SECOND_LOST_FOCUS:
-         android_focus_second(&android_app->focus,
-               cmd == APP_CMD_SECOND_GAINED_FOCUS,
-               (int64_t)cpu_features_get_time_usec());
-         break;
    }
 }
 
-/* The second display's touches since the last poll, mapped through the
- * window that shows it as android_pointer_set() maps the main display's;
- * one from another surface is dropped. They never move the mouse or
- * count as a quick tap. */
+/* The second display's touches since the last poll, in its window's
+ * pixels, for the frontend to place (android_pointers.h); one from
+ * another surface is dropped. They never move the mouse or count as a
+ * quick tap. */
 static void android_input_poll_second_touches(android_input_t *android,
       struct android_app *android_app)
 {
-   android_second_touch_t touch;
+   const void *slot;
+   const size_t bytes = sizeof(android_second_touch_t);
+   unsigned next = 0;
+   bool placed = false;
    struct android_second_display *second = &android_app->second_display;
    int32_t surface     = retro_atomic_load_acquire_int(&second->bound_surface);
    unsigned window     = (unsigned)
@@ -1172,48 +1124,53 @@ static void android_input_poll_second_touches(android_input_t *android,
       android->second_surface       = surface;
    }
 
-   while (retro_spsc_read_avail(&second->touches) >= sizeof(touch))
+   if (!second->touches.buffer)
+      return;
+
+   /* Hold each slot through its last use. The loop increment releases
+    * it even when a stale surface or an unknown finger is skipped. */
+   for (; retro_spsc_read_begin(&second->touches, &slot) >= bytes;
+         retro_spsc_read_end(&second->touches, bytes))
    {
-      unsigned i;
+      const android_second_touch_t *touch = (const android_second_touch_t*)slot;
       unsigned count = android->second_pointer_count;
-      retro_spsc_read(&second->touches, &touch, sizeof(touch));
+      unsigned i = next < count ? next : 0;
       /* Window 0 would map through the main viewport: a clear raced */
-      if (!surface || !window || touch.generation != surface)
+      if (!surface || !window || touch->generation != surface)
          continue;
-      android_focus_second_input(&android_app->focus);
-      for (i = 0; i < count; i++)
-         if (android->second_pointer_id[i] == touch.pointer_id)
-            break;
-      if (!touch.down)
+      /* A move usually visits the fingers in order. Android can reorder
+       * them, so verify the ID and fall back to a search on a miss. */
+      if (count && android->second_pointer[i].id != touch->pointer_id)
+         for (i = 0; i < count; i++)
+            if (android->second_pointer[i].id == touch->pointer_id)
+               break;
+      if (!touch->down)
       {
-         if (i < count)
-         {
+         if (i == count)
+            continue;
+         next = i; /* the following finger shifts into this slot */
+         android->second_pointer_count--;
+         if (i + 1 < count)
             memmove(&android->second_pointer[i],
                   &android->second_pointer[i + 1],
                   (count - i - 1) * sizeof(android->second_pointer[0]));
-            memmove(&android->second_pointer_id[i],
-                  &android->second_pointer_id[i + 1],
-                  (count - i - 1) * sizeof(android->second_pointer_id[0]));
-            android->second_pointer_count--;
-         }
          continue;
       }
       if (i == count)
       {
          if (count >= MAX_TOUCH)
             continue;
-         android->second_pointer_id[i] = touch.pointer_id;
+         android->second_pointer[i].id = touch->pointer_id;
          android->second_pointer_count++;
       }
-      if (!video_driver_translate_window_point(window, generation,
-               touch.x, touch.y, false,
-               &android->second_pointer[i].confined_pos))
-         android->second_pointer[i].confined_pos =
-            VIDEO_POS_PACK(-0x8000, -0x8000);
-      if (!video_driver_translate_window_point(window, generation,
-               touch.x, touch.y, true, &android->second_pointer[i].pos))
-         android->second_pointer[i].pos = VIDEO_POS_PACK(-0x8000, -0x8000);
-      android->second_pointer[i].full_pos = VIDEO_POS_PACK(-0x8000, -0x8000);
+      android->second_pointer[i].pos = touch->pos;
+      next   = i + 1;
+      placed = true;
+   }
+   if (placed)
+   {
+      android->second_window     = window;
+      android->second_generation = generation;
    }
 }
 
@@ -1225,22 +1182,23 @@ static void android_input_dpad_fields(struct android_app *android,
    if (port < 0 || port >= DEFAULT_MAX_PADS)
       return;
 
-   android->analog_state[port][0] = (int16_t)(axes[0] * 32767.0f);
-   android->analog_state[port][1] = (int16_t)(axes[1] * 32767.0f);
+   android_pad_views[port].axes[0] = (int16_t)(axes[0] * 32767.0f);
+   android_pad_views[port].axes[1] = (int16_t)(axes[1] * 32767.0f);
    if (!all_axes)
       return;
 
    android->hat_state[port][0]    = (int)axes[4];
    android->hat_state[port][1]    = (int)axes[5];
+   android_pad_view_hat(android, (unsigned)port);
 
    /* XXX: this could be a loop instead, but do we really want to
     * loop through every axis? */
-   android->analog_state[port][2] = (int16_t)(axes[2] * 32767.0f);
-   android->analog_state[port][3] = (int16_t)(axes[3] * 32767.0f);
-   android->analog_state[port][6] = (int16_t)(axes[6] * 32767.0f);
-   android->analog_state[port][7] = (int16_t)(axes[7] * 32767.0f);
-   android->analog_state[port][8] = (int16_t)(axes[8] * 32767.0f);
-   android->analog_state[port][9] = (int16_t)(axes[9] * 32767.0f);
+   android_pad_views[port].axes[2] = (int16_t)(axes[2] * 32767.0f);
+   android_pad_views[port].axes[3] = (int16_t)(axes[3] * 32767.0f);
+   android_pad_views[port].axes[6] = (int16_t)(axes[6] * 32767.0f);
+   android_pad_views[port].axes[7] = (int16_t)(axes[7] * 32767.0f);
+   android_pad_views[port].axes[8] = (int16_t)(axes[8] * 32767.0f);
+   android_pad_views[port].axes[9] = (int16_t)(axes[9] * 32767.0f);
 }
 
 /* The calls above that not every Android release has, looked up once,
@@ -1479,24 +1437,13 @@ static INLINE void android_mouse_calculate_deltas(android_input_t *android,
    android->mouse_pos = VIDEO_POS_PACK(x, y);
 }
 
-/* Touch @i at screen @x, @y: the confined variant for the pointer
- * query, the plain one for the true offscreen value Android needs. */
-static void android_pointer_set(android_input_t *android, unsigned i,
-      struct video_viewport *vp, float x, float y)
-{
-   /* a translation that fails (no viewport) leaves what was there */
-   input_driver_translate_coord_viewport_confined_wrap(vp, x, y,
-         &android->pointer[i].confined_pos, &android->pointer[i].full_pos);
-   input_driver_translate_coord_viewport_wrap(vp, x, y,
-         &android->pointer[i].pos, &android->pointer[i].full_pos);
-}
-
 /* The pen's position, written to pointer 0. */
 static void android_stylus_set_position(android_input_t *android,
       float x, float y)
 {
-   struct video_viewport vp = {0};
-   android_pointer_set(android, 0, &vp, x, y);
+   android->main_pointers.pos[0] = VIDEO_POS_PACK(x, y);
+   if (!android->main_pointers.placed)
+      android->main_pointers.placed = 1;
 }
 
 /* One pen event: the decision is android_stylus_map.h's, and this
@@ -1743,15 +1690,7 @@ static INLINE void android_input_poll_event_type_motion(
          android->mouse_l = 0;
       }
 
-      memmove(android->pointer + motion_ptr,
-            android->pointer + motion_ptr + 1,
-            (MAX_TOUCH - motion_ptr - 1) * sizeof(struct input_pointer));
-      memmove(android->contact + motion_ptr,
-            android->contact + motion_ptr + 1,
-            (MAX_TOUCH - motion_ptr - 1) * sizeof(*android->contact));
-      memmove(android->contact_angle + motion_ptr,
-            android->contact_angle + motion_ptr + 1,
-            (MAX_TOUCH - motion_ptr - 1) * sizeof(*android->contact_angle));
+      android_main_pointer_up(&android->main_pointers, (unsigned)motion_ptr);
       if (android->pointer_count > 0)
          android->pointer_count--;
    }
@@ -1784,19 +1723,18 @@ static INLINE void android_input_poll_event_type_motion(
 
       for (motion_ptr = 0; motion_ptr < pointer_max; motion_ptr++)
       {
-         struct video_viewport vp = {0};
          float x = ev->pointer[motion_ptr].x;
          float y = ev->pointer[motion_ptr].y;
 
-         android_pointer_set(android, motion_ptr, &vp, x, y);
-         android->contact[motion_ptr]       = OVERLAY_CONTACT_PACK(
+         android->main_pointers.pos[motion_ptr] = VIDEO_POS_PACK(x, y);
+         android->main_pointers.contact[motion_ptr] = OVERLAY_CONTACT_PACK(
                ev->pointer[motion_ptr].major, ev->pointer[motion_ptr].minor);
-         android->contact_angle[motion_ptr] = ev->pointer[motion_ptr].angle;
-
-         android->pointer_count = MAX(
-               android->pointer_count,
-               motion_ptr + 1);
+         android->main_pointers.angle[motion_ptr] = ev->pointer[motion_ptr].angle;
       }
+      if (motion_ptr > android->main_pointers.placed)
+         android->main_pointers.placed = (unsigned)motion_ptr;
+      if (motion_ptr > android->pointer_count)
+         android->pointer_count = (unsigned)motion_ptr;
    }
 
    /* If more than one pointer detected
@@ -2020,8 +1958,8 @@ static INLINE void android_input_poll_event_type_key(int port,
    int action  = key->action;
    int keycode = key->keycode;
 
-   /* android_key_state[] has one row per pad slot plus the
-    * dedicated keyboard row at ANDROID_KEYBOARD_PORT. */
+   /* a row of keys for each pad slot, and the keyboard's at
+    * ANDROID_KEYBOARD_PORT */
    if (port < 0 || port > ANDROID_KEYBOARD_PORT)
       return;
 
@@ -2049,8 +1987,8 @@ static INLINE void android_input_poll_event_type_key(int port,
    if (     action == AKEY_EVENT_ACTION_DOWN
          || action == AKEY_EVENT_ACTION_UP)
       android_key_state_write(
-            android_key_state[port],
-            android_key_state[ANDROID_KEYBOARD_PORT],
+            ANDROID_KEY_ROW(port),
+            ANDROID_KEY_ROW(ANDROID_KEYBOARD_PORT),
             LAST_KEYCODE, keycode, key->source,
             action == AKEY_EVENT_ACTION_DOWN);
 
@@ -2093,16 +2031,10 @@ static int android_input_get_id_index_from_name(android_input_t *android,
    return -1;
 }
 
-static int android_input_recover_port(android_input_t *android, int id)
+static int android_input_recover_port(android_input_t *android, int id,
+      const char *device_name, int vendorId, int productId)
 {
-   char device_name[256] = { 0 };
-   int vendorId          = 0;
-   int productId         = 0;
-   int ret               = -1;
-
-   if (!engine_lookup_name(device_name, &vendorId,
-			   &productId, sizeof(device_name), id))
-       return -1;
+   int ret;
 
    /* A pad the OS reported as removed comes back to the slot it left,
     * whatever id it returns under. Its disconnect was reported to the
@@ -2131,9 +2063,6 @@ static int android_input_recover_port(android_input_t *android, int id)
 
    if (!input_config_get_android_disconnect_workaround())
    {
-      char stale_name[256];
-
-      stale_name[0] = '\0';
       /* Even without the user-facing disconnect workaround enabled,
        * rebind the device to its old port when the previously mapped
        * id has verifiably vanished (InputDevice.getDevice() returns
@@ -2141,8 +2070,7 @@ static int android_input_recover_port(android_input_t *android, int id)
        * ids across suspend/resume, which would otherwise burn one pad
        * slot per wake-up. If the old id still resolves, this is a
        * second identical controller and must get its own port. */
-      if (engine_lookup_name(stale_name, &vendorId, &productId,
-               sizeof(stale_name), android->pad_states[ret].id))
+      if (android_input_device_present(android->pad_states[ret].id))
           return -1;
    }
 
@@ -2154,90 +2082,118 @@ static int android_input_recover_port(android_input_t *android, int id)
 }
 
 
-static bool is_configured_as_physical_keyboard(int vendor_id, int product_id, const char *device_name)
+enum { ANDROID_INPUT_DEVICE_NAME_SIZE = 256 };
+
+/* Compare only the bytes handle_hotplug can keep. A missing keyboard
+ * still prevents registering another one until removal is processed. */
+static bool android_keyboard_name_differs(int id, const char *device_name)
 {
-    bool is_keyboard;
-    bool compare_by_id;
-    int keyboard_vendor_id;
-    int keyboard_product_id;
-    char keyboard_name[256];
+   JNIEnv *env             = jni_thread_getenv();
+   struct android_app *app = g_android;
+   jstring name;
+   const char *str;
+   bool differs = false;
 
-    {
-        const char *str = input_config_get_android_physical_keyboard();
-        char *end       = NULL;
-        long vid, pid;
+   if (!env || !app || !app->activity || !app->lookupInputDeviceName)
+      return false;
 
-        vid = strtol(str, &end, 16);
-        if (end && end != str && *end == ':')
-        {
-            const char *pid_start = end + 1;
-            pid = strtol(pid_start, &end, 16);
-            if (end && end != pid_start && (*end == ' ' || *end == '\0'))
-            {
-                keyboard_vendor_id  = (int)vid;
-                keyboard_product_id = (int)pid;
-                is_keyboard         = (vendor_id == keyboard_vendor_id && product_id == keyboard_product_id);
-                compare_by_id       = true;
-            }
-            else
-            {
-                strlcpy(keyboard_name, str, sizeof(keyboard_name));
-                is_keyboard   = string_is_equal(device_name, keyboard_name);
-                compare_by_id = false;
-            }
-        }
-        else
-        {
-            strlcpy(keyboard_name, str, sizeof(keyboard_name));
-            is_keyboard   = string_is_equal(device_name, keyboard_name);
-            compare_by_id = false;
-        }
-    }
+   name = (jstring)(*env)->CallObjectMethod(env, app->activity->clazz,
+         app->lookupInputDeviceName, (jint)id);
+   if ((*env)->ExceptionCheck(env) || !name)
+   {
+      JNI_EXCEPTION(env);
+      return false;
+   }
 
-    if (is_keyboard)
-    {
-       int i;
-        /*
-         * Check that there is not already a similar physical keyboard attached
-         * attached to the system
-         */
-        for (i = 0; i < kbd_num; i++)
-        {
-            char kbd_device_name[256] = { 0 };
-            int kbd_vendor_id         = 0;
-            int kbd_product_id        = 0;
+   str = (*env)->GetStringUTFChars(env, name, NULL);
+   if (str)
+   {
+      differs = strncmp(device_name, str, ANDROID_INPUT_DEVICE_NAME_SIZE - 1) != 0;
+      (*env)->ReleaseStringUTFChars(env, name, str);
+   }
+   else
+      JNI_EXCEPTION(env);
+   (*env)->DeleteLocalRef(env, name);
+   return differs;
+}
 
-            if (!engine_lookup_name(kbd_device_name, &kbd_vendor_id,
-                     &kbd_product_id, sizeof(kbd_device_name), kbd_id[i]))
-                return false;
+static bool is_configured_as_physical_keyboard(int vendor_id, int product_id,
+      const char *device_name)
+{
+   const char *str = input_config_get_android_physical_keyboard();
+   char *end       = NULL;
+   long vid        = strtol(str, &end, 16);
+   bool compare_by_id = false;
+   int i;
 
-            if (compare_by_id && vendor_id == kbd_vendor_id && product_id == kbd_product_id)
-                return false;
+   if (end != str && *end == ':')
+   {
+      const char *pid_start = end + 1;
+      long pid = strtol(pid_start, &end, 16);
+      if (end != pid_start && (*end == ' ' || *end == '\0'))
+      {
+         if (vendor_id != (int)vid || product_id != (int)pid)
+            return false;
+         compare_by_id = true;
+      }
+   }
+   if (!compare_by_id && strncmp(device_name, str, ANDROID_INPUT_DEVICE_NAME_SIZE - 1))
+      return false;
 
-            if (!compare_by_id && string_is_equal(device_name, kbd_device_name))
-                return false;
-        }
-        return true;
-    }
-    return false;
+   if (compare_by_id && kbd_num)
+   {
+      JNIEnv *env             = jni_thread_getenv();
+      struct android_app *app = g_android;
+
+      if (!env || !app || !app->activity || !app->keyboardIdsDiffer)
+         return false;
+
+      /* At most two keyboards precede a new one with the current limit.
+       * Repeat the last ID for an unpaired entry, avoiding a sentinel. */
+      for (i = 0; i < kbd_num; i += 2)
+      {
+         int second = i + 1 < kbd_num ? kbd_id[i + 1] : kbd_id[i];
+         jboolean differs = (*env)->CallBooleanMethod(env, app->activity->clazz,
+               app->keyboardIdsDiffer, (jint)kbd_id[i], (jint)second,
+               (jint)vendor_id, (jint)product_id);
+         if ((*env)->ExceptionCheck(env))
+         {
+            JNI_EXCEPTION(env);
+            return false;
+         }
+         if (!differs)
+            return false;
+      }
+      return true;
+   }
+
+   for (i = 0; i < kbd_num; i++)
+      if (!android_keyboard_name_differs(kbd_id[i], device_name))
+         return false;
+   return true;
 }
 
 static void handle_hotplug(android_input_t *android,
       struct android_app *android_app, int *port, int id,
       int source)
 {
-   char device_name[256];
-   char name_buf[256];
+   char device_name[ANDROID_INPUT_DEVICE_NAME_SIZE];
+   const char *pad_name         = "";
    int group;
    unsigned role                = INPUT_GROUP_MEMBER;
    int vendorId                 = 0;
    int productId                = 0;
    const char *device_model     = android->device_model;
 
-   device_name[0] = name_buf[0] = '\0';
+   device_name[0] = '\0';
 
    if (!engine_lookup_name(device_name, &vendorId,
             &productId, sizeof(device_name), id))
+      return;
+
+   *port = android_input_recover_port(android, id, device_name,
+         vendorId, productId);
+   if (*port >= 0)
       return;
 
    group = input_group_rule_find(android_group_rules, ANDROID_GROUP_RULES,
@@ -2266,12 +2222,12 @@ static void handle_hotplug(android_input_t *android,
       }
       lead = input_groups_join(&android_groups, group, role, id);
       if (lead < 0 && group == ANDROID_GROUP_SHIELD_TV)
-         strlcpy_lit(name_buf, "SHIELD Virtual Controller", sizeof(name_buf));
+         pad_name = "SHIELD Virtual Controller";
       else if (lead != id)
          return;
       else
       {
-         strlcpy(name_buf, rule->name, sizeof(name_buf));
+         pad_name = rule->name;
          if (rule->first_port)
             *port = 0;
       }
@@ -2283,7 +2239,7 @@ static void handle_hotplug(android_input_t *android,
     */
     /* to-do: add DS4 on Bravia ATV */
    else if (strstr(device_name, "NVIDIA"))
-      strlcpy_lit(name_buf, "Android Gamepad", sizeof(name_buf));
+      pad_name = "Android Gamepad";
 
    /* Amazon Fire TV & Fire stick */
    else if (
@@ -2304,17 +2260,14 @@ static void handle_hotplug(android_input_t *android,
          {
             android->pads_connected = 0;
             *port = 0;
-            strlcpy(name_buf, device_name, sizeof(name_buf));
          }
          /* remove the remote when a gamepad enters */
          else if (strstr(android->pad_states[0].name,"Amazon Fire TV Remote"))
          {
             android->pads_connected = 0;
             *port = 0;
-            strlcpy(name_buf, device_name, sizeof(name_buf));
          }
-         else
-            strlcpy(name_buf, device_name, sizeof(name_buf));
+         pad_name = device_name;
       }
    }
 
@@ -2328,21 +2281,21 @@ static void handle_hotplug(android_input_t *android,
    {
       android->pads_connected = 0;
       *port = 0;
-      strlcpy(name_buf, device_name, sizeof(name_buf));
+      pad_name = device_name;
    }
 
    else if (strstr(device_name, "iControlPad-"))
-      strlcpy_lit(name_buf, "iControlPad HID Joystick profile", sizeof(name_buf));
+      pad_name = "iControlPad HID Joystick profile";
 
    else if (strstr(device_name, "TTT THT Arcade console 2P USB Play"))
    {
       if (*port == 0)
-         strlcpy_lit(name_buf, "TTT THT Arcade (User 1)", sizeof(name_buf));
+         pad_name = "TTT THT Arcade (User 1)";
       else if (*port == 1)
-         strlcpy_lit(name_buf, "TTT THT Arcade (User 2)", sizeof(name_buf));
+         pad_name = "TTT THT Arcade (User 2)";
    }
    else if (strstr(device_name, "MOGA"))
-      strlcpy_lit(name_buf, "Moga IME", sizeof(name_buf));
+      pad_name = "Moga IME";
 
    /* If device is keyboard only and didn't match any of the devices above
     * then assume it is a keyboard, register the id, and return unless the
@@ -2371,19 +2324,12 @@ static void handle_hotplug(android_input_t *android,
    /* if device was not keyboard only, yet did not match any of the devices
     * then try to autoconfigure as gamepad based on device_name. */
    else if (*device_name)
-      strlcpy(name_buf, device_name, sizeof(name_buf));
-
-   if (strstr(android_app->current_ime, "net.obsidianx.android.mogaime"))
-      strlcpy(name_buf, android_app->current_ime, sizeof(name_buf));
-   else if (strstr(android_app->current_ime, "com.ccpcreations.android.WiiUseAndroid"))
-      strlcpy(name_buf, android_app->current_ime, sizeof(name_buf));
-   else if (strstr(android_app->current_ime, "com.hexad.bluezime"))
-      strlcpy(name_buf, android_app->current_ime, sizeof(name_buf));
+      pad_name = device_name;
 
    /* All pad slots exhausted: refuse to register the device instead
     * of writing out of bounds. Although pad_states[] holds MAX_USERS
     * entries, every consumer of the port index on the event path
-    * (analog_state[], hat_state[], android_key_state[]) is sized
+    * (android_pad_views[], hat_state[], the rows of keys) is sized
     * DEFAULT_MAX_PADS, so any port at or beyond that limit corrupts
     * adjacent memory. Slots can realistically run out because Android
     * re-enumerates input devices with fresh ids on every
@@ -2399,8 +2345,10 @@ static void handle_hotplug(android_input_t *android,
    if (*port < 0)
       *port = android->pads_connected;
 
+   if (*android_app->controller_ime)
+      pad_name = android_app->controller_ime;
    input_autoconfigure_connect(
-         name_buf,
+         pad_name,
          NULL, NULL,
          android_joypad.ident,
          *port,
@@ -2411,7 +2359,7 @@ static void handle_hotplug(android_input_t *android,
       g_android->id[android->pads_connected]         = id;
    android->pad_states[android->pads_connected].port = *port;
 
-   strlcpy(android->pad_states[*port].name, name_buf,
+   strlcpy(android->pad_states[*port].name, pad_name,
          sizeof(android->pad_states[*port].name));
 
    android->pads_connected++;
@@ -2430,9 +2378,6 @@ static int android_input_resolve_port(android_input_t *android,
 {
    int port     = android_input_get_id_port(android, id, source);
    *is_keyboard = android_input_event_is_keyboard(android, id, source);
-
-   if (port < 0 && !*is_keyboard)
-      port = android_input_recover_port(android, id);
 
    if (port < 0 && !*is_keyboard)
       handle_hotplug(android, android_app, &port, id, source);
@@ -2507,17 +2452,17 @@ static void engine_handle_touchpad(
          int y = touchstate[pointer_id].y  = ev->pointer[n].y;
          if (x < 360)
          {
-            android->analog_state[port][0] =
+            android_pad_views[port].axes[0] =
                (int16_t)((x / 180.0 - 1.0f) * 32767.0f);
-            android->analog_state[port][1] =
+            android_pad_views[port].axes[1] =
                (int16_t)((y / 180.0 - 1.0f) * 32767.0f);
          }
          else if (x >= 606)
          {
             x -= 606;
-            android->analog_state[port][2] =
+            android_pad_views[port].axes[2] =
                (int16_t)((x / 180.0 - 1.0f) * 32767.0f);
-            android->analog_state[port][3] =
+            android_pad_views[port].axes[3] =
                (int16_t)((y / 180.0 - 1.0f) * 32767.0f);
          }
       }
@@ -2525,13 +2470,13 @@ static void engine_handle_touchpad(
       {
          if (touchstate[pointer_id].x < 360)
          {
-            android->analog_state[port][0] = 0.0f;
-            android->analog_state[port][1] = 0.0f;
+            android_pad_views[port].axes[0] = 0.0f;
+            android_pad_views[port].axes[1] = 0.0f;
          }
          else if (touchstate[pointer_id].x >= 606)
          {
-            android->analog_state[port][2] = 0.0f;
-            android->analog_state[port][3] = 0.0f;
+            android_pad_views[port].axes[2] = 0.0f;
+            android_pad_views[port].axes[3] = 0.0f;
          }
       }
    }
@@ -2565,8 +2510,7 @@ static void android_input_key_read(AInputEvent *event, int source,
    key->meta_state = AKeyEvent_getMetaState(event);
 }
 
-/* A key from the input queue or the second display's window; *handled
- * is the queue's answer, which SecondDisplayController repeats */
+/* A key from the input queue; *handled is the queue's answer */
 static void android_input_key_fields(int port, bool is_keyboard,
       const android_input_fields_t *key, int *handled)
 {
@@ -2982,7 +2926,7 @@ static bool android_input_event_key_change(android_input_t *android,
    if (keysym < 0 || keysym >= LAST_KEYCODE)
       return true;
    return android_poll_changes_key(&android->changes, (unsigned)row,
-         (unsigned)keysym, BIT_GET(android_key_state[row], keysym) != 0,
+         (unsigned)keysym, BIT_GET(ANDROID_KEY_ROW(row), keysym) != 0,
          action == AKEY_EVENT_ACTION_DOWN);
 }
 
@@ -3160,35 +3104,6 @@ static void android_input_poll_events(android_input_t *android,
       retro_eventcount_notify(&r->room);
 }
 
-/* The keys and stick moves the second display's window received since
- * the last poll, handled as the input queue's are */
-static void android_input_poll_second_inputs(android_input_t *android,
-      struct android_app *android_app)
-{
-   android_input_fields_t in;
-   retro_spsc_t *ring = &android_app->second_display.inputs;
-
-   while (retro_spsc_read_avail(ring) >= sizeof(in))
-   {
-      bool is_keyboard;
-      int port;
-      int handled = 1;
-
-      retro_spsc_read(ring, &in, sizeof(in));
-      port = android_input_resolve_port(android, android_app,
-            android_input_map_id(in.device_id), in.source, &is_keyboard);
-      if (in.type == AINPUT_EVENT_TYPE_KEY)
-         android_input_key_fields(port, is_keyboard, &in, &handled);
-      else
-         android_input_dpad_fields(android_app, port, in.axes,
-               p_AMotionEvent_getAxisValue != NULL);
-      /* A canceled up comes as the focus leaves the window: not use */
-      if (     in.type != AINPUT_EVENT_TYPE_KEY
-            || !(in.flags & AKEY_EVENT_FLAG_CANCELED))
-         android_focus_second_input(&android_app->focus);
-   }
-}
-
 static void android_input_poll_user(android_input_t *android)
 {
    struct android_app *android_app = (struct android_app*)g_android;
@@ -3312,16 +3227,12 @@ static void android_input_pad_removed(android_input_t *android,
       struct android_app *android_app, int id)
 {
    int port;
-   char name[256];
-   int vendor_id  = 0;
-   int product_id = 0;
 
    /* The poll does not run while the app is in the background, so a
     * removal can be read long after it happened. If the id resolves
     * again, the device came back under it in the meantime and there is
     * nothing to report. */
-   name[0] = '\0';
-   if (engine_lookup_name(name, &vendor_id, &product_id, sizeof(name), id))
+   if (android_input_device_present(id))
       return;
 
    /* A member of a group: the pad stays while others remain. The slot
@@ -3350,13 +3261,14 @@ static void android_input_pad_removed(android_input_t *android,
     * device that is gone. */
    if (port < DEFAULT_MAX_PADS)
    {
-      android_key_state_release_row(android_key_state[port],
-            android_key_state[ANDROID_KEYBOARD_PORT], LAST_KEYCODE);
+      android_key_state_release_row(ANDROID_KEY_ROW(port),
+            ANDROID_KEY_ROW(ANDROID_KEYBOARD_PORT), LAST_KEYCODE);
       memset(&android_press_group[port], 0, sizeof(android_press_group[port]));
-      memset(android_app->analog_state[port], 0,
-            sizeof(android_app->analog_state[port]));
+      memset(android_pad_views[port].axes, 0,
+            sizeof(android_pad_views[port].axes));
       memset(android_app->hat_state[port], 0,
             sizeof(android_app->hat_state[port]));
+      android_pad_views[port].hats = 0;
    }
 
    android_app->id[port] = 0;
@@ -3401,11 +3313,33 @@ static void android_input_poll_press_groups(void)
       android_press_group_t *g = &android_press_group[p];
       if (!g->any_fresh && !g->any_held && !g->any_untap)
          continue;
-      android_press_group_end(g, android_key_state[p], MAX_KEYS, now,
+      android_press_group_end(g, ANDROID_KEY_ROW(p), MAX_KEYS, now,
             android_press_window_ns);
       if (g->any_held || g->any_untap)
          any = true;
    }
+}
+
+/* The mouse and every touch, each with its window, to the frontend's
+ * pointer publication; app thread, at each return of the poll */
+static void android_input_publish(android_input_t *android)
+{
+   android_pointers_t p;
+   if (!android)
+      return;
+   p.main_slots               = &android->main_pointers;
+   p.main_count               = android->pointer_count;
+   p.second                   = android->second_pointer;
+   p.second_count             = android->second_pointer_count;
+   p.second_window.window     = android->second_window;
+   p.second_window.generation = android->second_generation;
+   p.mouse_pos                = android->mouse_pos;
+   p.mouse_buttons            = (uint16_t)(
+           (android->mouse_l ? INPUT_POINTER_LEFT   : 0)
+         | (android->mouse_r ? INPUT_POINTER_RIGHT  : 0)
+         | (android->mouse_m ? INPUT_POINTER_MIDDLE : 0));
+   p.mouse_used               = android->mouse_activated;
+   android_pointers_publish(&p);
 }
 
 static void android_input_poll(void *data)
@@ -3457,11 +3391,13 @@ static void android_input_poll(void *data)
       if (android_app->destroyRequested != 0)
       {
          input_driver_platform_request(INPUT_PLATFORM_SHUTDOWN);
+         android_input_publish(android);
          return;
       }
 
       if (android_app->reinitRequested != 0)
       {
+         android_input_publish(android);
          android_input_reinit();
          return;
       }
@@ -3472,15 +3408,16 @@ static void android_input_poll(void *data)
       android_input_poll_events(android, android_app);
       /* After the looper: a ring write that woke it is settled now */
       android_input_poll_second_touches(android, android_app);
-      android_input_poll_second_inputs(android, android_app);
    }
+
+   android_input_publish(android);
 
    android_input_poll_press_groups();
 
    /* each finger's contact, for the overlay's D-pad and face buttons */
    if (android && android->pointer_count)
-      input_driver_publish_touch_contacts(android->contact,
-            android->contact_angle,
+      input_driver_publish_touch_contacts(android->main_pointers.contact,
+            android->main_pointers.angle,
             MIN(android->pointer_count, MAX_TOUCH));
 
    android_input_focus_settle(android_app);
@@ -3535,7 +3472,7 @@ static void android_input_keys_down(void *data, unsigned port,
       return;
    for (i = 0; i < count; i++)
       if (     keys[i] < RETROK_LAST
-            && BIT_GET(android_key_state[ANDROID_KEYBOARD_PORT],
+            && BIT_GET(ANDROID_KEY_ROW(ANDROID_KEYBOARD_PORT),
                rarch_keysym_lut[keys[i]]))
          down[i >> 5] |= (1u << (i & 31));
 }
@@ -3568,7 +3505,7 @@ static int16_t android_input_state(
       case RETRO_DEVICE_ANALOG:
          break;
       case RETRO_DEVICE_KEYBOARD:
-         return (id && id < RETROK_LAST) && BIT_GET(android_key_state[ANDROID_KEYBOARD_PORT], rarch_keysym_lut[id]);
+         return (id && id < RETROK_LAST) && BIT_GET(ANDROID_KEY_ROW(ANDROID_KEYBOARD_PORT), rarch_keysym_lut[id]);
       case RETRO_DEVICE_MOUSE:
       case RARCH_DEVICE_MOUSE_SCREEN:
          {
@@ -3637,20 +3574,19 @@ static int16_t android_input_state(
          {
             /* Same lightgun state is reported for all ports. */
             int val = 0;
+            unsigned fingers = android_pointers_gun_fingers(
+                  android->pointer_count, video_driver_get_views_layout());
             switch (id)
             {
-               /* Favor mouse for lightgun control. */
+               /* Favor mouse for lightgun control: the frontend aims
+                * it at a touch otherwise (INPUT_POINTERS_GUN_AT_TOUCH) */
                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X:
                   if (android->mouse_activated)
                      return VIDEO_POS_X(android->mouse_viewport_screen_pos);
-                  else if (idx < MAX_TOUCH)
-                     return VIDEO_POS_X(android->pointer[idx].pos);
                   return 0;
                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y:
                   if (android->mouse_activated)
                      return VIDEO_POS_Y(android->mouse_viewport_screen_pos);
-                  else if (idx < MAX_TOUCH)
-                     return VIDEO_POS_Y(android->pointer[idx].pos);
                   return 0;
                /* Deprecated relative lightgun. */
                case RETRO_DEVICE_ID_LIGHTGUN_X:
@@ -3665,15 +3601,15 @@ static int16_t android_input_state(
                   return val;
                case RETRO_DEVICE_ID_LIGHTGUN_CURSOR:
                case RETRO_DEVICE_ID_LIGHTGUN_RELOAD:
-                  return android->mouse_m || android->pointer_count == 3;
+                  return android->mouse_m || fingers == 3;
                case RETRO_DEVICE_ID_LIGHTGUN_SELECT:
                   return android->mouse_r && android->mouse_l;
                case RETRO_DEVICE_ID_LIGHTGUN_START:
                case RETRO_DEVICE_ID_LIGHTGUN_TURBO:
-                  return android->mouse_r || android->pointer_count == 2;
+                  return android->mouse_r || fingers == 2;
                case RETRO_DEVICE_ID_LIGHTGUN_TRIGGER:
                   if (android->mouse_activated)
-                     return android->mouse_l || android->pointer_count == 1;
+                     return android->mouse_l || fingers == 1;
                   else
                   {
                      /* Suppress quick-tap emulation while a stylus is nearby;
@@ -3684,91 +3620,25 @@ static int16_t android_input_state(
                                        && !g_hover_guard_active;
 
                      if (allow_quick_tap)
-                        return android_check_quick_tap(android) || android->pointer_count == 1;
+                        return android_check_quick_tap(android) || fingers == 1;
                      else
                      {
                         android->quick_tap_time = 0; /* cancel any pending quick tap when stylus nearby */
-                        return android->pointer_count == 1;
+                        return fingers == 1;
                      }
                   }
-               case RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN:
-                  if (idx >= MAX_TOUCH)
-                     return 0;
-                  return input_driver_pointer_is_offscreen(VIDEO_POS_X(android->pointer[idx].pos), VIDEO_POS_Y(android->pointer[idx].pos));
             }
          }
          break;
       case RETRO_DEVICE_POINTER:
       case RARCH_DEVICE_POINTER_SCREEN:
-         /* Same pointer state is reported for all ports.
-          * idx is core/frontend-controlled: bounds-check it before
-          * any pointer[] access. PRESSED already range-checks via
-          * pointer_count (<= MAX_TOUCH). */
-         switch (id)
+         /* The frontend answers the rest (android_pointers.h) */
+         if (id == RARCH_DEVICE_ID_POINTER_BACK)
          {
-            case RETRO_DEVICE_ID_POINTER_X:
-               if (idx >= MAX_TOUCH)
-                  return 0;
-               if (device == RARCH_DEVICE_POINTER_SCREEN)
-                  return VIDEO_POS_X(android->pointer[idx].full_pos);
-               return VIDEO_POS_X(android->pointer[idx].confined_pos);
-            case RETRO_DEVICE_ID_POINTER_Y:
-               if (idx >= MAX_TOUCH)
-                  return 0;
-               if (device == RARCH_DEVICE_POINTER_SCREEN)
-                  return VIDEO_POS_Y(android->pointer[idx].full_pos);
-               return VIDEO_POS_Y(android->pointer[idx].confined_pos);
-            case RETRO_DEVICE_ID_POINTER_PRESSED:
-#ifdef DEBUG_ANDROID_INPUT
-               RARCH_LOG("[PtrQuery] count=%d x0=%d y0=%d\n",
-                         android->pointer_count,
-                         android->pointer_count > 0 ? VIDEO_POS_X(android->pointer[0].confined_pos) : 0,
-                         android->pointer_count > 0 ? VIDEO_POS_Y(android->pointer[0].confined_pos) : 0);
-#endif
-               /* On mobile platforms, touches outside screen / core viewport are not reported. */
-               if (device == RARCH_DEVICE_POINTER_SCREEN)
-                  return (idx < android->pointer_count) &&
-                     (VIDEO_POS_X(android->pointer[idx].full_pos) != -0x8000) &&
-                     (VIDEO_POS_Y(android->pointer[idx].full_pos) != -0x8000);
-               return (idx < android->pointer_count) &&
-                  (VIDEO_POS_X(android->pointer[idx].pos) != -0x8000) &&
-                  (VIDEO_POS_Y(android->pointer[idx].pos) != -0x8000);
-            case RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN:
-               if (idx >= MAX_TOUCH)
-                  return 0;
-               return input_driver_pointer_is_offscreen(VIDEO_POS_X(android->pointer[idx].pos), VIDEO_POS_Y(android->pointer[idx].pos));
-            case RETRO_DEVICE_ID_POINTER_COUNT:
-               return android->pointer_count;
-            case RARCH_DEVICE_ID_POINTER_BACK:
-            {
-               const struct retro_keybind *keyptr =
-                  input_autoconf_bind(0, RARCH_MENU_TOGGLE);
-               if (keyptr->joykey == 0)
-                  return ANDROID_KEYBOARD_INPUT_PRESSED(AKEYCODE_BACK);
-            }
-         }
-         break;
-      case RARCH_DEVICE_POINTER_SECOND:
-         if (id == RETRO_DEVICE_ID_POINTER_COUNT)
-            return android->second_pointer_count;
-         if (idx < android->second_pointer_count)
-         {
-            const struct input_pointer *p = &android->second_pointer[idx];
-            switch (id)
-            {
-               case RETRO_DEVICE_ID_POINTER_X:
-                  return VIDEO_POS_X(p->confined_pos);
-               case RETRO_DEVICE_ID_POINTER_Y:
-                  return VIDEO_POS_Y(p->confined_pos);
-               case RETRO_DEVICE_ID_POINTER_PRESSED:
-                  return (VIDEO_POS_X(p->pos) != -0x8000)
-                     && (VIDEO_POS_Y(p->pos) != -0x8000);
-               case RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN:
-                  return input_driver_pointer_is_offscreen(
-                        VIDEO_POS_X(p->pos), VIDEO_POS_Y(p->pos));
-               default:
-                  break;
-            }
+            const struct retro_keybind *keyptr =
+               input_autoconf_bind(0, RARCH_MENU_TOGGLE);
+            if (keyptr->joykey == 0)
+               return ANDROID_KEYBOARD_INPUT_PRESSED(AKEYCODE_BACK);
          }
          break;
    }

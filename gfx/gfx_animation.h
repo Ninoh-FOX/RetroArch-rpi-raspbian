@@ -17,6 +17,7 @@
 #ifndef _GFX_ANIMATION_H
 #define _GFX_ANIMATION_H
 
+#include <array/array_storage.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -270,7 +271,9 @@ struct gfx_animation
    update_time_cb updatetime_cb;   /* ptr alignment */
                                    /* By default, this should be a NOOP */
    struct tween* list;
+   struct retro_array_size list_size;
    struct tween* pending;
+   struct retro_array_size pending_size;
 
    float delta_time;
 
@@ -298,7 +301,23 @@ bool gfx_animation_update(
 
 bool gfx_animation_ticker(gfx_animation_ctx_ticker_t *ticker);
 
+/* Same activity result as gfx_animation_ticker(). Draw text immediately
+ * while both the borrowed source and the scratch buffer are valid. */
+/* Like the view variants, but retain both ends of clipped filenames. */
+bool gfx_animation_ticker_filename(gfx_animation_ctx_ticker_t *ticker,
+      const char **text);
+bool gfx_animation_ticker_smooth_filename(gfx_animation_ctx_ticker_smooth_t *ticker,
+      const char **text);
+
+bool gfx_animation_ticker_view(gfx_animation_ctx_ticker_t *ticker, const char **text);
+
 bool gfx_animation_ticker_smooth(gfx_animation_ctx_ticker_smooth_t *ticker);
+
+/* Same activity result as gfx_animation_ticker_smooth(). For immediate
+ * drawing, text may borrow src_str when it fits, leaving dst_str
+ * untouched. Otherwise it points to dst_str. */
+bool gfx_animation_ticker_smooth_view(gfx_animation_ctx_ticker_smooth_t *ticker,
+      const char **text);
 
 bool gfx_animation_line_ticker(gfx_animation_t *p_anim,
       gfx_animation_ctx_line_ticker_t *line_ticker);

@@ -259,6 +259,18 @@ static int check_pcm_status(void *data, int channel_type)
  * short write. */
 #define QSA_WRITE_RETRIES 128
 
+/* The caller owns a direct block until this synchronous write returns.
+ * Keep only bytes the device did not take, including a refused block. */
+static snd_pcm_sframes_t alsa_qsa_submit(alsa_qsa_t *alsa, const void *block)
+{
+   snd_pcm_sframes_t written = snd_pcm_write(alsa->pcm, block, alsa->buf_size);
+   size_t used = written > 0 ? MIN((size_t)written, alsa->buf_size) : 0;
+   alsa->buffer_ptr = alsa->buf_size - (unsigned)used;
+   if (alsa->buffer_ptr && (used || block != alsa->buffer))
+      memmove(alsa->buffer, (const uint8_t*)block + used, alsa->buffer_ptr);
+   return written;
+}
+
 static ssize_t alsa_qsa_write(void *data, const void *buf, size_t len)
 {
    ssize_t _len = 0;
@@ -269,9 +281,14 @@ static ssize_t alsa_qsa_write(void *data, const void *buf, size_t len)
    {
       size_t avail_write = MIN(alsa->buf_size - alsa->buffer_ptr, len);
 
+      const void *block = alsa->buffer;
+
       if (avail_write)
       {
-         memcpy(alsa->buffer + alsa->buffer_ptr, buf, avail_write);
+         if (avail_write == alsa->buf_size)
+            block = buf;
+         else
+            memcpy(alsa->buffer + alsa->buffer_ptr, buf, avail_write);
 
          alsa->buffer_ptr   += avail_write;
          buf                 = (void*)((uint8_t*)buf + avail_write);
@@ -281,8 +298,7 @@ static ssize_t alsa_qsa_write(void *data, const void *buf, size_t len)
 
       if (alsa->buffer_ptr >= alsa->buf_size)
       {
-         snd_pcm_sframes_t frames = snd_pcm_write(alsa->pcm,
-               alsa->buffer, alsa->buf_size);
+         snd_pcm_sframes_t frames = alsa_qsa_submit(alsa, block);
 
          if (frames <= 0)
          {
@@ -296,8 +312,7 @@ static ssize_t alsa_qsa_write(void *data, const void *buf, size_t len)
              * it as written: silent dropouts on every full device,
              * and in blocking mode a spin that dropped a block a
              * turn until the caller's length ran out. */
-            /* Bytes taken from the caller are those copied into the
-             * staging; a block staged and not yet given to the device
+            /* Bytes taken from the caller include the retained block; a block staged and not yet given to the device
              * was taken on this call or an earlier one either way, and
              * goes out on the next. So the count is _len, and a call
              * that finds the staging already full and the device
@@ -320,12 +335,56 @@ static ssize_t alsa_qsa_write(void *data, const void *buf, size_t len)
             continue;
          }
 
-         alsa->buffer_ptr   = 0;
-         retries            = 0;
+         retries = 0;
       }
    }
 
    return _len;
+}
+
+/* The full staging block to the device, once, without waiting. True
+ * when it went; a refused block stays staged for the next try. */
+static bool alsa_qsa_flush(alsa_qsa_t *alsa, bool *fatal)
+{
+   snd_pcm_sframes_t frames = alsa_qsa_submit(alsa, alsa->buffer);
+   if (frames > 0)
+      return true;
+   if (frames != -EAGAIN)
+   {
+      int ret = check_pcm_status(alsa, SND_PCM_CHANNEL_PLAYBACK);
+      if (ret == -EPROTO || ret == -EBADF)
+         *fatal = true;
+   }
+   return false;
+}
+
+static size_t alsa_qsa_write_begin(void *data, size_t len, void **region)
+{
+   alsa_qsa_t *alsa = (alsa_qsa_t*)data;
+   bool fatal       = false;
+   size_t span;
+   *region          = NULL;
+   if (     alsa->buffer_ptr >= alsa->buf_size
+         && !alsa_qsa_flush(alsa, &fatal))
+      return 0;
+   span  = alsa->buf_size - alsa->buffer_ptr;
+   if (span > len)
+      span = len;
+   span &= ~(size_t)3;
+   if (span)
+      *region = alsa->buffer + alsa->buffer_ptr;
+   return span;
+}
+
+static ssize_t alsa_qsa_write_end(void *data, size_t len)
+{
+   alsa_qsa_t *alsa = (alsa_qsa_t*)data;
+   bool fatal       = false;
+   len             &= ~(size_t)3;
+   alsa->buffer_ptr += (unsigned)len;
+   if (alsa->buffer_ptr >= alsa->buf_size)
+      alsa_qsa_flush(alsa, &fatal);
+   return fatal ? -1 : (ssize_t)len;
 }
 
 static bool alsa_qsa_stop(void *data)
@@ -465,5 +524,11 @@ audio_driver_t audio_alsa = {
    NULL, /* write_raw */
    NULL, /* wait_writable */
    NULL, /* frames_consumed */
-   alsa_qsa_underruns
+   alsa_qsa_underruns,
+   NULL, /* layout */
+   NULL, /* frames_consumed_fallback */
+   NULL, /* device_clock_ppm */
+   NULL, /* thread_grant */
+   alsa_qsa_write_begin,
+   alsa_qsa_write_end
 };

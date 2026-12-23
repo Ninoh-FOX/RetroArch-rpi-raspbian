@@ -1,6 +1,6 @@
 /* ui/companion/companion_thumbs.c - the companion UI's thumbnail cache,
  * its decode workers and its animation thread - against fake decoders:
- * image_texture_load_ex() paints a still in a colour derived from its
+ * image_texture_load_request_sink_ex() paints a still in a colour derived from its
  * path, and a fake gfx_anim_preview plays frames whose colour says which
  * animation and which frame they are. Nothing here touches a file.
  *
@@ -39,6 +39,7 @@
 #include <boolean.h>
 #include <retro_atomic.h>
 #include <formats/image.h>
+#include <streams/image_texture_file.h>
 #include <features/features_cpu.h>
 #include <rthreads/rthreads.h>
 
@@ -68,6 +69,8 @@ enum image_type_enum image_texture_get_type(const char *path)
    size_t n = strlen(path);
    if (n > 5 && !strcmp(path + n - 5, ".webm"))
       return IMAGE_TYPE_WEBM;
+   if (n > 4 && !strcmp(path + n - 4, ".gif"))
+      return IMAGE_TYPE_GIF;
    return IMAGE_TYPE_PNG;
 }
 
@@ -111,8 +114,21 @@ static void wait_flag(retro_atomic_int_t *flag)
       usleep(200);
 }
 
-bool image_texture_load_ex(struct texture_image *img, const char *path,
-      bool (*should_abort)(void *ud), void *ud)
+/* The engine's still decode: the request and the cap it is decoded to
+ * are not this fake's concern (the scale below is a no-op) */
+const struct image_row_sink image_texture_downscale_sink = { 0, 0, 0, 0 };
+
+bool image_texture_scale(struct texture_image *img,
+      unsigned upscale_threshold, unsigned downscale_cap)
+{
+   (void)img; (void)upscale_threshold; (void)downscale_cap;
+   return true;
+}
+
+bool image_texture_load_request_sink_ex(struct texture_image *img,
+      const char *path, const image_texture_request_t *req,
+      bool (*should_abort)(void *ud), void *ud,
+      unsigned cap, const struct image_row_sink *sink)
 {
    unsigned i;
    uint32_t c = path_colour(path);
@@ -195,7 +211,8 @@ static unsigned anim_id(const char *path)
 
 int gfx_anim_preview_probe(const char *path)
 {
-   return image_texture_get_type(path) == IMAGE_TYPE_WEBM;
+   return image_texture_get_type(path) == IMAGE_TYPE_WEBM
+      || image_texture_get_type(path) == IMAGE_TYPE_GIF;
 }
 
 /* Set: opens of the gated animation wait until it is cleared, so the
@@ -207,7 +224,8 @@ gfx_anim_preview_t *gfx_anim_preview_open(const char *path, int png_probe)
 {
    fake_sess_t *s;
    (void)png_probe;
-   if (image_texture_get_type(path) != IMAGE_TYPE_WEBM)
+   if (image_texture_get_type(path) != IMAGE_TYPE_WEBM
+         && image_texture_get_type(path) != IMAGE_TYPE_GIF)
       return NULL;
    if (anim_id(path) == GATED_ANIM)
       while (retro_atomic_load_acquire_int(&open_gate))
@@ -216,7 +234,7 @@ gfx_anim_preview_t *gfx_anim_preview_open(const char *path, int png_probe)
    s->p.dims       = VIDEO_SCALE_PACK(32, 24);
    s->p.loop_count = 0;
    s->p.stream     = s;
-   s->p.type       = IMAGE_TYPE_WEBM;
+   s->p.type       = image_texture_get_type(path);
    s->id           = anim_id(path);
    retro_atomic_store_release_int(&s->magic, (int)SESS_LIVE);
    retro_atomic_fetch_add_int(&opens[s->id], 1);
@@ -321,6 +339,41 @@ void image_transfer_anim_stream_set_want_fp16(void *stream,
       enum image_type_enum type, bool want)
 {
    (void)stream; (void)type; (void)want;
+}
+bool image_transfer_anim_stream_can_planar(const void *stream,
+      enum image_type_enum type)
+{
+   (void)stream; (void)type; return false;
+}
+bool image_transfer_anim_stream_set_planar(void *stream,
+      enum image_type_enum type, bool planar)
+{
+   (void)stream; (void)type; return !planar;
+}
+bool image_transfer_anim_stream_borrow_planar(void *stream,
+      enum image_type_enum type, bool strided)
+{
+   (void)stream; (void)type; (void)strided; return false;
+}
+bool image_transfer_anim_stream_retain_pixels(void *stream,
+      enum image_type_enum type, void **owner, void (**release)(void*))
+{
+   (void)stream; (void)type; (void)owner; (void)release; return false;
+}
+bool image_transfer_anim_stream_retain_planar(const void *stream,
+      enum image_type_enum type, void **owner, void (**release)(void*))
+{
+   (void)stream; (void)type; (void)owner; (void)release; return false;
+}
+const struct texture_planar *image_transfer_anim_stream_borrowed_planar(
+      const void *stream, enum image_type_enum type)
+{
+   (void)stream; (void)type; return NULL;
+}
+unsigned image_transfer_anim_stream_planar_yuv(const void *stream,
+      enum image_type_enum type)
+{
+   (void)stream; (void)type; return 0;
 }
 bool image_transfer_anim_stream_is_fp16(const void *stream,
       enum image_type_enum type)
@@ -565,8 +618,8 @@ int main(void)
       k.stopped  = false;
       /* the animation is asked for before the still's decode gets far */
       retro_atomic_store_release_int(&open_gate, 1);
-      companion_thumbs_request(t, "anim5.webm", DIMS, 900, true, 0);
-      companion_thumbs_animate(t, "anim5.webm", DIMS, 100005, 0);
+      companion_thumbs_request(t, "anim5.gif", DIMS, 900, true, 0);
+      companion_thumbs_animate(t, "anim5.gif", DIMS, 100005, 0);
       retro_atomic_store_release_int(&open_gate, 0);
       k.cur_anim = -1;
       pump(t, &k, 150);
@@ -576,7 +629,7 @@ int main(void)
             "a still and its animation opened %d sessions, not 1",
             retro_atomic_load_acquire_int(&opens[5]) - before);
    }
-   printf("ok    a still and its animation share one session\n");
+   printf("ok    a GIF still and its animation share one session\n");
 
    /* switch animations as fast as the UI can, polling in between */
    for (round = 0; round < 300; round++)
@@ -693,15 +746,15 @@ int main(void)
          retro_atomic_store_release_int(&hold_inside, 0);
          companion_thumbs_request(an, "hold1.png", DIMS, 1, true, 0);
          wait_flag(&hold_inside);
-         companion_thumbs_request(an, "anim5.webm", DIMS, 900, true, 0);
-         companion_thumbs_animate(an, "anim5.webm", DIMS, 100005, 0);
+         companion_thumbs_request(an, "anim5.gif", DIMS, 900, true, 0);
+         companion_thumbs_animate(an, "anim5.gif", DIMS, 100005, 0);
          if (variant == 1)
-            companion_thumbs_animate(an, "anim5.webm", DIMS, 100005, 0);
+            companion_thumbs_animate(an, "anim5.gif", DIMS, 100005, 0);
          else if (variant == 2)
          {
             usleep(20000);
             companion_thumbs_animate(an, "anim6.webm", DIMS, 100006, 0);
-            companion_thumbs_animate(an, "anim5.webm", DIMS, 100005, 0);
+            companion_thumbs_animate(an, "anim5.gif", DIMS, 100005, 0);
          }
          retro_atomic_store_release_int(&hold_release, 1);
          k.cur_anim = -1;

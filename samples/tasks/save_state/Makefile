@@ -62,8 +62,9 @@ SOURCES += $(LIBRETRO_COMM_DIR)/streams/rzip_stream.c \
 CFLAGS  += -DHAVE_COMPRESSION
 endif
 
+# Session consoles, as the shipping build has them
 CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
-           -DHAVE_THREADS \
+           -DHAVE_THREADS -DHAVE_RUNAHEAD -DHAVE_DYNAMIC \
            -I$(REPO_ROOT) \
            -I$(LIBRETRO_COMM_DIR)/include
 
@@ -74,9 +75,7 @@ CFLAGS  += -Wall -std=gnu99 -g1 -O1 \
 # kernel hands back the same region on the next request.
 # --wrap=calloc so a lane can fail the allocations a finishing task
 # would make, to show the notified caller is told regardless.
-# --wrap=task_queue_park so a lane can count the load handler's parks.
-LDFLAGS += -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=task_queue_park \
-           -lpthread -lm
+LDFLAGS += -Wl,--wrap=malloc -Wl,--wrap=calloc -lpthread -lm
 
 # Extra flags for the caller; CFLAGS= on the command line would replace
 # everything set above instead of adding to it.

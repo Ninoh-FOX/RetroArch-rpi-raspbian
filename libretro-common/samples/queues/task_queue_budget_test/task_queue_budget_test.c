@@ -10,9 +10,12 @@
  * ones it did not run go first next time, so the list rotates rather
  * than starving its tail.
  *
+ * Find (unthreaded queue): a task the retire budget leaves finished is
+ * found until its callback runs, as on the threaded queue.
+ *
  * Against the old queue the budgeted checks retire or run every task
- * at once, and init(false) after a threaded session comes back
- * threaded on the next check. */
+ * at once, a finished task drops out of find, and init(false) after a
+ * threaded session comes back threaded on the next check. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,10 +186,122 @@ static void lane_handlers(void)
    task_queue_deinit();
 }
 
+/* A handler pushes new work before exhausting the budget. Equal
+ * deadlines keep pushes before the unvisited suffix, then yielders. */
+static unsigned visit_order[11];
+static unsigned visits;
+
+static void push_during_pass(retro_task_t *task)
+{
+   unsigned id = (unsigned)(size_t)task->user_data;
+   if (visits < 11)
+      visit_order[visits] = id;
+   if (++visits == 1)
+   {
+      unsigned i;
+      for (i = 3; i <= 4; i++)
+      {
+         retro_task_t *child = task_init();
+         child->handler = push_during_pass;
+         child->user_data = (void*)(size_t)i;
+         child->when = i == 4 ? 1 : 0;
+         task_queue_push(child);
+      }
+      busy_usec(1000);
+   }
+   else if (visits <= 6)
+   {
+      /* All five yield during the full pass. Their new deadlines
+       * reorder them, preserving the previous order within ties. */
+      task->when = id % 2;
+   }
+   else
+      task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static void lane_push_during_pass(void)
+{
+   static const unsigned expected[] = {0, 3, 1, 0, 4, 2, 0, 4, 2, 3, 1};
+   unsigned i;
+   task_queue_init(false, NULL);
+   for (i = 0; i < 3; i++)
+   {
+      retro_task_t *t = task_init();
+      t->handler = push_during_pass;
+      t->user_data = (void*)(size_t)i;
+      t->when = i == 2 ? 2 : 0;
+      task_queue_push(t);
+   }
+   task_queue_set_budget(0, 0, 1);
+   task_queue_check();
+   CHECK(visits == 1, "only the first handler ran (%u)", visits);
+   task_queue_set_budget(0, 0, 0);
+   task_queue_check();
+   CHECK(visits == 6 && !memcmp(visit_order, expected, 6 * sizeof(unsigned)),
+         "merged pushes, unvisited tasks and yielders in order (%u)", visits);
+   task_queue_check();
+   CHECK(visits == 11 && !memcmp(visit_order, expected, sizeof(expected)),
+         "rescheduled tasks keep their order on ties (%u)", visits);
+   task_queue_deinit();
+}
+
+/* --- find --- */
+
+static unsigned called_back;
+
+static void count_callback(retro_task_t *task, void *task_data,
+      void *user_data, const char *error)
+{
+   (void)task; (void)task_data; (void)user_data; (void)error;
+   called_back++;
+}
+
+static bool find_counted(retro_task_t *task, void *user_data)
+{
+   (void)user_data;
+   return task->callback == count_callback;
+}
+
+static bool counted_found(void)
+{
+   task_finder_data_t find_data;
+   find_data.func     = find_counted;
+   find_data.userdata = NULL;
+   return task_queue_find(&find_data);
+}
+
+static void lane_find(void)
+{
+   unsigned i;
+
+   task_queue_init(false, NULL);
+   called_back = 0;
+   for (i = 0; i < 2; i++)
+   {
+      retro_task_t *t = task_init();
+      t->handler  = finish_now;
+      t->callback = count_callback;
+      task_queue_push(t);
+   }
+
+   task_queue_set_budget(0, 1, 0);
+   task_queue_check();
+   CHECK(called_back == 1, "retire budget 1: %u of 2 callbacks ran", called_back);
+   CHECK(counted_found(), "unthreaded: a finished task is found until its callback runs");
+   task_queue_check();
+   CHECK(called_back == 2 && !counted_found(),
+         "unthreaded: not found once its callback ran (%u)", called_back);
+
+   task_queue_set_budget(0, 0, 0);
+   task_queue_deinit();
+}
+
 int main(void)
 {
    lane_retire();
    lane_handlers();
+   lane_push_during_pass();
+   lane_find();
    printf("%s\n", fails ? "FAILED" : "PASSED");
    return fails ? 1 : 0;
 }

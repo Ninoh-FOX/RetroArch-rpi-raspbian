@@ -37,12 +37,12 @@
  */
 
 #include <retro_posix_source.h>
+#include <array/array_storage.h>
 
 #include <retro_miscellaneous.h>
 
 #include <string/stdstring.h>
 #include <file/file_path.h>
-#include <array/rbuf.h>
 
 #include <formats/rm3u.h>
 
@@ -65,6 +65,7 @@ struct rm3u
 {
    char *path;
    rm3u_entry_t *entries;
+   struct retro_array_size entries_size;
 };
 
 /* File Initialisation / De-Initialisation */
@@ -231,7 +232,7 @@ rm3u_t *rm3u_init(const char *path)
       return NULL;
 
    /* Create rm3u_t object */
-   if (!(m3u = (rm3u_t*)malloc(sizeof(*m3u))))
+   if (!(m3u = (rm3u_t*)calloc(1, sizeof(*m3u))))
       return NULL;
 
    /* Initialise members */
@@ -271,28 +272,12 @@ static void rm3u_free_entry(rm3u_entry_t *entry)
 /* Frees specified M3U file */
 void rm3u_free(rm3u_t *m3u)
 {
-   size_t i;
-
    if (!m3u)
       return;
 
-   if (m3u->path)
-      free(m3u->path);
-
-   m3u->path = NULL;
-
-   /* Free entries */
-   if (m3u->entries)
-   {
-      for (i = 0; i < RBUF_LEN(m3u->entries); i++)
-      {
-         rm3u_entry_t *entry = &m3u->entries[i];
-         rm3u_free_entry(entry);
-      }
-
-      RBUF_FREE(m3u->entries);
-   }
-
+   rm3u_clear(m3u);
+   free(m3u->entries);
+   free(m3u->path);
    free(m3u);
 }
 
@@ -313,7 +298,7 @@ size_t rm3u_get_size(rm3u_t *m3u)
    if (!m3u)
       return 0;
 
-   return RBUF_LEN(m3u->entries);
+   return m3u->entries_size.count;
 }
 
 /* Fetches specified M3U file entry
@@ -324,7 +309,7 @@ bool rm3u_get_entry(
 {
    if (!m3u ||
        !entry ||
-       (idx >= RBUF_LEN(m3u->entries)))
+       (idx >= m3u->entries_size.count))
       return false;
 
    *entry = &m3u->entries[idx];
@@ -354,14 +339,15 @@ bool rm3u_add_entry(
       return false;
 
    /* Get current number of file entries */
-   num_entries = RBUF_LEN(m3u->entries);
+   num_entries = m3u->entries_size.count;
 
    /* Attempt to allocate memory for new entry */
-   if (!RBUF_TRYFIT(m3u->entries, num_entries + 1))
+   if (!RETRO_ARRAY_RESERVE(rm3u_entry_t, m3u->entries,
+            m3u->entries_size, num_entries + 1))
       return false;
 
    /* Allocation successful - increment array size */
-   RBUF_RESIZE(m3u->entries, num_entries + 1);
+   m3u->entries_size.count++;
 
    /* Fetch entry at end of list, and zero-initialise
     * members */
@@ -405,16 +391,9 @@ void rm3u_clear(rm3u_t *m3u)
    if (!m3u)
       return;
 
-   if (m3u->entries)
-   {
-      for (i = 0; i < RBUF_LEN(m3u->entries); i++)
-      {
-         rm3u_entry_t *entry = &m3u->entries[i];
-         rm3u_free_entry(entry);
-      }
-
-      RBUF_FREE(m3u->entries);
-   }
+   for (i = 0; i < m3u->entries_size.count; i++)
+      rm3u_free_entry(&m3u->entries[i]);
+   m3u->entries_size.count = 0;
 }
 
 /* Saving */
@@ -430,7 +409,6 @@ char *rm3u_dump(rm3u_t *m3u,
 {
    size_t i;
    char base_dir[DIR_MAX_LENGTH];
-   char scratch[PATH_MAX_LENGTH + NAME_MAX_LENGTH + 16];
    char *out    = NULL;
    size_t _len  = 0;
    size_t cap   = 0;
@@ -458,7 +436,7 @@ char *rm3u_dump(rm3u_t *m3u,
       fill_pathname_basedir(base_dir, m3u->path, sizeof(base_dir));
 
    /* Loop over entries */
-   for (i = 0; i < RBUF_LEN(m3u->entries); i++)
+   for (i = 0; i < m3u->entries_size.count; i++)
    {
       rm3u_entry_t *entry = &m3u->entries[i];
       char entry_path[PATH_MAX_LENGTH];
@@ -483,61 +461,70 @@ char *rm3u_dump(rm3u_t *m3u,
       if (!*entry_path)
          continue;
 
-      /* Format this entry - the format strings are the ones the
-       * per-line writer used, unchanged.  The scratch buffer is
-       * sized for the largest possible line pair, so snprintf
-       * cannot truncate. */
-      if (entry->label && *entry->label)
+      /* Reserve once and append borrowed pieces directly. */
       {
-         switch (label_type)
-         {
-            case RM3U_LABEL_NONSTD:
-               line_len = (size_t)snprintf(
-                     scratch, sizeof(scratch), "%s%s\n%s\n",
-                     RM3U_NONSTD_LABEL, entry->label,
-                     entry_path);
-               break;
-            case RM3U_LABEL_EXTSTD:
-               line_len = (size_t)snprintf(
-                     scratch, sizeof(scratch), "%s%c%s\n%s\n",
-                     RM3U_EXTSTD_LABEL, RM3U_EXTSTD_LABEL_TOKEN, entry->label,
-                     entry_path);
-               break;
-            case RM3U_LABEL_RETRO:
-               line_len = (size_t)snprintf(
-                     scratch, sizeof(scratch), "%s%c%s\n",
-                     entry_path, RM3U_RETRO_LABEL_TOKEN, entry->label);
-               break;
-            case RM3U_LABEL_NONE:
-            default:
-               line_len = (size_t)snprintf(
-                     scratch, sizeof(scratch), "%s\n", entry_path);
-               break;
-         }
-      }
-      /* No label - just write entry path */
-      else
-         line_len = (size_t)snprintf(
-               scratch, sizeof(scratch), "%s\n", entry_path);
+         const char *label = entry->label;
+         const char *prefix = "";
+         size_t path_len = strlen(entry_path);
+         size_t label_len = 0, prefix_len, need;
+         char *dst;
 
-      /* Append to the output, growing by doubling */
-      if (_len + line_len + 1 > cap)
-      {
-         char *tmp;
-         size_t new_cap = (cap == 0) ? 512 : cap;
-         while (_len + line_len + 1 > new_cap)
-            new_cap <<= 1;
-         if (!(tmp = (char*)realloc(out, new_cap)))
+         if (label && *label)
          {
-            free(out);
-            return NULL;
+            if (label_type == RM3U_LABEL_NONSTD)
+               prefix = RM3U_NONSTD_LABEL;
+            else if (label_type == RM3U_LABEL_EXTSTD)
+               prefix = RM3U_EXTSTD_LABEL;
+            else if (label_type != RM3U_LABEL_RETRO)
+               label = NULL;
+            if (label)
+               label_len = strlen(label);
          }
-         out = tmp;
-         cap = new_cap;
+         prefix_len = strlen(prefix);
+         line_len = path_len + prefix_len + 1;
+         if (label_len)
+         {
+            if (label_len > (size_t)-1 - line_len - 2)
+               goto fail;
+            line_len += label_len + 1 + (label_type == RM3U_LABEL_EXTSTD);
+         }
+         if (line_len >= (size_t)-1 - _len)
+            goto fail;
+         need = _len + line_len + 1;
+         if (need > cap)
+         {
+            char *tmp;
+            size_t new_cap = cap ? cap : 512;
+            while (new_cap < need)
+               new_cap = new_cap > (size_t)-1 / 2 ? need : new_cap * 2;
+            if (!(tmp = (char*)realloc(out, new_cap)))
+               goto fail;
+            out = tmp;
+            cap = new_cap;
+         }
+         dst = out + _len;
+         if (prefix_len)
+         {
+            memcpy(dst, prefix, prefix_len);
+            dst += prefix_len;
+            if (label_type == RM3U_LABEL_EXTSTD)
+               *dst++ = RM3U_EXTSTD_LABEL_TOKEN;
+            memcpy(dst, label, label_len);
+            dst += label_len;
+            *dst++ = '\n';
+         }
+         memcpy(dst, entry_path, path_len);
+         dst += path_len;
+         if (label_len && !prefix_len)
+         {
+            *dst++ = RM3U_RETRO_LABEL_TOKEN;
+            memcpy(dst, label, label_len);
+            dst += label_len;
+         }
+         *dst++ = '\n';
+         *dst = '\0';
+         _len += line_len;
       }
-      memcpy(out + _len, scratch, line_len);
-      _len      += line_len;
-      out[_len]  = '\0';
    }
 
    if (!out)
@@ -546,6 +533,10 @@ char *rm3u_dump(rm3u_t *m3u,
    if (out_len)
       *out_len = _len;
    return out;
+
+fail:
+   free(out);
+   return NULL;
 }
 
 /* Utilities */
@@ -571,7 +562,7 @@ void rm3u_qsort(rm3u_t *m3u)
    if (!m3u)
       return;
 
-   num_entries = RBUF_LEN(m3u->entries);
+   num_entries = m3u->entries_size.count;
 
    if (num_entries < 2)
       return;

@@ -19,6 +19,10 @@
  *   S5  a decoder that loaded a state saves it again byte for byte,
  *       as run-ahead and rewind compare states.
  *
+ * Every unit is tagged with its index, and a picture shown is compared
+ * with its tag: a loaded decoder gives the pictures it holds the tags
+ * they went in with.
+ *
  * The clips cover B pictures and pyramids, several references,
  * long-term-free sliding windows over a long GOP, CABAC and CAVLC,
  * several slices, weighted prediction, macroblock pairs, 10 bits.
@@ -154,6 +158,7 @@ typedef struct
    int      n;
    int      call[2048];
    uint64_t hash[2048];
+   uint64_t tag[2048];
 } shown_t;
 
 static void shown_add(shown_t *s, rh264_video *h, int call)
@@ -177,6 +182,7 @@ static void shown_add(shown_t *s, rh264_video *h, int call)
    {
       s->call[s->n] = call;
       s->hash[s->n] = x;
+      s->tag[s->n]  = rh264_video_tag(h);
    }
    s->n++;
 }
@@ -198,13 +204,66 @@ static rh264_video *dec_open(const clip_t *c)
    return h;
 }
 
+/* One displayed picture remains immutable after decode-ahead and close. */
+static int retained_picture(const clip_t *c)
+{
+   rh264_video *h = dec_open(c);
+   const uint8_t *planes[3];
+   int strides[3], widths[3], heights[3];
+   uint64_t before = 1469598103934665603ull, after = before;
+   void *owner = NULL;
+   int i, k, y, x, bps = 1, good = 1;
+   if (!h) return 0;
+   owner = rh264_video_retain_planes(h);
+   if (owner)
+   {
+      rh264_video_release_planes(owner);
+      rh264_video_close(h);
+      return 0;
+   }
+   for (i = 0; i < c->n; i++)
+      if (rh264_video_decode(h, c->data[i], c->size[i]) == 1) break;
+   if (i == c->n || !(owner = rh264_video_retain_planes(h)))
+   {
+      rh264_video_close(h);
+      return 0;
+   }
+   bps = rh264_video_bit_depth(h) > 8 ? 2 : 1;
+   for (k = 0; k < 3; k++)
+   {
+      planes[k] = rh264_video_plane(h, k, &strides[k], &widths[k], &heights[k]);
+      if (!planes[k]) { good = 0; break; }
+      for (y = 0; y < heights[k]; y++)
+         for (x = 0; x < widths[k] * bps; x++)
+         {
+            before ^= planes[k][(size_t)y * strides[k] * bps + x];
+            before *= 1099511628211ull;
+         }
+   }
+   for (i++; i < c->n; i++)
+      if (rh264_video_decode(h, c->data[i], c->size[i]) < 0) good = 0;
+   rh264_video_close(h);
+   if (good)
+      for (k = 0; k < 3; k++)
+         for (y = 0; y < heights[k]; y++)
+            for (x = 0; x < widths[k] * bps; x++)
+            {
+               after ^= planes[k][(size_t)y * strides[k] * bps + x];
+               after *= 1099511628211ull;
+            }
+   rh264_video_release_planes(owner);
+   return good && after == before;
+}
+
 /* Units [from, to) into @h; at to == n, the drain too. -1 on error. */
 static int dec_run(rh264_video *h, const clip_t *c, int from, int to, shown_t *s)
 {
    int i, d = 0;
    for (i = from; i < to; i++)
    {
-      int r = rh264_video_decode(h, c->data[i], c->size[i]);
+      int r;
+      rh264_video_set_tag(h, (uint64_t)i);
+      r = rh264_video_decode(h, c->data[i], c->size[i]);
       if (r < 0)
          return -1;
       if (r == 1)
@@ -226,7 +285,8 @@ static int shown_same(const shown_t *a, const shown_t *b, int from)
       return 0;
    }
    for (i = from; i < a->n; i++)
-      if ((g_timing && a->call[i] != b->call[i]) || a->hash[i] != b->hash[i])
+      if (     (g_timing && a->call[i] != b->call[i])
+            || a->hash[i] != b->hash[i] || a->tag[i] != b->tag[i])
       {
          if (getenv("RH264_STATE_TRACE"))
             fprintf(stderr, "  picture %d: call %d hash %016llx, expected call %d hash %016llx\n",
@@ -251,7 +311,8 @@ static int shown_from(const shown_t *b, const shown_t *ref, int first)
       return 0;
    for (i = 0; i < b->n; i++)
       if ((g_timing && b->call[i] != ref->call[first + i])
-            || b->hash[i] != ref->hash[first + i])
+            || b->hash[i] != ref->hash[first + i]
+            || b->tag[i] != ref->tag[first + i])
       {
          if (getenv("RH264_STATE_TRACE"))
             fprintf(stderr, "  picture %d: call %d hash %016llx, expected call %d hash %016llx\n",
@@ -402,6 +463,8 @@ static void state_case(const char *name, const char *src, int frames,
       g_contexts = mode ? 4 : 1;
       g_threads  = mode == 2 ? 4 : 0;
       g_timing   = mode != 2;
+      if (strcmp(name, "mbaff"))
+         check("retained picture survives decode-ahead and decoder close", retained_picture(&c));
       memset(&g_ref, 0, sizeof(g_ref));
       h = dec_open(&c);
       if (!h || dec_run(h, &c, 0, c.n, &g_ref) != 0 || g_ref.n != frames)
@@ -430,8 +493,50 @@ static void state_case(const char *name, const char *src, int frames,
    clip_close(&c);
 }
 
+/* JM 19.0, High 4:4:4 Predictive, SeparateColourPlane=1. Each plane
+ * of this 16x16 IDR has a distinct constant value in the JM reconstruction.
+ * The SPS signals 10-bit chroma; independent planes all use 8-bit luma. */
+static int separate_plane_idr(void)
+{
+   static const uint8_t stream[] = {
+      0x00, 0x00, 0x00, 0x01, 0x67, 0xf4, 0x00, 0x28, 0x93, 0x67,
+      0x33, 0xc8, 0x00, 0x00, 0x00, 0x01, 0x68, 0xe9, 0x4a, 0x38,
+      0xb0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x81, 0x00, 0x9f,
+      0xfc, 0xfc, 0x9e, 0x05, 0x1a, 0xa4, 0xc0, 0x00, 0x00, 0x00,
+      0x01, 0x65, 0x88, 0xa1, 0x00, 0x9f, 0xfc, 0xfc, 0x9e, 0x03,
+      0x42, 0xc0, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xc1, 0x00,
+      0x9f, 0xfc, 0xfc, 0x9e, 0x05, 0x1a, 0x51, 0x40
+   };
+   static const uint8_t value[3] = {64, 112, 192};
+   const uint8_t *plane[3];
+   int stride[3], k, x, y, w, h, ok = 0;
+   void *owner = NULL;
+   rh264_video *v = rh264_video_open();
+   if (!v || rh264_video_decode(v, stream, sizeof(stream)) != 1)
+      goto done;
+   owner = rh264_video_retain_planes(v);
+   if (!owner) goto done;
+   for (k = 0; k < 3; k++)
+   {
+      plane[k] = rh264_video_plane(v, k, &stride[k], &w, &h);
+      if (!plane[k] || w != 16 || h != 16) goto done;
+   }
+   rh264_video_close(v);
+   v = NULL;
+   for (k = 0; k < 3; k++)
+      for (y = 0; y < 16; y++)
+         for (x = 0; x < 16; x++)
+            if (plane[k][y * stride[k] + x] != value[k]) goto done;
+   ok = 1;
+done:
+   rh264_video_release_planes(owner);
+   rh264_video_close(v);
+   return ok;
+}
+
 int main(void)
 {
+   check("separate colour planes survive decoder close", separate_plane_idr());
    snprintf(dir, sizeof(dir), "/tmp/rh264_state_%ld", (long)getpid());
    if (run("mkdir -p '%s'", dir) != 0)
       return 1;

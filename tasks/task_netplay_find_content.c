@@ -20,7 +20,7 @@
 #include <retro_miscellaneous.h>
 
 #include <string/stdstring.h>
-#include <lists/string_list.h>
+#include <compat/posix_string.h>
 #include <file/file_path.h>
 #include <lists/dir_list.h>
 
@@ -71,11 +71,17 @@ struct netplay_crc_scan_state
    bool running;
 };
 
+struct netplay_content_match
+{
+   const char *name; /* borrowed from the task's content buffer */
+   char *path;       /* owned until the load callback returns */
+};
+
 struct netplay_crc_scan_data
 {
    struct
    {
-      struct string_list *subsystem_content;
+      struct subsystem_paths *subsystem_content;
       uint32_t crc;
       char content[NETPLAY_HOST_LONGSTR_LEN];
       char content_path[PATH_MAX_LENGTH];
@@ -83,10 +89,24 @@ struct netplay_crc_scan_data
       char extension[32];
       bool core_loaded;
    } current;
-   struct string_list content_paths;
+   struct netplay_content_match single_match;
+   struct netplay_content_match *matches;
+   size_t match_count;
+   playlist_parse_t *find_parse;
+   size_t find_playlist;
+   size_t find_names_found;
+   char find_crc_ident[16];
+   bool find_started;
+   bool find_subsystem;
+   bool crc_found;
    playlist_config_t playlist_config;
-   struct string_list *playlists;
-   struct string_list *extensions;
+   /* NUL-terminated playlist names in discovery order, then the history
+    * path. The directory prefix lives in playlist_config.path. */
+   char *playlist_names;
+   size_t playlist_bytes;
+   size_t playlist_prefix;
+   size_t history_offset;
+   char *extensions;
    uint32_t crc;
    char content[NETPLAY_HOST_LONGSTR_LEN];
    char subsystem[NETPLAY_HOST_LONGSTR_LEN];
@@ -96,148 +116,238 @@ struct netplay_crc_scan_data
 
 static struct netplay_crc_scan_state scan_state = {0};
 
-static bool find_content_by_crc(playlist_config_t *playlist_config,
-      const struct string_list *playlists, uint32_t crc,
-      struct string_list *paths, bool first_only)
+/* The runloop can unload while the task is searching. Keep the packed
+ * snapshot alive until the main-thread load callback has consumed it. */
+static struct subsystem_paths *netplay_snapshot_subsystem(void)
 {
-   size_t i, j;
-   char crc_ident[16];
-   playlist_t *playlist;
-   union string_list_elem_attr attr;
-   bool ret = false;
-
-   snprintf(crc_ident, sizeof(crc_ident), "%08lX|crc", (unsigned long)crc);
-   attr.i = 0;
-
-   for (i = 0; i < playlists->size; i++)
-   {
-      playlist_config_set_path(playlist_config, playlists->elems[i].data);
-
-      if (!(playlist = playlist_init(playlist_config)))
-         continue;
-
-      for (j = 0; j < playlist_get_size(playlist); j++)
-      {
-         const struct playlist_entry *entry = NULL;
-
-         playlist_get_index(playlist, j, &entry);
-         if (!entry)
-            continue;
-
-         if (string_is_equal(entry->crc32, crc_ident)
-               && (entry->path && *entry->path))
-         {
-            if (!string_list_append(paths, entry->path, attr))
-            {
-               playlist_free(playlist);
-               return false;
-            }
-
-            if (first_only)
-            {
-               playlist_free(playlist);
-               return true;
-            }
-
-            ret = true;
-         }
-      }
-
-      playlist_free(playlist);
-   }
-
-   return ret;
+   const struct subsystem_paths *paths = path_get_subsystem_list();
+   return paths ? subsystem_paths_copy(paths) : NULL;
 }
 
-static bool find_content_by_name(playlist_config_t *playlist_config,
-      const struct string_list *playlists, const struct string_list *names,
-      const struct string_list *extensions, struct string_list *paths,
-      bool with_extension)
+struct netplay_playlist_walk
 {
-   size_t i, j, k;
-   char buf[PATH_MAX_LENGTH];
-   bool has_extensions;
-   union string_list_elem_attr attr;
-   bool err                   = false;
-   playlist_t *playlist       = NULL;
-   playlist_t **playlist_ptrs =
-      (playlist_t**)calloc(playlists->size, sizeof(*playlist_ptrs));
+   struct netplay_crc_scan_data *data;
+   size_t capacity;
+};
 
-   if (!playlist_ptrs)
+static bool netplay_store_playlist_name(struct netplay_playlist_walk *walk,
+      const char *name, size_t len)
+{
+   struct netplay_crc_scan_data *data = walk->data;
+   size_t need;
+   if (len > SIZE_MAX - data->playlist_bytes)
       return false;
-
-   has_extensions = extensions && extensions->size > 0;
-   attr.i         = 0;
-
-   for (i = 0; i < names->size && !err; i++)
+   need = data->playlist_bytes + len;
+   if (need > walk->capacity)
    {
-      bool found       = false;
-      const char *name = names->elems[i].data;
+      size_t cap = walk->capacity <= SIZE_MAX / 2 ? walk->capacity * 2 : need;
+      char *names;
+      if (cap < need)
+         cap = need;
+      if (!(names = (char*)realloc(data->playlist_names, cap)))
+         return false;
+      data->playlist_names = names;
+      walk->capacity = cap;
+   }
+   memcpy(data->playlist_names + data->playlist_bytes, name, len);
+   data->playlist_bytes = need;
+   return true;
+}
 
-      for (j = 0; j < playlists->size; j++)
+static bool netplay_collect_playlist_name(void *ctx, const char *name, int type)
+{
+   struct netplay_playlist_walk *walk = (struct netplay_playlist_walk*)ctx;
+   size_t len = strlen(name) + 1;
+   (void)type;
+   return len > PATH_MAX_LENGTH - walk->data->playlist_prefix ||
+         netplay_store_playlist_name(walk, name, len);
+}
+
+static void netplay_collect_playlists(struct netplay_crc_scan_data *data,
+      const char *dir, const char *history)
+{
+   struct netplay_playlist_walk walk = {0};
+   size_t len = strlen(dir);
+   walk.data = data;
+   if (len < sizeof(data->playlist_config.path))
+   {
+      dir_list_iter_t *iter = dir_list_iter_new_sink(dir, "lpl", false, true,
+            false, netplay_collect_playlist_name, &walk);
+      if (iter)
       {
-         /* We do it like this
-            because we want names and paths to have the same order;
-            we also want to read and parse a playlist only the first time. */
-         if (!(playlist = playlist_ptrs[j]))
-         {
-            playlist_config_set_path(playlist_config,
-               playlists->elems[j].data);
-
-            if (!(playlist = playlist_init(playlist_config)))
-               continue;
-            playlist_ptrs[j] = playlist;
-         }
-
-         for (k = 0; k < playlist_get_size(playlist); k++)
-         {
-            const struct playlist_entry *entry = NULL;
-
-            playlist_get_index(playlist, k, &entry);
-            if (!entry)
-               continue;
-
-            /* If we don't have an extensions list, accept anything,
-               as long as the name matches. */
-            if (has_extensions)
-            {
-               const char *extension = path_get_extension(entry->path);
-
-               if ((!extension || !*extension) || !string_list_find_elem(
-                     extensions, extension))
-                  continue;
-            }
-
-            if (!with_extension)
-               fill_pathname(buf, path_basename(entry->path),
-                     "", sizeof(buf));
-            else
-               strlcpy(buf, path_basename(entry->path), sizeof(buf));
-
-            if (string_is_equal_case_insensitive(buf, name))
-            {
-               found = true;
-
-               if (!string_list_append(paths, entry->path, attr))
-                  err = true;
-
-               break;
-            }
-         }
-
-         if (found)
-            break;
+         memcpy(data->playlist_config.path, dir, len);
+         if (len && dir[len - 1] != '/' && dir[len - 1] != '\\')
+            data->playlist_config.path[len++] = '/';
+         data->playlist_prefix = len;
+         if (dir_list_iter_step(iter, NULL, NULL) < 0)
+            data->playlist_bytes = 0;
+         dir_list_iter_free(iter);
       }
-
-      if (!found)
-         break;
    }
 
-   for (j = 0; j < playlists->size; j++)
-      playlist_free(playlist_ptrs[j]);
-   free(playlist_ptrs);
+   /* The history setting is a complete path and may be outside dir. */
+   data->history_offset = data->playlist_bytes;
+   netplay_store_playlist_name(&walk, history, strlen(history) + 1);
+}
 
-   return !err && i == names->size;
+static void netplay_set_next_playlist(struct netplay_crc_scan_data *data)
+{
+   const char *name = data->playlist_names + data->find_playlist;
+   size_t prefix = data->find_playlist == data->history_offset
+         ? 0 : data->playlist_prefix;
+   data->find_playlist += strlcpy(data->playlist_config.path + prefix, name,
+         sizeof(data->playlist_config.path) - prefix) + 1;
+}
+
+static bool netplay_find_within_budget(void *ud)
+{
+   return task_nbio_slice_within_budget(ud, 0, 0);
+}
+
+/* What one entry answers: the CRC, and any name still unmatched. A
+ * name matches the entry's file name, without its extension unless
+ * asked, and only with one of the core's extensions when it has any. */
+static void netplay_find_entry(struct netplay_crc_scan_data *data,
+      const struct playlist_entry *entry)
+{
+   size_t i;
+   char buf[PATH_MAX_LENGTH];
+   const char *name;
+
+   if (!entry || !entry->path || !*entry->path)
+      return;
+
+   if (     *data->find_crc_ident
+         && string_is_equal(entry->crc32, data->find_crc_ident))
+   {
+      char *path = strdup(entry->path);
+      if (path)
+      {
+         free(data->matches[0].path);
+         data->matches[0].path = path;
+         data->crc_found = true;
+         return;
+      }
+   }
+
+   if (data->find_names_found >= data->match_count)
+      return;
+   if (data->extensions && data->extensions[strspn(data->extensions, "|")])
+   {
+      const char *extension = path_get_extension(entry->path);
+      if (     (!extension || !*extension)
+            || !core_info_has_token(data->extensions, extension))
+         return;
+   }
+   name = path_basename(entry->path);
+   if (!data->find_subsystem)
+   {
+      fill_pathname(buf, name, "", sizeof(buf));
+      name = buf;
+   }
+   for (i = 0; i < data->match_count; i++)
+      if (     !data->matches[i].path
+            && string_is_equal_case_insensitive(name, data->matches[i].name)
+            && (data->matches[i].path = strdup(entry->path)))
+         data->find_names_found++;
+}
+
+/* Searches the playlists in order, each read once under the shared
+ * window and checked for the CRC and every name together; a match is
+ * an entry's first in that order, as searching them one after another
+ * found. Stops early once nothing can change the answer: a CRC match
+ * (it comes first), or with no CRC to match every name matched.
+ * Returns 1 when done, 0 to be called again. */
+static int netplay_find_step(struct netplay_crc_scan_data *data,
+      nbio_budget_t *b)
+{
+   while (data->find_parse || data->find_playlist < data->playlist_bytes)
+   {
+      int r;
+      size_t i;
+      playlist_t *playlist;
+
+      if (!data->find_parse)
+      {
+         netplay_set_next_playlist(data);
+         if (!(data->find_parse = playlist_parse_begin(
+               &data->playlist_config)))
+            continue;
+      }
+      if (!(r = playlist_parse_step(data->find_parse,
+            netplay_find_within_budget, b)))
+         return 0;
+      if (r < 0)
+      {
+         playlist_parse_abort(data->find_parse);
+         data->find_parse = NULL;
+         continue;
+      }
+      playlist         = playlist_parse_end(data->find_parse);
+      data->find_parse = NULL;
+      for (i = 0; i < playlist_get_size(playlist); i++)
+      {
+         const struct playlist_entry *entry = NULL;
+         playlist_get_index(playlist, i, &entry);
+         netplay_find_entry(data, entry);
+         if (data->crc_found || (!*data->find_crc_ident &&
+               data->find_names_found == data->match_count))
+         {
+            playlist_free(playlist);
+            return 1;
+         }
+      }
+      playlist_free(playlist);
+
+      if (!netplay_find_within_budget(b))
+         return 0;
+   }
+   return 1;
+}
+
+/* Keep the usual single-ROM search inline. Multi-ROM searches borrow
+ * tokens from the mutable task snapshot and allocate just the slots. */
+static bool netplay_find_begin(struct netplay_crc_scan_data *data, bool subsystem)
+{
+   size_t count = 1;
+   if (subsystem)
+   {
+      const char *p;
+      count = 0;
+      for (p = data->content; *p; p++)
+         if (*p != '|' && (p == data->content || p[-1] == '|'))
+            count++;
+   }
+   if (count > 1)
+   {
+      if (!(data->matches = (struct netplay_content_match*)calloc(count,
+                  sizeof(*data->matches))))
+         return false;
+   }
+   else
+      data->matches = &data->single_match;
+   data->match_count = count;
+   if (subsystem)
+   {
+      size_t i = 0;
+      char *save = NULL;
+      char *token = strtok_r(data->content, "|", &save);
+      while (token)
+      {
+         data->matches[i++].name = token;
+         token = strtok_r(NULL, "|", &save);
+      }
+   }
+   else
+   {
+      data->matches[0].name = data->content;
+      if (data->crc)
+         snprintf(data->find_crc_ident, sizeof(data->find_crc_ident),
+               "%08lX|crc", (unsigned long)data->crc);
+   }
+   data->find_started = true;
+   data->find_subsystem = subsystem;
+   return true;
 }
 
 /**
@@ -253,10 +363,13 @@ static void task_netplay_crc_scan_handler(retro_task_t *task)
    struct netplay_crc_scan_data  *data  =
       (struct netplay_crc_scan_data*)task->task_data;
    const char                    *title = NULL;
-   struct string_list content_list      = {0};
+   nbio_budget_t b;
 
    if (state->state != STATE_NONE)
       goto finished; /* We already have what we need. */
+
+   if (data->find_started)
+      goto find;
 
    /* We really can't do much without the core's path. */
    if (!*data->core)
@@ -310,7 +423,7 @@ static void task_netplay_crc_scan_handler(retro_task_t *task)
          {
             if (string_is_equal_case_insensitive(
                      data->current.content, data->content)
-                  && string_list_find_elem(
+                  && core_info_has_token(
                      data->extensions, data->current.extension))
             {
                RARCH_LOG("[Lobby] Filename match with currently loaded content.\n");
@@ -323,56 +436,18 @@ static void task_netplay_crc_scan_handler(retro_task_t *task)
          }
       }
 
-      if (!data->playlists || !data->playlists->size)
+      if (!data->playlist_bytes)
       {
          title = msg_hash_to_str(
             MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_NO_PLAYLISTS);
          goto finished;
       }
 
-      if (!string_list_initialize(&data->content_paths))
-         goto finished;
-
-      /* We try a CRC match first. */
-      if (data->crc > 0 && find_content_by_crc(&data->playlist_config,
-            data->playlists, data->crc, &data->content_paths, true))
-      {
-         RARCH_LOG("[Lobby] Playlist CRC match.\n");
-
-         title        = msg_hash_to_str(
-            MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_FOUND);
-         state->state = STATE_LOAD;
-         goto finished;
-      }
-      else
-      {
-         union string_list_elem_attr attr;
-
-         if (!string_list_initialize(&content_list))
-            goto finished;
-
-         attr.i = 0;
-         if (!string_list_append(&content_list, data->content, attr))
-            goto finished;
-
-         /* Now we try a filename match as a last resort. */
-         if (find_content_by_name(&data->playlist_config, data->playlists,
-               &content_list, data->extensions, &data->content_paths, false))
-         {
-            RARCH_LOG("[Lobby] Playlist filename match.\n");
-
-            title        = msg_hash_to_str(
-               MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_FOUND);
-            state->state = STATE_LOAD;
-            goto finished;
-         }
-      }
+      netplay_find_begin(data, false);
    }
    else
    {
-      if (!string_list_initialize(&content_list))
-         goto finished;
-      if (!string_split_noalloc(&content_list, data->content, "|"))
+      if (!netplay_find_begin(data, true))
          goto finished;
 
       if (data->current.core_loaded && data->current.subsystem_content &&
@@ -380,16 +455,16 @@ static void task_netplay_crc_scan_handler(retro_task_t *task)
             string_is_equal_case_insensitive(data->current.subsystem,
                data->subsystem))
       {
-         if (content_list.size == data->current.subsystem_content->size)
+         if (data->match_count == data->current.subsystem_content->size)
          {
             size_t i;
             bool loaded = true;
 
-            for (i = 0; i < content_list.size; i++)
+            for (i = 0; i < data->match_count; i++)
             {
                const char *local_content  = path_basename(
-                  data->current.subsystem_content->elems[i].data);
-               const char *remote_content = content_list.elems[i].data;
+                  subsystem_path_at(data->current.subsystem_content, i));
+               const char *remote_content = data->matches[i].name;
 
                if (!string_is_equal_case_insensitive(local_content,
                      remote_content))
@@ -411,36 +486,47 @@ static void task_netplay_crc_scan_handler(retro_task_t *task)
          }
       }
 
-      if (!data->playlists || !data->playlists->size)
+      if (!data->playlist_bytes)
       {
          title = msg_hash_to_str(
             MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_NO_PLAYLISTS);
          goto finished;
       }
 
-      if (!string_list_initialize(&data->content_paths))
-         goto finished;
-
-      /* Subsystems won't have a CRC.
-         Must always match by filename(s). */
-      if (find_content_by_name(&data->playlist_config, data->playlists,
-            &content_list, data->extensions, &data->content_paths, true))
-      {
-         RARCH_LOG("[Lobby] Playlist subsystem match.\n");
-
-         title        = msg_hash_to_str(
-            MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_FOUND);
-         state->state = STATE_LOAD_SUBSYSTEM;
-         goto finished;
-      }
    }
 
-   title =
-      msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_NOT_FOUND);
+find:
+   if (task_get_flags(task) & RETRO_TASK_FLG_CANCELLED)
+      goto finished;
+   if (!data->match_count)
+      goto finished_search;
+   /* The playlists are read under the shared window, a step at a time,
+    * rather than all of them in one call - twice when the CRC found
+    * nothing */
+   task_nbio_slice_open(&b);
+   if (!netplay_find_step(data, &b))
+   {
+      task_nbio_slice_close(&b);
+      return;
+   }
+   task_nbio_slice_close(&b);
+finished_search:
+   if (data->crc_found || (data->match_count && data->find_names_found == data->match_count))
+   {
+      if (data->crc_found)
+         RARCH_LOG("[Lobby] Playlist CRC match.\n");
+      else
+         RARCH_LOG(data->find_subsystem
+               ? "[Lobby] Playlist subsystem match.\n"
+               : "[Lobby] Playlist filename match.\n");
+      title = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_FOUND);
+      state->state = data->find_subsystem ? STATE_LOAD_SUBSYSTEM : STATE_LOAD;
+   }
+   if (!title)
+      title = msg_hash_to_str(
+         MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_NOT_FOUND);
 
 finished:
-   string_list_deinitialize(&content_list);
-
    task_set_progress(task, 100);
 
    if (title)
@@ -452,14 +538,38 @@ finished:
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 }
 
+static bool netplay_add_subsystem_paths(const struct netplay_crc_scan_data *data,
+      bool reload)
+{
+   const struct subsystem_paths *snapshot = data->current.subsystem_content;
+   size_t count = reload ? (snapshot ? snapshot->size : 0) : data->match_count;
+   size_t i;
+   for (i = 0; i < count; i++)
+   {
+      const char *path = reload ? subsystem_path_at(snapshot, i)
+            : data->matches[i].path;
+#ifdef HAVE_DYNAMIC
+      content_add_subsystem(path);
+#else
+      if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, (void*)path))
+         return false;
+#endif
+   }
+#if !defined(HAVE_DYNAMIC) && defined(HAVE_MENU)
+   if (!count)
+      return netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, (void*)"--menu");
+#endif
+   return true;
+}
+
 #ifndef HAVE_DYNAMIC
-static bool static_load(const char *core, const char *subsystem,
-      const void *content, const char *hostname)
+static bool static_load(const struct netplay_crc_scan_data *data, const char *subsystem,
+      const char *content, bool reload)
 {
 #define ARG(arg) (void*)(arg)
    netplay_driver_ctl(RARCH_NETPLAY_CTL_CLEAR_FORK_ARGS, NULL);
 
-   if (!hostname || !*hostname)
+   if (!*data->hostname)
    {
       if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG("-H")))
          goto failure;
@@ -467,37 +577,16 @@ static bool static_load(const char *core, const char *subsystem,
    else
    {
       if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG("-C")) ||
-            !netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG(hostname)))
+            !netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG(data->hostname)))
          goto failure;
    }
 
    if (subsystem && *subsystem)
    {
-      const struct string_list *subsystem_content =
-         (const struct string_list*)content;
-
       if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG("--subsystem")) ||
-            !netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG(subsystem)))
+            !netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG(subsystem)) ||
+            !netplay_add_subsystem_paths(data, reload))
          goto failure;
-
-      if (subsystem_content && subsystem_content->size > 0)
-      {
-         size_t i;
-
-         for (i = 0; i < subsystem_content->size; i++)
-         {
-            if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG,
-                  ARG(subsystem_content->elems[i].data)))
-               goto failure;
-         }
-      }
-#ifdef HAVE_MENU
-      else
-      {
-         if (!netplay_driver_ctl(RARCH_NETPLAY_CTL_ADD_FORK_ARG, ARG("--menu")))
-            goto failure;
-      }
-#endif
    }
    else
    {
@@ -518,7 +607,7 @@ static bool static_load(const char *core, const char *subsystem,
    if (!frontend_driver_set_fork(FRONTEND_FORK_CORE_WITH_ARGS))
       goto failure;
 
-   path_set(RARCH_PATH_CORE, core);
+   path_set(RARCH_PATH_CORE, data->core);
 
    retroarch_ctl(RARCH_CTL_SET_SHUTDOWN, NULL);
 
@@ -535,6 +624,46 @@ failure:
 }
 #endif
 
+#ifdef HAVE_DYNAMIC
+/* A join whose core the check refused is said, as for subsystem
+ * content, not parked: nothing of it is left to connect a later load */
+static bool task_netplay_join_refused(const char *core)
+{
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (task_content_core_refused_notify(core))
+   {
+      path_clear(RARCH_PATH_CORE);
+      runloop_state_get_ptr()->flags &= ~RUNLOOP_FLAG_HAS_SET_CORE;
+      /* No host: drops the deferred one */
+      init_netplay_deferred(NULL, 0, NULL);
+      netplay_driver_ctl(RARCH_NETPLAY_CTL_DISABLE, NULL);
+      return true;
+   }
+#endif
+   return false;
+}
+
+/* The join's core push refused: no load follows it */
+static bool task_netplay_core_refused(const char *core)
+{
+   if (!task_netplay_join_refused(core))
+      return false;
+   command_event(CMD_EVENT_UNLOAD_CORE, NULL);
+   return true;
+}
+
+/* The load that opens the join's core: the one just pushed, or the
+ * unload's, still in flight, which takes that core at its core stage.
+ * With the core's probe cached the push opened nothing: that load's
+ * open is the one the check refuses. */
+static void task_netplay_join_no_park(void)
+{
+#ifdef HAVE_CORE_LOAD_CHECK
+   task_content_load_no_park(task_netplay_join_refused);
+#endif
+}
+#endif
+
 static void task_netplay_crc_scan_callback(retro_task_t *task,
       void *task_data, void *user_data, const char *error)
 {
@@ -548,7 +677,7 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
       case STATE_LOAD:
          {
             const char *content_path        = (state->state & STATE_RELOAD) ?
-               data->current.content_path : data->content_paths.elems[0].data;
+               data->current.content_path : data->matches[0].path;
 #if TARGET_OS_IPHONE
             char tmp[PATH_MAX_LENGTH];
             fill_pathname_expand_special(tmp, content_path, sizeof(tmp));
@@ -576,32 +705,24 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
                   data->hostname);
             }
 
-            task_push_load_new_core(data->core,
-               NULL, NULL, CORE_TYPE_PLAIN, NULL, NULL);
+            if (     !task_push_load_new_core(data->core,
+                     NULL, NULL, CORE_TYPE_PLAIN, NULL, NULL)
+                  && task_netplay_core_refused(data->core))
+               break;
             task_push_load_content_with_core(content_path,
                &content_info, CORE_TYPE_PLAIN, NULL, NULL);
+            task_netplay_join_no_park();
 #else
 
-            static_load(data->core, NULL, content_path, data->hostname);
+            static_load(data, NULL, content_path, false);
 #endif
          }
          break;
 
       case STATE_LOAD_SUBSYSTEM:
          {
-            const char *subsystem;
-            struct string_list *subsystem_content;
-
-            if (state->state & STATE_RELOAD)
-            {
-               subsystem         = data->current.subsystem;
-               subsystem_content = data->current.subsystem_content;
-            }
-            else
-            {
-               subsystem         = data->subsystem;
-               subsystem_content = &data->content_paths;
-            }
+            bool reload = (state->state & STATE_RELOAD) != 0;
+            const char *subsystem = reload ? data->current.subsystem : data->subsystem;
 
 #ifdef HAVE_DYNAMIC
             if (data->current.core_loaded)
@@ -624,11 +745,9 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
 
             if (content_set_subsystem_by_name(subsystem))
             {
-               size_t i;
                content_ctx_info_t content_info = {0};
 
-               for (i = 0; i < subsystem_content->size; i++)
-                  content_add_subsystem(subsystem_content->elems[i].data);
+               netplay_add_subsystem_paths(data, reload);
 
                if (*data->hostname)
                   command_event(CMD_EVENT_NETPLAY_INIT_DIRECT_DEFERRED,
@@ -639,7 +758,17 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
             }
             else
             {
-               RARCH_ERR("[Lobby] Subsystem not found.\n");
+#ifdef HAVE_CORE_LOAD_CHECK
+               /* Held back by its check: the dummy core starts without
+                * it, as if it had never been set */
+               if (task_content_core_refused_notify(data->core))
+               {
+                  path_clear(RARCH_PATH_CORE);
+                  runloop_state_get_ptr()->flags &= ~RUNLOOP_FLAG_HAS_SET_CORE;
+               }
+               else
+#endif
+                  RARCH_ERR("[Lobby] Subsystem not found.\n");
 
                /* Disable netplay if we don't have the subsystem. */
                netplay_driver_ctl(RARCH_NETPLAY_CTL_DISABLE, NULL);
@@ -647,8 +776,7 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
                command_event(CMD_EVENT_UNLOAD_CORE, NULL);
             }
 #else
-            static_load(data->core, subsystem, subsystem_content,
-               data->hostname);
+            static_load(data, subsystem, NULL, reload);
 #endif
          }
          break;
@@ -676,11 +804,14 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
                   data->hostname);
             }
 
-            task_push_load_new_core(data->core,
-               NULL, NULL, CORE_TYPE_PLAIN, NULL, NULL);
+            if (     !task_push_load_new_core(data->core,
+                     NULL, NULL, CORE_TYPE_PLAIN, NULL, NULL)
+                  && task_netplay_core_refused(data->core))
+               break;
             task_push_start_current_core(&content_info);
+            task_netplay_join_no_park();
 #else
-            static_load(data->core, NULL, NULL, data->hostname);
+            static_load(data, NULL, NULL, false);
 #endif
          }
          break;
@@ -706,8 +837,10 @@ static void task_netplay_crc_scan_callback(retro_task_t *task,
                      data->hostname);
                }
 
-               task_push_load_new_core(data->core,
-                  NULL, NULL, CORE_TYPE_PLAIN, NULL, NULL);
+               if (     !task_push_load_new_core(data->core,
+                        NULL, NULL, CORE_TYPE_PLAIN, NULL, NULL)
+                     && task_netplay_core_refused(data->core))
+                  break;
 
                if (*data->current.subsystem)
                {
@@ -741,15 +874,46 @@ static void task_netplay_crc_scan_cleanup(retro_task_t *task)
    struct netplay_crc_scan_data  *data  =
       (struct netplay_crc_scan_data*)task->task_data;
 
-   string_list_deinitialize(&data->content_paths);
+   size_t i;
+   if (data->find_parse)
+      playlist_parse_abort(data->find_parse);
+   for (i = 0; i < data->match_count; i++)
+      free(data->matches[i].path);
+   if (data->matches != &data->single_match)
+      free(data->matches);
 
-   string_list_free(data->current.subsystem_content);
-   string_list_free(data->playlists);
-   string_list_free(data->extensions);
-
-   free(data);
+   free(data->current.subsystem_content);
+   free(data->playlist_names);
+   free(data->extensions);
 
    state->running = false;
+}
+
+static retro_task_t *netplay_scan_task_new(struct netplay_crc_scan_state *state)
+{
+   retro_task_t *task = task_init_with_state(sizeof(struct netplay_crc_scan_data));
+   if (task)
+   {
+      /* The callback borrows the scan data until the queue retires the task. */
+      task->task_data = task->state;
+      memset(task->task_data, 0, sizeof(struct netplay_crc_scan_data));
+      task->state   = state;
+      task->handler = task_netplay_crc_scan_handler;
+      task->cleanup = task_netplay_crc_scan_cleanup;
+   }
+   return task;
+}
+
+static bool netplay_scan_task_push(retro_task_t *task)
+{
+   scan_state.running = true;
+   task->callback = task_netplay_crc_scan_callback;
+   if (task_queue_push(task))
+      return true;
+   task_netplay_crc_scan_cleanup(task);
+   free(task->title);
+   free(task);
+   return false;
 }
 
 bool task_push_netplay_crc_scan(uint32_t crc, const char *content,
@@ -767,16 +931,9 @@ bool task_push_netplay_crc_scan(uint32_t crc, const char *content,
    if (scan_state.running)
       return false;
 
-   data = (struct netplay_crc_scan_data*)calloc(1, sizeof(*data));
-   task = task_init();
-
-   if (!data || !task)
-   {
-      free(data);
-      free(task);
-
+   if (!(task = netplay_scan_task_new(&scan_state)))
       return false;
-   }
+   data = (struct netplay_crc_scan_data*)task->task_data;
 
    data->crc = crc;
 
@@ -793,9 +950,9 @@ bool task_push_netplay_crc_scan(uint32_t crc, const char *content,
       {
          strlcpy(data->core, coreinfo->path, sizeof(data->core));
 
-         if (coreinfo->supported_extensions_list)
+         if (coreinfo->supported_extensions)
             data->extensions =
-               string_list_clone(coreinfo->supported_extensions_list);
+               strdup(coreinfo->supported_extensions);
 
          break;
       }
@@ -812,18 +969,8 @@ bool task_push_netplay_crc_scan(uint32_t crc, const char *content,
       settings->bools.playlist_portable_paths ?
          settings->paths.directory_menu_content : NULL);
 
-   data->playlists = dir_list_new(settings->paths.directory_playlist, "lpl",
-      false, true, false, false);
-   if (!data->playlists)
-      data->playlists = string_list_new();
-   if (data->playlists)
-   {
-      union string_list_elem_attr attr;
-
-      attr.i = RARCH_PLAIN_FILE;
-      string_list_append(data->playlists,
-         settings->paths.path_content_history, attr);
-   }
+   netplay_collect_playlists(data, settings->paths.directory_playlist,
+         settings->paths.path_content_history);
 
    data->current.crc = netplay_content_crc();
 
@@ -846,27 +993,16 @@ bool task_push_netplay_crc_scan(uint32_t crc, const char *content,
       strlcpy(data->current.subsystem, psubsystem,
          sizeof(data->current.subsystem));
 
-   if (path_get_subsystem_list())
-      data->current.subsystem_content =
-         string_list_clone(path_get_subsystem_list());
+   data->current.subsystem_content = netplay_snapshot_subsystem();
 
    data->current.core_loaded =
       string_is_equal_case_insensitive(sysinfo->library_name, core);
 
-   scan_state.state   = STATE_NONE;
-   scan_state.running = true;
-
-   task->handler   = task_netplay_crc_scan_handler;
-   task->callback  = task_netplay_crc_scan_callback;
-   task->cleanup   = task_netplay_crc_scan_cleanup;
-   task->task_data = data;
-   task->state     = &scan_state;
+   scan_state.state = STATE_NONE;
    task->title     = strdup(
       msg_hash_to_str(MENU_ENUM_LABEL_VALUE_NETPLAY_COMPAT_CONTENT_LOOK));
 
-   task_queue_push(task);
-
-   return true;
+   return netplay_scan_task_push(task);
 }
 
 bool task_push_netplay_content_reload(const char *hostname)
@@ -884,16 +1020,9 @@ bool task_push_netplay_content_reload(const char *hostname)
    if ((!pcore || !*pcore) || string_is_equal(pcore, "builtin"))
       return false; /* Nothing to reload. */
 
-   data  = (struct netplay_crc_scan_data*)calloc(1, sizeof(*data));
-   task  = task_init();
-
-   if (!data || !task)
-   {
-      free(data);
-      free(task);
-
+   if (!(task = netplay_scan_task_new(&scan_state)))
       return false;
-   }
+   data = (struct netplay_crc_scan_data*)task->task_data;
 
    scan_state.state = STATE_RELOAD;
 
@@ -912,15 +1041,9 @@ bool task_push_netplay_content_reload(const char *hostname)
          strlcpy(data->current.subsystem, psubsystem,
             sizeof(data->current.subsystem));
 
-         if (path_get_subsystem_list())
-         {
-            data->current.subsystem_content =
-               string_list_clone(path_get_subsystem_list());
-
-            if (data->current.subsystem_content &&
-                  data->current.subsystem_content->size > 0)
-               scan_state.state |= STATE_LOAD_SUBSYSTEM;
-         }
+         data->current.subsystem_content = netplay_snapshot_subsystem();
+         if (data->current.subsystem_content && data->current.subsystem_content->size)
+            scan_state.state |= STATE_LOAD_SUBSYSTEM;
       }
       else if (!path_is_empty(RARCH_PATH_BASENAME))
       {
@@ -940,17 +1063,7 @@ bool task_push_netplay_content_reload(const char *hostname)
 
    data->current.core_loaded = true;
 
-   scan_state.running = true;
-
-   task->handler   = task_netplay_crc_scan_handler;
-   task->callback  = task_netplay_crc_scan_callback;
-   task->cleanup   = task_netplay_crc_scan_cleanup;
-   task->task_data = data;
-   task->state     = &scan_state;
-
-   task_queue_push(task);
-
-   return true;
+   return netplay_scan_task_push(task);
 }
 #else
 bool task_push_netplay_crc_scan(uint32_t crc, const char *content,

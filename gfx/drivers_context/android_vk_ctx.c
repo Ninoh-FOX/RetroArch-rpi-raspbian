@@ -58,9 +58,6 @@ static void android_gfx_ctx_vk_destroy(void *data)
    android_windows_free(and, android_windows_destroy);
    vulkan_context_destroy(&and->vk, android_app_window(android_app));
 
-   if (and->vk.context.queue_lock)
-      slock_free(and->vk.context.queue_lock);
-
    free(data);
 }
 
@@ -315,7 +312,9 @@ static const gfx_ctx_window_driver_t android_gfx_ctx_vk_windows = {
    android_windows_poll,
    NULL, /* bind_gl */
    NULL, /* present_gl */
-   android_windows_destroy
+   android_windows_destroy,
+   android_windows_keep,
+   android_windows_take
 };
 
 const gfx_ctx_driver_t gfx_ctx_vk_android = {

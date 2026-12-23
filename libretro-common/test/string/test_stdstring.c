@@ -100,59 +100,6 @@ START_TEST (test_string_num_conv)
 }
 END_TEST
 
-START_TEST (test_string_tokenizer)
-{
-   char *testinput = "@@1@@2@@3@@@@9@@@";
-   char **ptr = &testinput;
-   char *token = NULL;
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, ""));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, "1"));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, "2"));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, "3"));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, ""));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, "9"));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token != NULL);
-   ck_assert(!strcmp(token, "@"));
-   free(token);
-   token = string_tokenize(ptr, "@@");
-   ck_assert(token == NULL);
-}
-END_TEST
-
-START_TEST (test_string_replacesubstr)
-{
-   /* string_replace_substring() gained explicit lengths for all three
-    * arguments; this call was never updated, so the suite has not
-    * compiled since. */
-   char *res = string_replace_substring(
-         "foobaarhellowooorldtest", STRLEN_CONST("foobaarhellowooorldtest"),
-         "oo",                      STRLEN_CONST("oo"),
-         "ooo",                     STRLEN_CONST("ooo"));
-   ck_assert(res != NULL);
-   ck_assert(!strcmp(res, "fooobaarhellowoooorldtest"));
-   free(res);
-}
-END_TEST
-
 START_TEST (test_string_trim)
 {
    char test1[] = "\t \t\nhey there \n \n";
@@ -264,6 +211,27 @@ START_TEST (test_utf8_conv_utf32)
    ck_assert_uint_eq(947, output[5]);
    ck_assert_uint_eq(12481, output[6]);
    ck_assert_uint_eq(8477, output[7]);
+}
+END_TEST
+
+START_TEST (test_utf8_conv_utf16)
+{
+   uint16_t out[8];
+   /* a, æ, ⠻, 𠀤 (a surrogate pair), then a stray continuation byte */
+   const char test1[] = "a\xc3\xa6\xe2\xa0\xbb\xf0\xa0\x80\xa4\x80z";
+   ck_assert_uint_eq(5, utf8_conv_utf16(out, 8, test1, strlen(test1)));
+   ck_assert_uint_eq(0x0061, out[0]);
+   ck_assert_uint_eq(0x00e6, out[1]);
+   ck_assert_uint_eq(0x283b, out[2]);
+   ck_assert_uint_eq(0xd840, out[3]);
+   ck_assert_uint_eq(0xdc24, out[4]);
+   /* The pair does not fit in one unit: stops before it */
+   ck_assert_uint_eq(3, utf8_conv_utf16(out, 4, test1, strlen(test1)));
+   /* Cut off by the size given: stops before the cut character */
+   ck_assert_uint_eq(2, utf8_conv_utf16(out, 8, test1, 4));
+   /* A NUL is a character */
+   ck_assert_uint_eq(3, utf8_conv_utf16(out, 8, "a\0b", 3));
+   ck_assert_uint_eq(0, out[1]);
 }
 END_TEST
 
@@ -414,9 +382,7 @@ Suite *create_suite(void)
    tcase_add_test(tc_core, test_string_case);
    tcase_add_test(tc_core, test_string_filter);
    tcase_add_test(tc_core, test_string_replace);
-   tcase_add_test(tc_core, test_string_tokenizer);
    tcase_add_test(tc_core, test_string_trim);
-   tcase_add_test(tc_core, test_string_replacesubstr);
    tcase_add_test(tc_core, test_word_wrap);
    tcase_add_test(tc_core, test_word_wrap_bounds);
    tcase_add_test(tc_core, test_strlcpy);
@@ -424,6 +390,7 @@ Suite *create_suite(void)
    tcase_add_test(tc_core, test_strldup);
    tcase_add_test(tc_core, test_utf8_conv_utf32);
    tcase_add_test(tc_core, test_utf16_conv);
+   tcase_add_test(tc_core, test_utf8_conv_utf16);
    tcase_add_test(tc_core, test_utf8_util);
    suite_add_tcase(s, tc_core);
 

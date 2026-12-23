@@ -2,8 +2,13 @@
  * 32768), bit for bit: every s16 value at several gains, then every
  * length up to 100 at odd offsets so each vector body, the AVX-512
  * masked tail and the scalar remainder run, with a guard word after
- * each buffer. Every tier the CPU has (SSE2, AVX2, AVX-512) is pinned
- * in turn; all must give the same float for the same sample. */
+ * each buffer. Every tier the CPU has (SSE2, AVX, AVX2, AVX-512) is pinned
+ * in turn; all must give the same float for the same sample.
+ *
+ * Input and output are also placed at every offset within 16 bytes and
+ * every length up to 48: a vector body that takes only aligned
+ * operands has to reach them through a scalar head, and convert the
+ * head, body and tail alike. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,16 +17,17 @@
 
 #include <audio/conversion/s16_to_float.h>
 
-#ifdef S16_TO_FLOAT_TEST_HOOKS
+#if defined(S16_TO_FLOAT_TEST_HOOKS) && defined(__SSE2__)
 extern int s16_to_float_tier_cap;
 #endif
 
 static unsigned failures;
 
-static void check(const int16_t *in, size_t n, float gain,
+static void check(const int16_t *in, size_t n, size_t out_off, float gain,
       const char *what, int tier)
 {
-   float   *out  = (float*)malloc((n + 1) * sizeof(*out));
+   float   *base = (float*)malloc((out_off + n + 1) * sizeof(*base));
+   float   *out  = base + out_off;
    float    g    = gain / 0x8000;
    uint32_t guard = 0x5A5A5A5Au;
    size_t   i;
@@ -43,15 +49,15 @@ static void check(const int16_t *in, size_t n, float gain,
       bad++;
    }
    failures += bad ? 1 : 0;
-   free(out);
+   free(base);
 }
 
 int main(void)
 {
    static const float gains[] = { 1.0f, 0.5f, 0.0f, 1.37f, 3.98107f,
-      0.000123f };
+      0.000123f, -0.0f, -1.0f };
    int16_t *in = (int16_t*)malloc(65536 * sizeof(int16_t));
-   size_t   i, n, g;
+   size_t   i, n, o, g;
    int      tier;
 
    for (i = 0; i < 65536; i++)
@@ -59,21 +65,27 @@ int main(void)
 
    convert_s16_to_float_init_simd();
 
-   for (tier = 0; tier <= 2; tier++)
+   for (tier = 0; tier <= 3; tier++)
    {
-#ifdef S16_TO_FLOAT_TEST_HOOKS
+#if defined(S16_TO_FLOAT_TEST_HOOKS) && defined(__SSE2__)
       s16_to_float_tier_cap = tier;
 #else
       if (tier)
          break;
 #endif
       for (g = 0; g < sizeof(gains) / sizeof(gains[0]); g++)
-         check(in, 65536, gains[g], "every value", tier);
+         check(in, 65536, 0, gains[g], "every value", tier);
       for (n = 0; n <= 100; n++)
       {
-         check(in, n, 1.0f, "length", tier);
-         check(in + 1 + (n % 7), n, 0.75f, "offset", tier);
+         check(in, n, 0, 1.0f, "length", tier);
+         check(in + 1 + (n % 7), n, 0, 0.75f, "offset", tier);
       }
+      /* Every output and input placement within 16 bytes, at every
+       * length a scalar head, a vector body and a tail can split. */
+      for (o = 0; o < 4; o++)
+         for (i = 0; i < 8; i++)
+            for (n = 0; n <= 48; n++)
+               check(in + i, n, o, 0.75f, "placement", tier);
    }
 
    free(in);

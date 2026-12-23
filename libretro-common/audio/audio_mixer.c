@@ -25,7 +25,8 @@
  *
  * The model: a sound is loaded once from a memory buffer
  * (audio_mixer_load_wav / _ogg / _flac / _mp3 / _m4a / _opus / _weba /
- * _mod, each present when its codec is built in), then played on one
+ * _mod and optional native codecs such as AC-3, ATRAC and DTS, each
+ * present when its codec is built in), then played on one
  * of AUDIO_MIXER_MAX_VOICES voices with a volume, an optional repeat,
  * and a stop callback; audio_mixer_mix and audio_mixer_mix_s16 fold
  * every live voice into the frontend's output block at the rate given
@@ -38,7 +39,10 @@
  * mapped by the resampler layer) and mixed with integer gain and
  * saturation by audio_mixer_mix_s16.  Nothing is decoded in one
  * pipeline and converted into the other - a WAV sound keeps its source
- * bytes so either pipeline builds from the original, and frame counts
+ * bytes so either pipeline builds from the original. The legacy WAV
+ * loader copies its data chunk because its caller retains the input;
+ * load_wav_stream and the source-owner API provide the retained-source
+ * route. Frame counts
  * are tracked per pipeline because the two resamplers need not agree
  * to the sample.  audio_mixer_has_float_voices lets the frontend skip
  * the float mix entirely when nothing needs it.
@@ -63,6 +67,16 @@
 #endif
 
 #include <audio/audio_mixer.h>
+#include <audio/audio_mix.h>
+#include <audio/conversion/simd.h>
+#if defined(AUDIO_HAVE_NEON) && !defined(AUDIO_MIX_NO_SIMD)
+#include <arm_neon.h>
+#define AUDIO_MIX_NEON_ADD
+static bool mix_has_neon;
+#endif
+#if defined(AUDIO_MIX_HAVE_AVX_TARGET) || defined(AUDIO_MIX_NEON_ADD)
+#include <features/features_cpu.h>
+#endif
 #include <audio/audio_resampler.h>
 
 #ifdef HAVE_RWAV
@@ -82,8 +96,8 @@
  * no compressed codec is exactly the configuration that finds a site
  * left behind. */
 #if defined(HAVE_RWAV) || defined(HAVE_RVORBIS) || defined(HAVE_RFLAC) \
- || defined(HAVE_RMP3) || defined(HAVE_RMODTRACKER) || defined(HAVE_RAAC) \
- || defined(HAVE_ROPUS) || defined(HAVE_RAC3)
+ || defined(HAVE_RMP3) || defined(HAVE_RLPCM) || defined(HAVE_RMODTRACKER) || defined(HAVE_RAAC) \
+ || defined(HAVE_ROPUS) || (defined(HAVE_RAC3) || defined(HAVE_RWMA) || defined(HAVE_RDTS_DECODER))
 #define AUDIO_MIXER_HAS_STREAM 1
 #include <formats/audio.h>
 #ifdef HAVE_RLPCM
@@ -124,6 +138,11 @@
 
 struct audio_mixer_sound
 {
+   void *pcm_user;
+   size_t (*pcm_begin)(void *, const int16_t **, size_t, unsigned);
+   void (*pcm_end)(void *, size_t);
+   void (*pcm_release)(void *);
+   audio_mixer_observer_t observer;
    enum audio_mixer_type type;
    unsigned tag;
 
@@ -142,11 +161,8 @@ struct audio_mixer_sound
          unsigned frames;
          unsigned frames_s16;
 #ifdef HAVE_RWAV
-         /* The WAV's own sample bytes, owned by the sound. Kept so
-          * that whichever pipeline is asked for can be built from the
-          * source, rather than derived from the other pipeline's
-          * finished output - an s16 voice must never end up playing
-          * audio that was resampled in float and quantised after. */
+         /* Original bytes for a later mode switch. NULL when the
+          * matching native stereo pipeline itself holds those bytes. */
          uint8_t* src;
          rwav_t   hdr;
 #endif
@@ -184,6 +200,7 @@ struct audio_mixer_sound
    void *prepared_transfer;
    enum audio_type_enum prepared_type;
    unsigned prepared_rate;
+   unsigned container_track; /* zero: automatic; otherwise demux index + 1 */
    bool prepared_s16;
 #endif
    bool initial_paused;
@@ -216,6 +233,9 @@ struct audio_mixer_voice
          unsigned    samples;
          unsigned    buf_samples;
          unsigned    channels;    /* source channels; mono is duplicated */
+#ifdef HAVE_RWMA
+         int32_t     wma_matrix[8][2];
+#endif
          /* Both resampler APIs take the ratio as a double, and the s16
           * path computes it as one. Holding it as a float here meant
           * that value was narrowed on the way in and widened again on
@@ -289,7 +309,7 @@ struct audio_mixer_voice
 static struct audio_mixer_voice s_voices[AUDIO_MIXER_MAX_VOICES];
 /* Not reset by audio_mixer_init/done: an old session must recognize a
  * new play even when the same voice and output rate are reused. */
-static retro_atomic_size_t s_clock_serial = { 0 };
+static retro_atomic_size_t s_clock_serial;
 
 #if defined(AUDIO_MIXER_VOICE_OWNERSHIP)
 #define AUDIO_MIXER_VOICE_FREE   0
@@ -384,47 +404,11 @@ static INLINE float audio_mixer_bits_float(int i)
 #ifdef AUDIO_MIXER_HAS_STREAM
 /* ---- folding a multichannel stream to the stereo a voice mixes ------
  *
- * Vorbis and Opus both decode more than two channels now, and so do
- * WAV and FLAC - but they do not agree on what order the channels
- * arrive in, so there are two tables and the caller says which.
- *
- * Vorbis's order (spec 4.3.9), which Opus mapping family 1 adopts:
- *
- *   3  L C R          4  L R RL RR        5  L C R RL RR
- *   6  L C R RL RR LFE                    7  L C R RL RR BC LFE
- *   8  L C R RL RR SL SR LFE
- *
- * Microsoft's, which WAV carries and FLAC's spec matches:
- *
- *   3  FL FR FC       4  FL FR BL BR      5  FL FR FC BL BR
- *   6  FL FR FC LFE BL BR                 7  FL FR FC LFE BC SL SR
- *   8  FL FR FC LFE BL BR SL SR
- *
- * Folding one with the other's table is not a subtle error: on 5.1 it
- * sends front-right to both sides, front-centre to the right alone,
- * LFE into the mix and back-right nowhere.
- *
- * A stream voice mixes stereo, so anything wider is folded here - the
- * arms deliberately do no channel conversion, leaving it to the
- * mixer.  Coefficients are the usual ITU-R BS.775 ones: centre and
- * surrounds enter both sides at -3 dB, a lone back centre at -6 dB
- * into each, and LFE is dropped, which is what it is for.
- *
- * Not normalised.  Scaling by the coefficient sum would put 5.1
- * content 7.7 dB below the same material in a stereo file, which is a
- * surprising thing for a file's channel count to do to its volume;
- * the sum only reaches full scale when the channels are correlated,
- * and the mixer already clamps at its s16 and float boundaries.  The
- * trade is level for the possibility of clipping on correlated
- * material, and it is the trade most players make.
- *
-  * Q15 in int32 - unity is 32768, which does not fit the int16 the
- * coefficients would otherwise want, and wrapping it would invert a
- * channel rather than pass it.  The s16 fold stays clear of float. */
-#define AMIX_DM_UNITY 32768
-#define AMIX_DM_M3DB  23170
-#define AMIX_DM_M6DB  16384
-
+ * A voice mixes stereo, so anything wider is folded here - the arms
+ * deliberately do no channel conversion.  The fold for each arm's
+ * channel order is audio_transfer's (audio_transfer_fold_q15): Vorbis
+ * and Opus in Vorbis order, the rest in WAVE order, WMA by its speaker
+ * mask.  Q15 in int32; the s16 fold stays clear of float. */
 static int16_t audio_mixer_sat_s16_64(int64_t v)
 {
    if (v >  32767)
@@ -434,72 +418,15 @@ static int16_t audio_mixer_sat_s16_64(int64_t v)
    return (int16_t)v;
 }
 
-/* [channels][input channel][0 = left, 1 = right] */
-static const int32_t audio_mixer_downmix_vorbis_q15[9][8][2] = {
-   { {0,0} },                                              /* unused    */
-   { {0,0} },                                              /* mono      */
-   { {0,0} },                                              /* stereo    */
-   /* 3: L C R */
-   { {AMIX_DM_UNITY,0}, {AMIX_DM_M3DB,AMIX_DM_M3DB}, {0,AMIX_DM_UNITY} },
-   /* 4: L R RL RR */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB} },
-   /* 5: L C R RL RR */
-   { {AMIX_DM_UNITY,0}, {AMIX_DM_M3DB,AMIX_DM_M3DB}, {0,AMIX_DM_UNITY},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB} },
-   /* 6: L C R RL RR LFE */
-   { {AMIX_DM_UNITY,0}, {AMIX_DM_M3DB,AMIX_DM_M3DB}, {0,AMIX_DM_UNITY},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB}, {0,0} },
-   /* 7: L C R RL RR BC LFE */
-   { {AMIX_DM_UNITY,0}, {AMIX_DM_M3DB,AMIX_DM_M3DB}, {0,AMIX_DM_UNITY},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB},
-     {AMIX_DM_M6DB,AMIX_DM_M6DB}, {0,0} },
-   /* 8: L C R RL RR SL SR LFE */
-   { {AMIX_DM_UNITY,0}, {AMIX_DM_M3DB,AMIX_DM_M3DB}, {0,AMIX_DM_UNITY},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB}, {0,0} }
-};
-
-
-/* Microsoft/FLAC order. */
-static const int32_t audio_mixer_downmix_wav_q15[9][8][2] = {
-   { {0,0} },                                              /* unused    */
-   { {0,0} },                                              /* mono      */
-   { {0,0} },                                              /* stereo    */
-   /* 3: FL FR FC */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY}, {AMIX_DM_M3DB,AMIX_DM_M3DB} },
-   /* 4: FL FR BL BR */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB} },
-   /* 5: FL FR FC BL BR */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY}, {AMIX_DM_M3DB,AMIX_DM_M3DB},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB} },
-   /* 6: FL FR FC LFE BL BR */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY}, {AMIX_DM_M3DB,AMIX_DM_M3DB},
-     {0,0}, {AMIX_DM_M3DB,0}, {0,AMIX_DM_M3DB} },
-   /* 7: FL FR FC LFE BC SL SR */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY}, {AMIX_DM_M3DB,AMIX_DM_M3DB},
-     {0,0}, {AMIX_DM_M6DB,AMIX_DM_M6DB},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB} },
-   /* 8: FL FR FC LFE BL BR SL SR */
-   { {AMIX_DM_UNITY,0}, {0,AMIX_DM_UNITY}, {AMIX_DM_M3DB,AMIX_DM_M3DB},
-     {0,0}, {AMIX_DM_M3DB,0}, {0,AMIX_DM_M3DB},
-     {AMIX_DM_M3DB,0},  {0,AMIX_DM_M3DB} }
-};
-
 /* Which order an arm hands its channels over in. */
 static const int32_t (*audio_mixer_downmix_table(
-      enum audio_type_enum type, unsigned ch))[2]
+      enum audio_type_enum type, unsigned ch, const audio_mixer_voice_t *voice))[2]
 {
-   switch (type)
-   {
-      case AUDIO_TYPE_VORBIS:
-      case AUDIO_TYPE_OPUS:
-         return audio_mixer_downmix_vorbis_q15[ch];
-      default:
-         break;
-   }
-   return audio_mixer_downmix_wav_q15[ch];
+   (void)voice;
+#ifdef HAVE_RWMA
+   if (type == AUDIO_TYPE_WMA) return voice->types.stream.wma_matrix;
+#endif
+   return audio_transfer_fold_q15(type, ch);
 }
 
 /* Frames a temp buffer of 'samples' holds at 'ch' channels: what a
@@ -560,6 +487,68 @@ static void audio_mixer_downmix_f32(float *buf, size_t frames,
 #endif /* AUDIO_MIXER_HAS_STREAM */
 
 #ifdef HAVE_RWAV
+/* Each ADPCM block restarts its predictors. Fold it before decoding
+ * the next one so scratch is independent of the clip duration. */
+static bool wav_fold_adpcm(const rwav_t *wav, const uint8_t *src,
+      float *f, int16_t *s)
+{
+   unsigned ch = wav->numchannels;
+   const int32_t (*co)[2] = audio_transfer_fold_q15(AUDIO_TYPE_WAV, ch);
+   size_t block = wav->samplesperblock;
+   size_t pos   = 0;
+   int16_t *tmp;
+   if (block > wav->numsamples)
+      block = wav->numsamples;
+   if (!block || !(tmp = (int16_t*)malloc(block * ch * sizeof(*tmp))))
+      return false;
+   while (pos < wav->numsamples)
+   {
+      size_t i, got = rwav_decode_s16(wav, src, pos, block, tmp);
+      if (!got)
+         break;
+      for (i = 0; i < got; i++)
+      {
+         const int16_t *in = tmp + i * ch;
+         unsigned c;
+         if (f)
+         {
+            float l = 0.0f, r = 0.0f;
+            for (c = 0; c < ch; c++)
+            {
+               float v = in[c] * (1.0f / 32768.0f);
+               l += v * (float)co[c][0] * (1.0f / 32768.0f);
+               r += v * (float)co[c][1] * (1.0f / 32768.0f);
+            }
+            *f++ = l;
+            *f++ = r;
+         }
+         else
+         {
+            int64_t l = 0, r = 0;
+            for (c = 0; c < ch; c++)
+            {
+               l += (int64_t)in[c] * co[c][0];
+               r += (int64_t)in[c] * co[c][1];
+            }
+            *s++ = audio_mixer_sat_s16_64((l >= 0 ? l + 16384 : l - 16384) >> 15);
+            *s++ = audio_mixer_sat_s16_64((r >= 0 ? r + 16384 : r - 16384) >> 15);
+         }
+      }
+      pos += got;
+   }
+   free(tmp);
+   return pos == wav->numsamples;
+}
+
+static INLINE int16_t wav_8bit_s16(const rwav_t *wav, uint8_t v)
+{
+   if (wav->format == RWAV_FORMAT_ALAW)
+      return rwav_alaw_to_s16(v);
+   if (wav->format == RWAV_FORMAT_MULAW)
+      return rwav_mulaw_to_s16(v);
+   return (int16_t)(((int)v - 128) * 256);
+}
+
 /* One sample of a WAV frame, whatever width the file stores, in the
  * unit scale the float pipeline mixes at.  Only the multichannel fold
  * below needs it; the one- and two-channel paths stay specialised. */
@@ -570,12 +559,15 @@ static float wav_sample_unit(const rwav_t *wav, const uint8_t *src,
    const uint8_t *p = src + (frame * wav->numchannels + c) * w;
    switch (wav->bitspersample)
    {
+      case 64:
+         return rwav_f64_to_float(p);
       case 32:
-         return rwav_f32(p);
+         return wav->format == RWAV_FORMAT_PCM
+               ? rwav_s32_to_float(p) : rwav_f32(p);
       case 24:
          return rwav_s24_to_float(p);
       case 8:
-         return ((float)*p - 128.0f) / 128.0f;
+         return wav_8bit_s16(wav, *p) * (1.0f / 32768.0f);
       default:
          return (float)rwav_s16(p) / 32768.0f;
    }
@@ -589,7 +581,7 @@ static float wav_sample_unit(const rwav_t *wav, const uint8_t *src,
 static void wav_fold_to_stereo(const rwav_t *wav, const uint8_t *src,
       float *dst, size_t frames)
 {
-   const int32_t (*co)[2] = audio_mixer_downmix_wav_q15[wav->numchannels];
+   const int32_t (*co)[2] = audio_transfer_fold_q15(AUDIO_TYPE_WAV, wav->numchannels);
    size_t i;
    for (i = 0; i < frames; i++)
    {
@@ -619,54 +611,29 @@ static bool wav_to_float(const rwav_t* wav, const uint8_t* src,
 
    *pcm = f;
 
-   /* The companded and block-coded payloads are not readable a sample
-    * at a time - rwav decodes those, natively to s16, and the fold or
-    * the scale below works from that.  Everything else is read in
-    * place as it always was. */
-   if (wav->format != RWAV_FORMAT_PCM && wav->format != RWAV_FORMAT_FLOAT)
+   if (wav->format == RWAV_FORMAT_MS_ADPCM || wav->format == RWAV_FORMAT_IMA_ADPCM)
    {
-      rwav_t   h   = *wav;
-      int16_t *tmp = (int16_t*)malloc(wav->numsamples
-            * wav->numchannels * sizeof(int16_t));
-      size_t   i, got;
-      h.dataoffset = 0;
-      if (!tmp)
+      /* The retained payload starts at offset zero. Stereo already
+       * matches the output layout. Spread mono backwards in place. */
+      if (wav->numchannels > 2)
       {
-         memalign_free(f);
-         *pcm = NULL;
-         return false;
+         if (wav->numchannels <= 8 && wav_fold_adpcm(wav, src, f, NULL))
+            return true;
       }
-      got = rwav_decode_s16(&h, src, 0, wav->numsamples, tmp);
-      if (wav->numchannels == 1)
-         for (i = 0; i < got; i++)
-         {
-            f[2 * i]     = (float)tmp[i] * (1.0f / 32768.0f);
-            f[2 * i + 1] = f[2 * i];
-         }
-      else if (wav->numchannels == 2)
-         for (i = 0; i < got * 2; i++)
-            f[i] = (float)tmp[i] * (1.0f / 32768.0f);
-      else
+      else if (rwav_decode_adpcm_f32(wav, src, 0, wav->numsamples, f) == wav->numsamples)
       {
-         const int32_t (*co)[2] =
-               audio_mixer_downmix_wav_q15[wav->numchannels];
-         unsigned c;
-         for (i = 0; i < got; i++)
-         {
-            float l = 0.0f, r = 0.0f;
-            for (c = 0; c < wav->numchannels; c++)
+         if (wav->numchannels == 1)
+            for (i = wav->numsamples; i-- > 0; )
             {
-               float v = (float)tmp[i * wav->numchannels + c]
-                       * (1.0f / 32768.0f);
-               l += v * (float)co[c][0] * (1.0f / 32768.0f);
-               r += v * (float)co[c][1] * (1.0f / 32768.0f);
+               float v = f[i];
+               f[2 * i]     = v;
+               f[2 * i + 1] = v;
             }
-            f[2 * i]     = l;
-            f[2 * i + 1] = r;
-         }
+         return true;
       }
-      free(tmp);
-      return true;
+      memalign_free(f);
+      *pcm = NULL;
+      return false;
    }
 
    /* More channels than the specialised paths below know: fold. */
@@ -696,26 +663,25 @@ static bool wav_to_float(const rwav_t* wav, const uint8_t* src,
     * through rwav.h's accessors rather than a typed pointer: the data
     * is little-endian whatever the host is, and a data chunk is only
     * guaranteed even-aligned. */
-   if (wav->bitspersample == 32)
+   if (wav->bitspersample == 32 || wav->bitspersample == 64)
    {
-      /* IEEE-float samples are already in the mixer's own unit scale:
-       * pass them through (duplicating mono), converting nothing -
-       * this is the quantisation-free path float producers target. */
+      size_t bytes = wav->bitspersample / 8;
+      /* Preserve float samples; scale integer PCM to the same units. */
       if (wav->numchannels == 1)
       {
-         for (i = wav->numsamples; i != 0; i--, src += 4)
+         for (i = wav->numsamples; i != 0; i--, src += bytes)
          {
-            float sample = rwav_f32(src);
+            float sample = wav_sample_unit(wav, src, 0, 0);
             *f++ = sample;
             *f++ = sample;
          }
       }
       else if (wav->numchannels == 2)
       {
-         for (i = wav->numsamples; i != 0; i--, src += 8)
+         for (i = wav->numsamples; i != 0; i--, src += bytes * 2)
          {
-            *f++ = rwav_f32(src);
-            *f++ = rwav_f32(src + 4);
+            *f++ = wav_sample_unit(wav, src, 0, 0);
+            *f++ = wav_sample_unit(wav, src, 0, 1);
          }
       }
    }
@@ -725,7 +691,7 @@ static bool wav_to_float(const rwav_t* wav, const uint8_t* src,
       {
          for (i = wav->numsamples; i != 0; i--, src++)
          {
-            float sample = ((float)*src - 128.0f) * (1.0f / 128.0f);
+            float sample = wav_8bit_s16(wav, *src) * (1.0f / 32768.0f);
             *f++         = sample;
             *f++         = sample;
          }
@@ -734,8 +700,8 @@ static bool wav_to_float(const rwav_t* wav, const uint8_t* src,
       {
          for (i = wav->numsamples; i != 0; i--, src += 2)
          {
-            *f++ = ((float)src[0] - 128.0f) * (1.0f / 128.0f);
-            *f++ = ((float)src[1] - 128.0f) * (1.0f / 128.0f);
+            *f++ = wav_8bit_s16(wav, src[0]) * (1.0f / 32768.0f);
+            *f++ = wav_8bit_s16(wav, src[1]) * (1.0f / 32768.0f);
          }
       }
    }
@@ -847,10 +813,71 @@ static bool one_shot_resample(const float* in, size_t samples_in,
 }
 #endif
 
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+static size_t (*mix_gain_s16)(int16_t *, const int16_t *, const int16_t *,
+      size_t, int32_t) = audio_mix_gain_s16_SSE2;
+static void (*mix_unity_s16)(int16_t *, const int16_t *, const int16_t *, size_t)
+      = audio_mix_add_s16_SSE2;
+#elif defined(AUDIO_MIX_HAVE_SSE2)
+#define mix_gain_s16 audio_mix_gain_s16_SSE2
+#define mix_unity_s16 audio_mix_add_s16_SSE2
+#endif
+
+#ifdef AUDIO_MIX_HAVE_AVX_TARGET
+static void (*mix_pcm_float)(float *, const int16_t *, float, size_t);
+static void (*mix_clip)(float *, size_t) = audio_mix_clip_SSE2;
+static void (*mix_volume)(float *, const float *, float, size_t) = audio_mix_volume;
+#else
+#ifdef AUDIO_MIX_HAVE_SSE2
+#define mix_clip audio_mix_clip_SSE2
+#else
+#define mix_clip audio_mix_clip_C
+#endif
+#define mix_volume audio_mix_volume
+#endif
+
 void audio_mixer_init(unsigned rate)
 {
    unsigned i;
 
+#ifdef AUDIO_MIX_HAVE_AVX_TARGET
+   uint64_t features = cpu_features_get();
+   mix_pcm_float = (features & RETRO_SIMD_AVX) ? audio_mix_s16_to_float_AVX : NULL;
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+   if (features & RETRO_SIMD_AVX2)
+      mix_pcm_float = audio_mix_s16_to_float_AVX2;
+#endif
+#ifdef AUDIO_MIX_HAVE_AVX512_GAIN
+   if (features & RETRO_SIMD_AVX512)
+      mix_pcm_float = audio_mix_s16_to_float_AVX512;
+#endif
+#ifdef AUDIO_MIX_HAVE_AVX2_TARGET
+   mix_gain_s16 = (features & RETRO_SIMD_AVX2)
+      ? audio_mix_gain_s16_AVX2 : audio_mix_gain_s16_SSE2;
+   mix_unity_s16 = (features & RETRO_SIMD_AVX2)
+      ? audio_mix_add_s16_AVX2 : audio_mix_add_s16_SSE2;
+#ifdef AUDIO_MIX_HAVE_AVX512_GAIN
+   if (features & RETRO_SIMD_AVX512)
+   {
+      mix_gain_s16 = audio_mix_gain_s16_AVX512;
+      mix_unity_s16 = audio_mix_add_s16_AVX512;
+   }
+#endif
+#endif
+   mix_clip = (features & RETRO_SIMD_AVX) ? audio_mix_clip_AVX : audio_mix_clip_SSE2;
+#ifdef AUDIO_MIX_HAVE_AVX512_GAIN
+   if (features & RETRO_SIMD_AVX512)
+      mix_clip = audio_mix_clip_AVX512;
+#endif
+   mix_volume = (features & RETRO_SIMD_AVX)
+      ? audio_mix_volume_AVX : audio_mix_volume;
+#ifdef AUDIO_MIX_HAVE_AVX512_GAIN
+   if (features & RETRO_SIMD_AVX512)
+      mix_volume = audio_mix_volume_AVX512;
+#endif
+#elif defined(AUDIO_MIX_NEON_ADD)
+   mix_has_neon = (cpu_features_get() & RETRO_SIMD_NEON) != 0;
+#endif
    s_rate = rate;
 
    for (i = 0; i < AUDIO_MIXER_MAX_VOICES; i++)
@@ -917,26 +944,6 @@ static int16_t audio_mixer_sat_s16(int32_t v)
    return (int16_t)v;
 }
 
-/* Apply a Q16 gain to an s16 sample, rounding half away from zero and
- * accumulating in 64 bits (matches the fixed-point volume applied on the
- * core int16 audio path in audio_driver_flush).
- *
- * The product must not be accumulated in int32: voice volume ranges over
- * -80..+12 dB, so gain_q16 reaches 260904, and 32768 * 260904 needs 34
- * bits. Anything above 0 dB overflows on loud input and wraps to the
- * wrong sign, turning peaks into clicks rather than clamping them.
- *
- * Rounding rather than truncating halves the quantisation error and
- * mirrors the bias across the sign, which keeps the transform
- * odd-symmetric and therefore DC-free on symmetric signals. */
-static int32_t audio_mixer_gain_s16(int16_t s, int32_t gain_q16)
-{
-   int64_t p = (int64_t)s * gain_q16;
-   return (int32_t)((p >= 0)
-         ?  ((  p + 0x8000) >> 16)
-         : -(((-p + 0x8000) >> 16)));
-}
-
 #ifdef AUDIO_MIXER_HAS_STREAM
 /* Only the WAV and streaming s16 resample paths consult this; a MOD-only or
  * no-codec build would otherwise flag it as unused. */
@@ -956,54 +963,29 @@ static bool wav_to_s16(const rwav_t* wav, const uint8_t* src,
 
    *pcm = s;
 
-   /* The companded and block-coded payloads are not readable a sample
-    * at a time - rwav decodes those, natively to s16.  The header is
-    * copied with its data offset zeroed because the caller hands over
-    * the payload alone, not the file it came from. */
-   if (wav->format != RWAV_FORMAT_PCM && wav->format != RWAV_FORMAT_FLOAT)
+   if (wav->format == RWAV_FORMAT_MS_ADPCM || wav->format == RWAV_FORMAT_IMA_ADPCM)
    {
-      rwav_t   h   = *wav;
-      int16_t *tmp = (int16_t*)malloc(wav->numsamples
-            * wav->numchannels * sizeof(int16_t));
-      size_t   i, got;
-      h.dataoffset = 0;
-      if (!tmp)
+      /* The retained payload starts at offset zero. Stereo already
+       * matches the output layout. Spread mono backwards in place. */
+      if (wav->numchannels > 2)
       {
-         memalign_free(s);
-         *pcm = NULL;
-         return false;
+         if (wav->numchannels <= 8 && wav_fold_adpcm(wav, src, NULL, s))
+            return true;
       }
-      got = rwav_decode_s16(&h, src, 0, wav->numsamples, tmp);
-      if (wav->numchannels == 1)
-         for (i = 0; i < got; i++)
-         {
-            s[2 * i]     = tmp[i];
-            s[2 * i + 1] = tmp[i];
-         }
-      else if (wav->numchannels == 2)
-         memcpy(s, tmp, got * 2 * sizeof(int16_t));
-      else
+      else if (rwav_decode_s16(wav, src, 0, wav->numsamples, s) == wav->numsamples)
       {
-         const int32_t (*co)[2] =
-               audio_mixer_downmix_wav_q15[wav->numchannels];
-         unsigned c;
-         for (i = 0; i < got; i++)
-         {
-            int64_t l = 0, r = 0;
-            for (c = 0; c < wav->numchannels; c++)
+         if (wav->numchannels == 1)
+            for (i = wav->numsamples; i-- > 0; )
             {
-               int32_t v = tmp[i * wav->numchannels + c];
-               l += (int64_t)v * co[c][0];
-               r += (int64_t)v * co[c][1];
+               int16_t v = s[i];
+               s[2 * i]     = v;
+               s[2 * i + 1] = v;
             }
-            s[2 * i]     = audio_mixer_sat_s16_64(
-                  (l >= 0 ? l + 16384 : l - 16384) >> 15);
-            s[2 * i + 1] = audio_mixer_sat_s16_64(
-                  (r >= 0 ? r + 16384 : r - 16384) >> 15);
-         }
+         return true;
       }
-      free(tmp);
-      return true;
+      memalign_free(s);
+      *pcm = NULL;
+      return false;
    }
 
    /* See wav_to_float: more channels than the paths below know about
@@ -1014,14 +996,21 @@ static bool wav_to_s16(const rwav_t* wav, const uint8_t* src,
       size_t   i2;
       unsigned c;
       const int32_t (*co)[2] =
-            audio_mixer_downmix_wav_q15[wav->numchannels];
+            audio_transfer_fold_q15(AUDIO_TYPE_WAV, wav->numchannels);
       for (i2 = 0; i2 < wav->numsamples; i2++)
       {
          int64_t l = 0, r = 0;
          for (c = 0; c < wav->numchannels; c++)
          {
-            int32_t v = (int32_t)(wav_sample_unit(wav, src, i2, c)
-                  * 32768.0f);
+            int32_t v;
+            if (wav->bitspersample == 8)
+               v = wav_8bit_s16(wav, src[i2 * wav->numchannels + c]);
+            else if (wav->bitspersample == 64)
+               v = rwav_f64_to_s16(src + (i2 * wav->numchannels + c) * 8);
+            else if (wav->format == RWAV_FORMAT_PCM && wav->bitspersample == 32)
+               v = rwav_s32_to_s16(src + (i2 * wav->numchannels + c) * 4);
+            else
+               v = (int32_t)(wav_sample_unit(wav, src, i2, c) * 32768.0f);
             l += (int64_t)v * co[c][0];
             r += (int64_t)v * co[c][1];
          }
@@ -1044,7 +1033,7 @@ static bool wav_to_s16(const rwav_t* wav, const uint8_t* src,
     * ((u8 - 128) * 256, i.e. the same magnitude as wav_to_float's
     * (u8 - 128) / 128 mapped to full scale - a multiply rather than a
     * shift because the centered value is negative for half the input
-    * range and shifting a negative left is undefined); 24-bit is
+    * range and shifting a negative left is undefined); 24/32-bit PCM is
     * rounded through
     * the shared accessor; mono is duplicated to stereo, matching
     * wav_to_float's channel handling. Only a float source brings float
@@ -1053,7 +1042,20 @@ static bool wav_to_s16(const rwav_t* wav, const uint8_t* src,
     * src points into the caller's file bytes, so the reads go through
     * rwav.h's accessors: little-endian whatever the host is, and a data
     * chunk is only guaranteed even-aligned. */
-   if (wav->bitspersample == 32)
+   if ((wav->bitspersample == 32 && wav->format == RWAV_FORMAT_PCM)
+         || wav->bitspersample == 64)
+   {
+      size_t n = wav->numsamples * ((wav->numchannels == 2) ? 2 : 1);
+      for (i = 0; i < n; i++)
+      {
+         int16_t q = wav->bitspersample == 64
+               ? rwav_f64_to_s16(src + i * 8) : rwav_s32_to_s16(src + i * 4);
+         *s++ = q;
+         if (wav->numchannels == 1)
+            *s++ = q;
+      }
+   }
+   else if (wav->bitspersample == 32)
    {
       /* float source on the float-free voice path: the one place a
        * float wav is quantised, rounded and saturated in the float
@@ -1087,7 +1089,7 @@ static bool wav_to_s16(const rwav_t* wav, const uint8_t* src,
       {
          for (i = wav->numsamples; i != 0; i--, src++)
          {
-            int16_t v = (int16_t)(((int)*src - 128) * 256);
+            int16_t v = wav_8bit_s16(wav, *src);
             *s++      = v;
             *s++      = v;
          }
@@ -1096,8 +1098,8 @@ static bool wav_to_s16(const rwav_t* wav, const uint8_t* src,
       {
          for (i = wav->numsamples; i != 0; i--, src += 2)
          {
-            *s++ = (int16_t)(((int)src[0] - 128) * 256);
-            *s++ = (int16_t)(((int)src[1] - 128) * 256);
+            *s++ = wav_8bit_s16(wav, src[0]);
+            *s++ = wav_8bit_s16(wav, src[1]);
          }
       }
    }
@@ -1214,66 +1216,71 @@ static bool wav_build_float(audio_mixer_sound_t* sound,
 static bool wav_build_s16(audio_mixer_sound_t* sound,
       const char *resampler_ident, enum resampler_quality quality);
 
+audio_mixer_sound_t *audio_mixer_load_pcm_source(void *user,
+      size_t (*begin)(void *, const int16_t **, size_t, unsigned),
+      void (*end)(void *, size_t),
+      void (*release)(void *))
+{
+   audio_mixer_sound_t *sound;
+   if (!begin || !end || !(sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound))))
+      return NULL;
+   sound->type        = AUDIO_MIXER_TYPE_PCM_SOURCE;
+   sound->pcm_user    = user;
+   sound->pcm_begin   = begin;
+   sound->pcm_end     = end;
+   sound->pcm_release = release;
+   return sound;
+}
+
 audio_mixer_sound_t* audio_mixer_load_wav(void *buffer, size_t size,
       const char *resampler_ident, enum resampler_quality quality,
       bool want_s16)
 {
 #ifdef HAVE_RWAV
-   /* WAV data */
-   rwav_t wav;
-   /* Result */
+   rwav_t wav = {0};
    audio_mixer_sound_t* sound = NULL;
-   uint8_t* src               = NULL;
+   bool native = false;
+   bool built;
 
-   wav.bitspersample          = 0;
-   wav.numchannels            = 0;
-   wav.samplerate             = 0;
-   wav.numsamples             = 0;
-   wav.subchunk2size          = 0;
-   wav.samples                = NULL;
-   wav.dataoffset             = 0;
-
-   /* Header only: the converters read the samples straight out of the
-    * buffer handed here, so the decoded copy rwav_load would have made
-    * - as large as the file, and thrown away as soon as it had been
-    * converted - never exists. */
-   if (rwav_parse(&wav, buffer, size) != RWAV_ITERATE_DONE)
+   if (rwav_parse(&wav, buffer, size) != RWAV_ITERATE_DONE || !wav.subchunk2size)
       return NULL;
-
-   if (!wav.subchunk2size)
-      return NULL;
-
-   /* Keep the source samples. The caller owns the buffer it passed and
-    * frees it as soon as this returns, so the sound cannot borrow
-    * them; and without them the only way to produce the second
-    * pipeline later would be to derive it from the first pipeline's
-    * output, which is exactly what this replaces. Cost is the data
-    * chunk, held for the life of the sound. */
-   if (!(src = (uint8_t*)malloc(wav.subchunk2size)))
-      return NULL;
-
-   memcpy(src, (const uint8_t*)buffer + wav.dataoffset,
-         wav.subchunk2size);
 
    if (!(sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound))))
-   {
-      free(src);
       return NULL;
-   }
 
+#ifndef MSB_FIRST
+   /* Only a byte-equivalent pipeline can replace the source. Never
+    * derive a second mode from resampled, folded or quantised PCM. */
+   native = wav.numchannels == 2 && wav.samplerate == s_rate
+         && (want_s16
+               ? wav.format == RWAV_FORMAT_PCM && wav.bitspersample == 16
+               : wav.format == RWAV_FORMAT_FLOAT && wav.bitspersample == 32);
+#endif
    sound->type          = AUDIO_MIXER_TYPE_WAV;
-   sound->types.wav.src = src;
    sound->types.wav.hdr = wav;
-   /* dataoffset addressed the caller's buffer; the copy starts at the
-    * samples, so nothing may use it again */
    sound->types.wav.hdr.dataoffset = 0;
    sound->types.wav.hdr.samples    = NULL;
 
-   /* Build the pipeline the caller asked for now, so that triggering
-    * the sound later allocates nothing. The other one is built only
-    * if a mode flip actually asks for it. */
-   if (want_s16 ? wav_build_s16(sound, resampler_ident, quality)
-                : wav_build_float(sound, resampler_ident, quality))
+   /* Borrow native samples only for the synchronous build. Otherwise
+    * keep the original payload for a later mode switch. */
+   if (native)
+      sound->types.wav.src = (uint8_t*)buffer + wav.dataoffset;
+   else
+   {
+      if (!(sound->types.wav.src = (uint8_t*)malloc(wav.subchunk2size)))
+      {
+         free(sound);
+         return NULL;
+      }
+      memcpy(sound->types.wav.src, (const uint8_t*)buffer + wav.dataoffset,
+            wav.subchunk2size);
+   }
+
+   built = want_s16 ? wav_build_s16(sound, resampler_ident, quality)
+                    : wav_build_float(sound, resampler_ident, quality);
+   if (native)
+      sound->types.wav.src = NULL;
+   if (built)
       return sound;
 
    audio_mixer_destroy(sound);
@@ -1375,18 +1382,92 @@ audio_mixer_sound_t* audio_mixer_load_mp3(void *buffer, size_t size)
    return NULL;
 }
 
-audio_mixer_sound_t* audio_mixer_load_m4a(void *buffer, size_t size)
+audio_mixer_sound_t* audio_mixer_load_m4a_track_avail(void *buffer, size_t size,
+      size_t avail, int track)
 {
 #ifdef HAVE_RAAC
-   audio_mixer_sound_t* sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound));
+   audio_mixer_sound_t* sound;
+#endif
+#if defined(HAVE_RMP4) && (defined(HAVE_RAC3) || defined(HAVE_RMP3) || defined(HAVE_RLPCM) || defined(HAVE_RWMA))
+   int resolved;
+   enum audio_type_enum type = audio_transfer_mp4_resolve_track(buffer,
+         size, avail, track, &resolved);
+#ifdef HAVE_RWMA
+   if (type == AUDIO_TYPE_WMA)
+   {
+      audio_mixer_sound_t *wma = audio_mixer_load_wma(buffer, size);
+      if (wma) wma->container_track = (unsigned)resolved + 1;
+      return wma;
+   }
+#endif
+#ifdef HAVE_RLPCM
+   if (type == AUDIO_TYPE_LPCM)
+   {
+      audio_mixer_sound_t *pcm = audio_mixer_load_lpcm(buffer, size);
+      if (pcm) pcm->container_track = (unsigned)resolved + 1;
+      return pcm;
+   }
+#endif
+#ifdef HAVE_RMP3
+   if (type == AUDIO_TYPE_MP3)
+   {
+      audio_mixer_sound_t *mpeg = audio_mixer_load_mp3(buffer, size);
+      if (mpeg) mpeg->container_track = (unsigned)resolved + 1;
+      return mpeg;
+   }
+#endif
+#ifdef HAVE_RAC3
+   if (type == AUDIO_TYPE_AC3)
+   {
+      audio_mixer_sound_t *ac3 = audio_mixer_load_ac3(buffer, size);
+      if (ac3) ac3->container_track = (unsigned)track + 1;
+      return ac3;
+   }
+#endif
+#endif
+   (void)avail;
+#ifdef HAVE_RAAC
+   if (track < -1)
+      return NULL;
+   sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound));
 
    if (sound)
    {
       sound->type              = AUDIO_MIXER_TYPE_M4A;
+      sound->container_track   = (unsigned)track + 1;
       sound->types.stream.size = size;
       sound->types.stream.data = buffer;
       return sound;
    }
+#else
+   (void)buffer; (void)size; (void)track;
+#endif
+   return NULL;
+}
+
+audio_mixer_sound_t* audio_mixer_load_m4a_track(void *buffer, size_t size, int track)
+{
+   return audio_mixer_load_m4a_track_avail(buffer, size, size, track);
+}
+
+audio_mixer_sound_t* audio_mixer_load_m4a(void *buffer, size_t size)
+{
+   return audio_mixer_load_m4a_track(buffer, size, -1);
+}
+
+audio_mixer_sound_t* audio_mixer_load_dts(void *buffer, size_t size)
+{
+#ifdef HAVE_RDTS_DECODER
+   audio_mixer_sound_t *sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound));
+   if (sound)
+   {
+      sound->type = AUDIO_MIXER_TYPE_DTS;
+      sound->types.stream.size = size;
+      sound->types.stream.data = buffer;
+      return sound;
+   }
+#else
+   (void)buffer; (void)size;
 #endif
    return NULL;
 }
@@ -1399,6 +1480,22 @@ audio_mixer_sound_t* audio_mixer_load_ac3(void *buffer, size_t size)
    if (sound)
    {
       sound->type              = AUDIO_MIXER_TYPE_AC3;
+      sound->types.stream.size = size;
+      sound->types.stream.data = buffer;
+      return sound;
+   }
+#endif
+   return NULL;
+}
+
+audio_mixer_sound_t* audio_mixer_load_wma(void *buffer, size_t size)
+{
+#ifdef HAVE_RWMA
+   audio_mixer_sound_t* sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound));
+
+   if (sound)
+   {
+      sound->type              = AUDIO_MIXER_TYPE_WMA;
       sound->types.stream.size = size;
       sound->types.stream.data = buffer;
       return sound;
@@ -1439,19 +1536,19 @@ audio_mixer_sound_t* audio_mixer_load_opus(void *buffer, size_t size)
    return NULL;
 }
 
-audio_mixer_sound_t* audio_mixer_load_weba_avail(void *buffer, size_t size,
-      size_t avail)
+audio_mixer_sound_t* audio_mixer_load_weba_track(void *buffer, size_t size,
+      size_t avail, int track)
 {
 #if defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) \
- || defined(HAVE_RAAC) || defined(HAVE_RFLAC))
+ || defined(HAVE_RAAC) || defined(HAVE_RFLAC) || defined(HAVE_RDTS_DECODER))
    audio_mixer_sound_t* sound;
    /* Bound the sniff to what is resident.  This runs before the sound
     * exists, so sound_set_avail cannot have been applied yet - and
     * with the whole file's length it walked the segment straight off
     * the committed head of a windowed buffer and died inside
     * rwebm_open_memory_avail. */
-   enum audio_type_enum ty = audio_transfer_webm_audio_type(buffer,
-         (avail && avail < size) ? avail : size);
+   enum audio_type_enum ty = audio_transfer_webm_audio_track_type(buffer,
+         (avail && avail < size) ? avail : size, track);
    enum audio_mixer_type mt;
 
    /* Resolve to the existing sound type whose streaming arm accepts
@@ -1460,6 +1557,10 @@ audio_mixer_sound_t* audio_mixer_load_weba_avail(void *buffer, size_t size,
       mt = AUDIO_MIXER_TYPE_OPUS;
    else if (ty == AUDIO_TYPE_VORBIS)
       mt = AUDIO_MIXER_TYPE_OGG;
+#ifdef HAVE_RDTS_DECODER
+   else if (ty == AUDIO_TYPE_DTS)
+      mt = AUDIO_MIXER_TYPE_DTS;
+#endif
 #ifdef HAVE_RAAC
    else if (ty == AUDIO_TYPE_AAC)
       mt = AUDIO_MIXER_TYPE_M4A;
@@ -1474,13 +1575,20 @@ audio_mixer_sound_t* audio_mixer_load_weba_avail(void *buffer, size_t size,
    if (!(sound = (audio_mixer_sound_t*)calloc(1, sizeof(*sound))))
       return NULL;
    sound->type           = mt;
+   sound->container_track = (unsigned)track + 1;
    sound->types.stream.size = size;
    sound->types.stream.data = buffer;
    return sound;
 #else
-   (void)avail;
+   (void)buffer; (void)size; (void)avail; (void)track;
    return NULL;
 #endif
+}
+
+audio_mixer_sound_t* audio_mixer_load_weba_avail(void *buffer, size_t size,
+      size_t avail)
+{
+   return audio_mixer_load_weba_track(buffer, size, avail, -1);
 }
 
 audio_mixer_sound_t* audio_mixer_load_weba(void *buffer, size_t size)
@@ -1537,7 +1645,11 @@ static enum audio_type_enum audio_mixer_sound_audio_type(
       case AUDIO_MIXER_TYPE_MOD: return AUDIO_TYPE_MOD;
       case AUDIO_MIXER_TYPE_M4A: return AUDIO_TYPE_AAC;
       case AUDIO_MIXER_TYPE_OPUS: return AUDIO_TYPE_OPUS;
+#ifdef HAVE_RDTS_DECODER
+      case AUDIO_MIXER_TYPE_DTS: return AUDIO_TYPE_DTS;
+#endif
       case AUDIO_MIXER_TYPE_AC3: return AUDIO_TYPE_AC3;
+      case AUDIO_MIXER_TYPE_WMA: return AUDIO_TYPE_WMA;
       case AUDIO_MIXER_TYPE_LPCM: return AUDIO_TYPE_LPCM;
       default: break;
    }
@@ -1553,7 +1665,9 @@ bool audio_mixer_sound_set_prepared_transfer(audio_mixer_sound_t *sound,
    if (!sound || !transfer || !mix_rate || sound->prepared_transfer)
       return false;
    type = audio_mixer_sound_audio_type(sound);
-   if (type == AUDIO_TYPE_NONE || !audio_transfer_is_valid(transfer, type))
+   if (type == AUDIO_TYPE_NONE || !audio_transfer_is_valid(transfer, type)
+         || (sound->container_track && audio_transfer_container_track(transfer, type)
+               != (int)(sound->container_track - 1)))
       return false;
    sound->prepared_transfer = transfer;
    sound->prepared_type = type;
@@ -1576,6 +1690,16 @@ void audio_mixer_sound_set_tag(audio_mixer_sound_t *sound, unsigned tag)
 {
    if (sound)
       sound->tag = tag;
+}
+
+void audio_mixer_sound_set_observer(audio_mixer_sound_t *sound,
+      const audio_mixer_observer_t *observer)
+{
+   if (!sound) return;
+   if (observer && observer->retain) observer->retain(observer->user);
+   if (sound->observer.release) sound->observer.release(sound->observer.user);
+   if (observer) sound->observer = *observer;
+   else memset(&sound->observer, 0, sizeof(sound->observer));
 }
 
 unsigned audio_mixer_sound_tag(const audio_mixer_sound_t *sound)
@@ -1642,10 +1766,20 @@ static size_t audio_mixer_voice_tell_owned(audio_mixer_voice_t *voice)
                AUDIO_TYPE_AAC);
          break;
 #endif
+#ifdef HAVE_RDTS_DECODER
+      case AUDIO_MIXER_TYPE_DTS: r = audio_transfer_buffer_tell(voice->types.stream.stream, AUDIO_TYPE_DTS);
+         break;
+#endif
 #ifdef HAVE_RAC3
       case AUDIO_MIXER_TYPE_AC3:
          r = audio_transfer_buffer_tell(voice->types.stream.stream,
                AUDIO_TYPE_AC3);
+         break;
+#endif
+#ifdef HAVE_RWMA
+      case AUDIO_MIXER_TYPE_WMA:
+         r = audio_transfer_buffer_tell(voice->types.stream.stream,
+               AUDIO_TYPE_WMA);
          break;
 #endif
 #ifdef HAVE_RLPCM
@@ -1670,13 +1804,34 @@ static void audio_mixer_voice_avail_owned(audio_mixer_voice_t *voice,
 {
 #if defined(AUDIO_MIXER_HAS_STREAM) \
  && ((defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS))) \
- || defined(HAVE_RAAC) || defined(HAVE_RFLAC) || defined(HAVE_RAC3))
+ || defined(HAVE_RAAC) || defined(HAVE_RMP3) || defined(HAVE_RLPCM) || defined(HAVE_RFLAC) || defined(HAVE_RWAV) || (defined(HAVE_RAC3) || defined(HAVE_RWMA) || defined(HAVE_RDTS_DECODER)))
    switch (retro_atomic_load_relaxed_int(&voice->type))
    {
+#ifdef HAVE_RMP3
+      case AUDIO_MIXER_TYPE_MP3:
+         audio_transfer_set_avail(voice->types.stream.stream, AUDIO_TYPE_MP3, avail);
+         break;
+#endif
+#ifdef HAVE_RWAV
+      case AUDIO_MIXER_TYPE_WAV_STREAM:
+         audio_transfer_set_avail(voice->types.stream.stream, AUDIO_TYPE_WAV, avail);
+         break;
+#endif
+
+#ifdef HAVE_RDTS_DECODER
+      case AUDIO_MIXER_TYPE_DTS: audio_transfer_set_avail(voice->types.stream.stream, AUDIO_TYPE_DTS, avail);
+         break;
+#endif
 #ifdef HAVE_RAC3
       case AUDIO_MIXER_TYPE_AC3:
          audio_transfer_set_avail(voice->types.stream.stream,
                AUDIO_TYPE_AC3, avail);
+         break;
+#endif
+#ifdef HAVE_RWMA
+      case AUDIO_MIXER_TYPE_WMA:
+         audio_transfer_set_avail(voice->types.stream.stream,
+               AUDIO_TYPE_WMA, avail);
          break;
 #endif
 #ifdef HAVE_RLPCM
@@ -1795,6 +1950,15 @@ static void audio_mixer_feed_publish(audio_mixer_voice_t *voice)
 #endif
 #ifdef HAVE_RAAC
       case AUDIO_MIXER_TYPE_M4A: type = AUDIO_TYPE_AAC; break;
+#endif
+#ifdef HAVE_RDTS_DECODER
+      case AUDIO_MIXER_TYPE_DTS: type = AUDIO_TYPE_DTS; break;
+#endif
+#ifdef HAVE_RAC3
+      case AUDIO_MIXER_TYPE_AC3: type = AUDIO_TYPE_AC3; break;
+#endif
+#ifdef HAVE_RFLAC
+      case AUDIO_MIXER_TYPE_FLAC: type = AUDIO_TYPE_FLAC; break;
 #endif
       default: break;
    }
@@ -1960,8 +2124,22 @@ void audio_mixer_destroy(audio_mixer_sound_t* sound)
             free(handle);
 #endif
          break;
+      case AUDIO_MIXER_TYPE_DTS:
+#ifdef HAVE_RDTS_DECODER
+         handle = (void*)sound->types.stream.data;
+         if (handle && !sound->data_owner)
+            free(handle);
+#endif
+         break;
       case AUDIO_MIXER_TYPE_AC3:
 #ifdef HAVE_RAC3
+         handle = (void*)sound->types.stream.data;
+         if (handle && !sound->data_owner)
+            free(handle);
+#endif
+         break;
+      case AUDIO_MIXER_TYPE_WMA:
+#ifdef HAVE_RWMA
          handle = (void*)sound->types.stream.data;
          if (handle && !sound->data_owner)
             free(handle);
@@ -1982,10 +2160,14 @@ void audio_mixer_destroy(audio_mixer_sound_t* sound)
 #endif
          break;
       case AUDIO_MIXER_TYPE_WEBA: /* resolved at load; never stored */
+      case AUDIO_MIXER_TYPE_PCM_SOURCE:
       case AUDIO_MIXER_TYPE_NONE:
          break;
    }
 
+   if (sound->observer.release) sound->observer.release(sound->observer.user);
+   /* Live sources have no owned compressed buffer. */
+   if (sound->pcm_release) sound->pcm_release(sound->pcm_user);
    free(sound);
 }
 
@@ -2003,20 +2185,36 @@ void audio_mixer_destroy(audio_mixer_sound_t* sound)
  * a mode flip with the sound still loaded (a core switch), and it now
  * builds from the source instead of from the other pipeline. */
 #ifdef HAVE_RWAV
+/* Whether a WAV's pipelines can be sized at all: two output samples a
+ * frame, padded to 16 and held as floats, a decode scratch of one s16
+ * per channel per frame for one multichannel ADPCM block, and the frame
+ * count kept as an unsigned.  rwav bounds the count by the payload,
+ * but the pipelines expand it up to eightfold (8-bit mono to stereo
+ * float), which still wraps a 32-bit size_t on a large enough file. */
+static bool wav_pipeline_fits(const rwav_t *wav)
+{
+   size_t ch = (wav->numchannels > 2) ? (size_t)wav->numchannels : 2;
+   return     wav->numsamples <= (SIZE_MAX / sizeof(float) - 16) / ch
+          &&  (size_t)(unsigned)wav->numsamples == wav->numsamples;
+}
+
 static bool wav_build_float(audio_mixer_sound_t* sound,
       const char *resampler_ident, enum resampler_quality quality)
 {
    float  *pcm     = NULL;
    size_t  samples;
+   const uint8_t *src = sound->types.wav.src;
 
    if (sound->types.wav.pcm)
       return true;
-   if (!sound->types.wav.src)
+   if (!src)
+      src = (const uint8_t*)sound->types.wav.pcm_s16;
+   if (!src || !wav_pipeline_fits(&sound->types.wav.hdr))
       return false;
 
    samples = sound->types.wav.hdr.numsamples * 2;
 
-   if (!wav_to_float(&sound->types.wav.hdr, sound->types.wav.src,
+   if (!wav_to_float(&sound->types.wav.hdr, src,
          &pcm, samples))
       return false;
 
@@ -2046,15 +2244,18 @@ static bool wav_build_s16(audio_mixer_sound_t* sound,
 {
    int16_t *pcm    = NULL;
    size_t   samples;
+   const uint8_t *src = sound->types.wav.src;
 
    if (sound->types.wav.pcm_s16)
       return true;
-   if (!sound->types.wav.src)
+   if (!src)
+      src = (const uint8_t*)sound->types.wav.pcm;
+   if (!src || !wav_pipeline_fits(&sound->types.wav.hdr))
       return false;
 
    samples = sound->types.wav.hdr.numsamples * 2;
 
-   if (!wav_to_s16(&sound->types.wav.hdr, sound->types.wav.src,
+   if (!wav_to_s16(&sound->types.wav.hdr, src,
          &pcm, samples))
       return false;
 
@@ -2148,8 +2349,9 @@ static bool audio_mixer_play_stream(
       audio_transfer_set_buffer_ptr(xfer, type,
             (void*)sound->types.stream.data, sound->types.stream.size);
 
-#if (defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS))) \
-    || (defined(HAVE_RAAC) && defined(HAVE_RMP4))
+#if (defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) \
+      || defined(HAVE_RAAC) || defined(HAVE_RDTS_DECODER))) \
+    || ((defined(HAVE_RAAC) || defined(HAVE_RMP3) || defined(HAVE_RLPCM)) && defined(HAVE_RMP4)) || defined(HAVE_RWMA) || defined(HAVE_RWAV) || defined(HAVE_RFLAC) || defined(HAVE_RDTS_DECODER)
       /* Windowed container: bound the header parse to the resident head,
        * so opening does not walk to the end of a file whose middle is
        * reserved rather than populated.  MP4/AAC takes this too now that
@@ -2192,13 +2394,21 @@ static bool audio_mixer_play_stream(
       }
 #endif
 
+      if (sound->container_track && !audio_transfer_set_container_track(xfer,
+               type, (int)(sound->container_track - 1)))
+         goto error;
+
       if (!audio_transfer_start(xfer, type))
          goto error;
 
    }
    {
       unsigned ch = 0;
-      audio_transfer_info(xfer, type, &ch, &rate, NULL);
+      uint64_t frames = 0;
+      audio_transfer_info(xfer, type, &ch, &rate,
+            sound->observer.format ? &frames : NULL);
+      if (sound->observer.format)
+         sound->observer.format(sound->observer.user, rate, frames);
       /* Wider than stereo is folded at fill time rather than refused:
        * the decoders reach eight channels (Opus) and sixteen
        * (Vorbis), and a voice mixes stereo.  Past the table's reach
@@ -2206,6 +2416,10 @@ static bool audio_mixer_play_stream(
       if (ch < 1 || ch > 8)
          goto error;
       voice->types.stream.channels = ch;
+#ifdef HAVE_RWMA
+      if (type == AUDIO_TYPE_WMA && !audio_transfer_stereo_matrix(xfer,type,voice->types.stream.wma_matrix))
+         goto error;
+#endif
    }
 
    if (rate != s_rate)
@@ -2294,6 +2508,7 @@ static bool audio_mixer_play_stream_s16(
    unsigned samples     = 0;
    unsigned channels    = 0;
    unsigned rate        = 0;
+   uint64_t frames      = 0;
    void    *sbuf        = NULL;
    retro_resampler_int16_t rs;
    void *xfer = sound->prepared_transfer;
@@ -2319,8 +2534,9 @@ static bool audio_mixer_play_stream_s16(
    {
       audio_transfer_set_buffer_ptr(xfer, type,
             (void*)sound->types.stream.data, sound->types.stream.size);
-#if (defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS))) \
-    || (defined(HAVE_RAAC) && defined(HAVE_RMP4))
+#if (defined(HAVE_RWEBM) && (defined(HAVE_ROPUS) || defined(HAVE_RVORBIS) \
+      || defined(HAVE_RAAC) || defined(HAVE_RDTS_DECODER))) \
+    || ((defined(HAVE_RAAC) || defined(HAVE_RMP3) || defined(HAVE_RLPCM)) && defined(HAVE_RMP4)) || defined(HAVE_RWMA) || defined(HAVE_RWAV) || defined(HAVE_RFLAC) || defined(HAVE_RDTS_DECODER)
       /* Windowed container: bound the header parse to the head (see the
        * f32 path). */
       if (sound->avail)
@@ -2352,13 +2568,23 @@ static bool audio_mixer_play_stream_s16(
       }
 #endif
 
+      if (sound->container_track && !audio_transfer_set_container_track(xfer,
+               type, (int)(sound->container_track - 1)))
+      {
+         audio_transfer_free(xfer, type);
+         return false;
+      }
+
       if (!audio_transfer_start(xfer, type))
       {
          audio_transfer_free(xfer, type);
          return false;
       }
    }
-   audio_transfer_info(xfer, type, &channels, &rate, NULL);
+   audio_transfer_info(xfer, type, &channels, &rate,
+         sound->observer.format ? &frames : NULL);
+   if (sound->observer.format)
+      sound->observer.format(sound->observer.user, rate, frames);
 
    /* Mono is expanded and anything above stereo folded at fill time,
     * as on the float path; past the downmix table's reach there is no
@@ -2369,6 +2595,10 @@ static bool audio_mixer_play_stream_s16(
     * float path used to set it, which was harmless while this one was
     * stereo-only and its fill assumed as much. */
    voice->types.stream.channels = channels;
+#ifdef HAVE_RWMA
+   if (type == AUDIO_TYPE_WMA && !audio_transfer_stereo_matrix(xfer,type,voice->types.stream.wma_matrix))
+      goto error;
+#endif
 
    if (rate != s_rate)
    {
@@ -2453,6 +2683,9 @@ audio_mixer_voice_t* audio_mixer_play(audio_mixer_sound_t* sound,
 
       switch (sound->type)
       {
+         case AUDIO_MIXER_TYPE_PCM_SOURCE:
+            res = sound->pcm_begin != NULL;
+            break;
          case AUDIO_MIXER_TYPE_WAV:
             /* float voice: build the float pipeline from the source
              * if it is not there yet (the sound was loaded for s16
@@ -2496,10 +2729,22 @@ audio_mixer_voice_t* audio_mixer_play(audio_mixer_sound_t* sound,
                   resampler_ident, quality, stop_cb, AUDIO_TYPE_AAC);
 #endif
             break;
+         case AUDIO_MIXER_TYPE_DTS:
+#ifdef HAVE_RDTS_DECODER
+            res = audio_mixer_play_stream(sound, voice, repeat, volume,
+                  resampler_ident, quality, stop_cb, AUDIO_TYPE_DTS);
+#endif
+            break;
          case AUDIO_MIXER_TYPE_AC3:
 #ifdef HAVE_RAC3
             res = audio_mixer_play_stream(sound, voice, repeat, volume,
                   resampler_ident, quality, stop_cb, AUDIO_TYPE_AC3);
+#endif
+            break;
+         case AUDIO_MIXER_TYPE_WMA:
+#ifdef HAVE_RWMA
+            res = audio_mixer_play_stream(sound, voice, repeat, volume,
+                  resampler_ident, quality, stop_cb, AUDIO_TYPE_WMA);
 #endif
             break;
          case AUDIO_MIXER_TYPE_LPCM:
@@ -2582,6 +2827,9 @@ audio_mixer_voice_t* audio_mixer_play_s16(audio_mixer_sound_t* sound,
 
       switch (sound->type)
       {
+         case AUDIO_MIXER_TYPE_PCM_SOURCE:
+            res = sound->pcm_begin != NULL;
+            break;
          case AUDIO_MIXER_TYPE_FLAC:
 #ifdef HAVE_RFLAC
             res = audio_mixer_play_stream_s16(sound, voice, repeat, gain,
@@ -2612,10 +2860,22 @@ audio_mixer_voice_t* audio_mixer_play_s16(audio_mixer_sound_t* sound,
                   resampler_ident, quality, stop_cb, AUDIO_TYPE_AAC);
 #endif
             break;
+         case AUDIO_MIXER_TYPE_DTS:
+#ifdef HAVE_RDTS_DECODER
+            res = audio_mixer_play_stream_s16(sound, voice, repeat, gain,
+                  resampler_ident, quality, stop_cb, AUDIO_TYPE_DTS);
+#endif
+            break;
          case AUDIO_MIXER_TYPE_AC3:
 #ifdef HAVE_RAC3
             res = audio_mixer_play_stream_s16(sound, voice, repeat, gain,
                   resampler_ident, quality, stop_cb, AUDIO_TYPE_AC3);
+#endif
+            break;
+         case AUDIO_MIXER_TYPE_WMA:
+#ifdef HAVE_RWMA
+            res = audio_mixer_play_stream_s16(sound, voice, repeat, gain,
+                  resampler_ident, quality, stop_cb, AUDIO_TYPE_WMA);
 #endif
             break;
          case AUDIO_MIXER_TYPE_LPCM:
@@ -2711,9 +2971,18 @@ static void audio_mixer_release(audio_mixer_voice_t* voice)
          audio_mixer_release_stream(voice, AUDIO_TYPE_AAC);
          break;
 #endif
+#ifdef HAVE_RDTS_DECODER
+      case AUDIO_MIXER_TYPE_DTS: audio_mixer_release_stream(voice, AUDIO_TYPE_DTS);
+         break;
+#endif
 #ifdef HAVE_RAC3
       case AUDIO_MIXER_TYPE_AC3:
          audio_mixer_release_stream(voice, AUDIO_TYPE_AC3);
+         break;
+#endif
+#ifdef HAVE_RWMA
+      case AUDIO_MIXER_TYPE_WMA:
+         audio_mixer_release_stream(voice, AUDIO_TYPE_WMA);
          break;
 #endif
 #ifdef HAVE_RLPCM
@@ -2759,7 +3028,6 @@ static void audio_mixer_mix_wav(float* buffer, size_t num_frames,
       audio_mixer_voice_t* voice,
       float volume)
 {
-   int i;
    unsigned buf_free                = (unsigned)(num_frames * 2);
    const audio_mixer_sound_t* sound = voice->sound;
    unsigned pcm_available           = sound->types.wav.frames
@@ -2768,11 +3036,16 @@ static void audio_mixer_mix_wav(float* buffer, size_t num_frames,
       voice->types.wav.position;
 
 again:
+   if (voice->sound->observer.samples && buf_free && pcm_available)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (pcm_available < buf_free ? pcm_available : buf_free) / 2, true);
+
    if (pcm_available < buf_free)
    {
       voice->mixed_frames += pcm_available / 2;
-      for (i = pcm_available; i != 0; i--)
-         *buffer++ += *pcm++ * volume;
+      if (volume != 0.0f)
+         mix_volume(buffer, pcm, volume, pcm_available);
+      buffer += pcm_available;
 
       if (retro_atomic_load_acquire_int(&voice->repeat))
       {
@@ -2793,19 +3066,133 @@ again:
    }
    else
    {
-      for (i = buf_free; i != 0; i--)
-         *buffer++ += *pcm++ * volume;
+      if (volume != 0.0f)
+         mix_volume(buffer, pcm, volume, buf_free);
 
       voice->types.wav.position += buf_free;
       voice->mixed_frames += buf_free / 2;
    }
 }
 
+/* The game audio a mix is summed onto without having been copied to
+ * the mix first. The first voice to mix reads it in place of the mix;
+ * what it leaves is copied across before the next voice. */
+static const int16_t *mix_base;
+static const int16_t *mix_base_start;
+static int16_t       *mix_base_dst;
+static size_t         mix_base_samples;
+
+static INLINE const int16_t *audio_mixer_base_take(const int16_t *buffer,
+      size_t samples)
+{
+   const int16_t *in;
+   if (!mix_base)
+      return buffer;
+   in        = mix_base;
+   mix_base += samples;
+   return in;
+}
+
+static void audio_mixer_base_flush(void)
+{
+   size_t done;
+   if (!mix_base)
+      return;
+   done = (size_t)(mix_base - mix_base_start);
+   if (done < mix_base_samples)
+      memcpy(mix_base_dst + done, mix_base,
+            (mix_base_samples - done) * sizeof(int16_t));
+   mix_base = NULL;
+}
+
+static void audio_mixer_add_scaled_s16(int16_t *dst, const int16_t *base,
+      const int16_t *pcm, size_t samples, int32_t gain_q16)
+{
+   size_t i;
+   /* Split the Q16 gain so both partial products fit in int32_t.
+    * Use the full product sign to round half away from zero. */
+   int32_t whole    = gain_q16 >> 16;
+   int32_t fraction = gain_q16 & 0xffff;
+   i = 0;
+#ifdef AUDIO_MIX_HAVE_SSE2
+   if (samples >= 16)
+      i = mix_gain_s16(dst, base, pcm, samples, gain_q16);
+#else
+   /* For attenuation the product and rounding bias fit in int32_t,
+    * and the product has the sample's sign. */
+   if (!whole)
+   {
+      for (; i < samples; i++)
+      {
+         int32_t sample = pcm[i];
+         int32_t bias   = 0x8000 - (sample < 0);
+         int32_t scaled = (sample * gain_q16 + bias) >> 16;
+         dst[i] = audio_mixer_sat_s16((int32_t)base[i] + scaled);
+      }
+      return;
+   }
+#endif
+   for (; i < samples; i++)
+   {
+      int32_t sample = pcm[i];
+      int32_t bias   = 0x8000 - ((sample ^ gain_q16) < 0);
+      int32_t scaled = sample * whole
+            + ((sample * fraction + bias) >> 16);
+      dst[i] = audio_mixer_sat_s16((int32_t)base[i] + scaled);
+   }
+}
+
+#ifdef AUDIO_MIX_NEON_ADD
+AUDIO_NEON_TARGET
+static void audio_mixer_add_s16_neon(int16_t *dst, const int16_t *base,
+      const int16_t *pcm, size_t samples)
+{
+   size_t i = 0;
+   for (; samples - i >= 8; i += 8)
+   {
+      int16x8_t a = vld1q_s16(base + i);
+      int16x8_t b = vld1q_s16(pcm + i);
+      vst1q_s16(dst + i, vqaddq_s16(a, b));
+   }
+   for (; i < samples; i++)
+      dst[i] = audio_mixer_sat_s16((int32_t)base[i] + pcm[i]);
+}
+#endif
+
+static INLINE void audio_mixer_add_s16(int16_t *dst, const int16_t *pcm,
+      size_t samples, int32_t gain_q16)
+{
+   const int16_t *base;
+   /* Muted voices still decode, advance and notify observers. Leave the
+    * borrowed base untouched for the first audible voice. */
+   if (!gain_q16)
+      return;
+   base = audio_mixer_base_take(dst, samples);
+   if (gain_q16 == AUDIO_MIXER_GAIN_UNITY)
+   {
+#ifdef AUDIO_MIX_HAVE_SSE2
+      mix_unity_s16(dst, base, pcm, samples);
+#else
+      size_t i;
+#ifdef AUDIO_MIX_NEON_ADD
+      if (mix_has_neon && samples >= 16)
+      {
+         audio_mixer_add_s16_neon(dst, base, pcm, samples);
+         return;
+      }
+#endif
+      for (i = 0; i < samples; i++)
+         dst[i] = audio_mixer_sat_s16((int32_t)base[i] + pcm[i]);
+#endif
+   }
+   else
+      audio_mixer_add_scaled_s16(dst, base, pcm, samples, gain_q16);
+}
+
 static void audio_mixer_mix_wav_s16(int16_t* buffer, size_t num_frames,
       audio_mixer_voice_t* voice,
       int32_t gain_q16)
 {
-   int i;
    unsigned buf_free                = (unsigned)(num_frames * 2);
    const audio_mixer_sound_t* sound = voice->sound;
    unsigned pcm_available           = sound->types.wav.frames_s16
@@ -2814,15 +3201,15 @@ static void audio_mixer_mix_wav_s16(int16_t* buffer, size_t num_frames,
       voice->types.wav.position;
 
 again:
+   if (voice->sound->observer.samples && buf_free && pcm_available)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (pcm_available < buf_free ? pcm_available : buf_free) / 2, false);
+
    if (pcm_available < buf_free)
    {
       voice->mixed_frames += pcm_available / 2;
-      for (i = pcm_available; i != 0; i--)
-      {
-         *buffer = audio_mixer_sat_s16((int32_t)*buffer
-               + audio_mixer_gain_s16(*pcm++, gain_q16));
-         buffer++;
-      }
+      audio_mixer_add_s16(buffer, pcm, pcm_available, gain_q16);
+      buffer += pcm_available;
 
       if (retro_atomic_load_acquire_int(&voice->repeat))
       {
@@ -2843,12 +3230,7 @@ again:
    }
    else
    {
-      for (i = buf_free; i != 0; i--)
-      {
-         *buffer = audio_mixer_sat_s16((int32_t)*buffer
-               + audio_mixer_gain_s16(*pcm++, gain_q16));
-         buffer++;
-      }
+      audio_mixer_add_s16(buffer, pcm, buf_free, gain_q16);
 
       voice->types.wav.position += buf_free;
       voice->mixed_frames += buf_free / 2;
@@ -2864,7 +3246,6 @@ static void audio_mixer_mix_stream(float* buffer, size_t num_frames,
       float volume,
       enum audio_type_enum type)
 {
-   int i;
    float* temp_buffer               = voice->types.stream.decode_buf;
    unsigned buf_free                = (unsigned)(num_frames * 2);
    unsigned temp_samples            = 0;
@@ -2911,7 +3292,7 @@ again:
                   audio_mixer_frames_for(sch, AUDIO_MIXER_TEMP_BUFFER),
                   &got);
             audio_mixer_downmix_f32(temp_buffer, got, sch,
-                  audio_mixer_downmix_table(type, sch));
+                  audio_mixer_downmix_table(type, sch, voice));
          }
          temp_samples = (unsigned)(got * 2);
       }
@@ -2978,21 +3359,27 @@ again:
       }
       else
       {
-         memcpy(voice->types.stream.buffer, temp_buffer,
-               temp_samples * sizeof(float));
          voice->types.stream.samples = temp_samples;
       }
 
       voice->types.stream.position = 0;
    }
 
-   pcm = voice->types.stream.buffer + voice->types.stream.position;
+   /* With no resampler the samples are read where they were decoded */
+   pcm = (voice->types.stream.resampler
+         ? voice->types.stream.buffer : temp_buffer)
+      + voice->types.stream.position;
+
+   if (voice->sound->observer.samples && buf_free && voice->types.stream.samples)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (voice->types.stream.samples < buf_free ? voice->types.stream.samples : buf_free) / 2, true);
 
    if (voice->types.stream.samples < buf_free)
    {
       voice->mixed_frames += voice->types.stream.samples / 2;
-      for (i = voice->types.stream.samples; i != 0; i--)
-         *buffer++ += *pcm++ * volume;
+      if (volume != 0.0f)
+         mix_volume(buffer, pcm, volume, voice->types.stream.samples);
+      buffer += voice->types.stream.samples;
 
       buf_free -= voice->types.stream.samples;
       /* A partial contribution exhausted this buffer. If the refill
@@ -3003,8 +3390,8 @@ again:
       goto again;
    }
 
-   for (i = buf_free; i != 0; --i )
-      *buffer++ += *pcm++ * volume;
+   if (volume != 0.0f)
+      mix_volume(buffer, pcm, volume, buf_free);
 
    voice->types.stream.position += buf_free;
    voice->types.stream.samples  -= buf_free;
@@ -3016,7 +3403,6 @@ static void audio_mixer_mix_stream_s16(int16_t* buffer, size_t num_frames,
       int32_t gain_q16,
       enum audio_type_enum type)
 {
-   int i;
    struct resampler_data_int16 info;
    int16_t *temp_buffer  = voice->types.stream.decode_buf_s16;
    unsigned buf_free     = (unsigned)(num_frames * 2);
@@ -3063,7 +3449,7 @@ again:
                   audio_mixer_frames_for(sch, AUDIO_MIXER_TEMP_BUFFER),
                   &got);
             audio_mixer_downmix_s16(temp_buffer, got, sch,
-                  audio_mixer_downmix_table(type, sch));
+                  audio_mixer_downmix_table(type, sch, voice));
          }
          else
             st = audio_transfer_read_s16(voice->types.stream.stream, type,
@@ -3114,37 +3500,31 @@ again:
             voice->types.stream.samples = voice->types.stream.buf_samples;
       }
       else
-      {
-         memcpy(voice->types.stream.buffer_s16, temp_buffer,
-               temp_samples * sizeof(int16_t));
          voice->types.stream.samples = temp_samples;
-      }
       voice->types.stream.position = 0;
    }
 
-   pcm = voice->types.stream.buffer_s16 + voice->types.stream.position;
+   /* With no resampler the samples are read where they were decoded */
+   pcm = (voice->types.stream.resampler_int16.data
+         ? voice->types.stream.buffer_s16 : temp_buffer)
+      + voice->types.stream.position;
+
+   if (voice->sound->observer.samples && buf_free && voice->types.stream.samples)
+      voice->sound->observer.samples(voice->sound->observer.user, pcm,
+            (voice->types.stream.samples < buf_free ? voice->types.stream.samples : buf_free) / 2, false);
 
    if (voice->types.stream.samples < buf_free)
    {
       voice->mixed_frames += voice->types.stream.samples / 2;
-      for (i = voice->types.stream.samples; i != 0; i--)
-      {
-         *buffer = audio_mixer_sat_s16((int32_t)*buffer
-               + audio_mixer_gain_s16(*pcm++, gain_q16));
-         buffer++;
-      }
+      audio_mixer_add_s16(buffer, pcm, voice->types.stream.samples, gain_q16);
+      buffer += voice->types.stream.samples;
       buf_free -= voice->types.stream.samples;
       voice->types.stream.samples = 0;
       voice->types.stream.position = 0;
       goto again;
    }
 
-   for (i = buf_free; i != 0; --i)
-   {
-      *buffer = audio_mixer_sat_s16((int32_t)*buffer
-            + audio_mixer_gain_s16(*pcm++, gain_q16));
-      buffer++;
-   }
+   audio_mixer_add_s16(buffer, pcm, buf_free, gain_q16);
 
    voice->types.stream.position += buf_free;
    voice->types.stream.samples  -= buf_free;
@@ -3154,12 +3534,71 @@ again:
 
 
 
-void audio_mixer_mix(float* buffer, size_t num_frames,
+static INLINE void audio_mixer_add_s16_to_float(float *dst,
+      const int16_t *pcm, size_t frames, float scale)
+{
+   size_t i;
+#ifdef AUDIO_MIX_HAVE_AVX_TARGET
+   /* Keep short spans in the inline loop. */
+   if (frames >= 32 && mix_pcm_float)
+   {
+      mix_pcm_float(dst, pcm, scale, frames * 2);
+      return;
+   }
+#endif
+   for (i = 0; i < frames * 2; i++)
+      dst[i] += pcm[i] * scale;
+}
+
+void audio_mixer_mix_s16_into_float(float *dst, int16_t *scratch,
+      unsigned frames, int32_t gain_override, bool override)
+{
+   /* Zero gain skips all S16 accumulation. Still run the voices for
+    * decoding, observers and clocks, without touching either buffer. */
+   if (override && !gain_override)
+   {
+      audio_mixer_mix_s16(scratch, frames, 0, true);
+      return;
+   }
+   memset(scratch, 0, (size_t)frames * 2 * sizeof(*scratch));
+   audio_mixer_mix_s16(scratch, frames, gain_override, override);
+   audio_mixer_add_s16_to_float(dst, scratch, frames, 1.0f / 32768.0f);
+}
+
+static void audio_mixer_mix_pcm(audio_mixer_voice_t *voice, void *output,
+      size_t frames, float volume, int32_t gain, bool s16)
+{
+   size_t offset = 0;
+   while (offset < frames)
+   {
+      size_t request = frames - offset, got;
+      const int16_t *pcm = NULL;
+      if (request > 512) request = 512;
+      got = voice->sound->pcm_begin(voice->sound->pcm_user, &pcm, request, s_rate);
+      if (got > request) got = request;
+      if (!got || !pcm) break;
+      if (voice->sound->observer.samples)
+         voice->sound->observer.samples(voice->sound->observer.user, pcm, got, false);
+      if (s16)
+      {
+         int16_t *dst = (int16_t*)output + 2 * offset;
+         audio_mixer_add_s16(dst, pcm, got * 2, gain);
+      }
+      else if (volume != 0.0f)
+      {
+         float *dst = (float*)output + 2 * offset;
+         audio_mixer_add_s16_to_float(dst, pcm, got, volume / 32768.0f);
+      }
+      voice->sound->pcm_end(voice->sound->pcm_user, got);
+      voice->mixed_frames += got;
+      offset += got;
+   }
+}
+
+void audio_mixer_mix_unclipped(float* buffer, size_t num_frames,
       float volume_override, bool override)
 {
    unsigned i;
-   size_t j                   = 0;
-   float* sample              = NULL;
    audio_mixer_voice_t* voice = s_voices;
 
    for (i = 0; i < AUDIO_MIXER_MAX_VOICES; i++, voice++)
@@ -3189,6 +3628,9 @@ void audio_mixer_mix(float* buffer, size_t num_frames,
 
       switch (retro_atomic_load_relaxed_int(&voice->type))
       {
+         case AUDIO_MIXER_TYPE_PCM_SOURCE:
+            audio_mixer_mix_pcm(voice, buffer, num_frames, volume, 0, false);
+            break;
          case AUDIO_MIXER_TYPE_WAV:
             audio_mixer_mix_wav(buffer, num_frames, voice, volume);
             break;
@@ -3222,9 +3664,18 @@ void audio_mixer_mix(float* buffer, size_t num_frames,
             audio_mixer_mix_stream(buffer, num_frames, voice, volume, AUDIO_TYPE_AAC);
 #endif
             break;
+#ifdef HAVE_RDTS_DECODER
+         case AUDIO_MIXER_TYPE_DTS: audio_mixer_mix_stream(buffer, num_frames, voice, volume, AUDIO_TYPE_DTS);
+            break;
+#endif
          case AUDIO_MIXER_TYPE_AC3:
 #ifdef HAVE_RAC3
             audio_mixer_mix_stream(buffer, num_frames, voice, volume, AUDIO_TYPE_AC3);
+#endif
+            break;
+         case AUDIO_MIXER_TYPE_WMA:
+#ifdef HAVE_RWMA
+            audio_mixer_mix_stream(buffer, num_frames, voice, volume, AUDIO_TYPE_WMA);
 #endif
             break;
          case AUDIO_MIXER_TYPE_LPCM:
@@ -3245,14 +3696,24 @@ void audio_mixer_mix(float* buffer, size_t num_frames,
       audio_mixer_feed_publish(voice);
       audio_mixer_voice_disown(voice);
    }
+}
 
-   for (j = 0, sample = buffer; j < num_frames * 2; j++, sample++)
-   {
-      if (*sample < -1.0f)
-         *sample = -1.0f;
-      else if (*sample > 1.0f)
-         *sample = 1.0f;
-   }
+void audio_mixer_mix(float* buffer, size_t num_frames,
+      float volume_override, bool override)
+{
+   audio_mixer_mix_unclipped(buffer, num_frames, volume_override, override);
+   mix_clip(buffer, num_frames * 2);
+}
+
+void audio_mixer_mix_s16_over(int16_t *dst, const int16_t *base,
+      size_t num_frames, int32_t gain_override, bool override)
+{
+   mix_base         = base;
+   mix_base_start   = base;
+   mix_base_dst     = dst;
+   mix_base_samples = num_frames * 2;
+   audio_mixer_mix_s16(dst, num_frames, gain_override, override);
+   audio_mixer_base_flush();
 }
 
 void audio_mixer_mix_s16(int16_t* buffer, size_t num_frames,
@@ -3288,6 +3749,9 @@ void audio_mixer_mix_s16(int16_t* buffer, size_t num_frames,
 
       switch (retro_atomic_load_relaxed_int(&voice->type))
       {
+         case AUDIO_MIXER_TYPE_PCM_SOURCE:
+            audio_mixer_mix_pcm(voice, buffer, num_frames, 0.0f, gain_q16, true);
+            break;
          case AUDIO_MIXER_TYPE_FLAC:
 #ifdef HAVE_RFLAC
             audio_mixer_mix_stream_s16(buffer, num_frames, voice, gain_q16, AUDIO_TYPE_FLAC);
@@ -3313,9 +3777,18 @@ void audio_mixer_mix_s16(int16_t* buffer, size_t num_frames,
             audio_mixer_mix_stream_s16(buffer, num_frames, voice, gain_q16, AUDIO_TYPE_AAC);
 #endif
             break;
+#ifdef HAVE_RDTS_DECODER
+         case AUDIO_MIXER_TYPE_DTS: audio_mixer_mix_stream_s16(buffer, num_frames, voice, gain_q16, AUDIO_TYPE_DTS);
+            break;
+#endif
          case AUDIO_MIXER_TYPE_AC3:
 #ifdef HAVE_RAC3
             audio_mixer_mix_stream_s16(buffer, num_frames, voice, gain_q16, AUDIO_TYPE_AC3);
+#endif
+            break;
+         case AUDIO_MIXER_TYPE_WMA:
+#ifdef HAVE_RWMA
+            audio_mixer_mix_stream_s16(buffer, num_frames, voice, gain_q16, AUDIO_TYPE_WMA);
 #endif
             break;
          case AUDIO_MIXER_TYPE_LPCM:
@@ -3341,6 +3814,10 @@ void audio_mixer_mix_s16(int16_t* buffer, size_t num_frames,
             break;
       }
 
+      /* A starved or muted voice consumed no base samples. Let the
+       * next voice read the borrowed buffer directly in that case. */
+      if (mix_base && mix_base != mix_base_start)
+         audio_mixer_base_flush();
       audio_mixer_feed_publish(voice);
       audio_mixer_voice_disown(voice);
    }
@@ -3356,7 +3833,7 @@ float audio_mixer_voice_get_volume(audio_mixer_voice_t *voice)
          retro_atomic_load_relaxed_int(&voice->volume));
 }
 
-/* Whether any active voice would be handled by audio_mixer_mix (float) /
+/* Whether any unpaused voice would be handled by audio_mixer_mix (float) /
  * audio_mixer_mix_s16 (int16).  The frontend uses these to skip the
  * cross-format fold when every active voice already matches the buffer it
  * is mixing into. */
@@ -3366,7 +3843,8 @@ bool audio_mixer_has_float_voices(void)
    const audio_mixer_voice_t *voice = s_voices;
    for (i = 0; i < AUDIO_MIXER_MAX_VOICES; i++, voice++)
       if (retro_atomic_load_acquire_int(&voice->type)
-               != AUDIO_MIXER_TYPE_NONE && !voice->is_s16)
+               != AUDIO_MIXER_TYPE_NONE && !voice->is_s16
+            && !retro_atomic_load_acquire_int(&voice->paused))
          return true;
    return false;
 }
@@ -3377,7 +3855,8 @@ bool audio_mixer_has_s16_voices(void)
    const audio_mixer_voice_t *voice = s_voices;
    for (i = 0; i < AUDIO_MIXER_MAX_VOICES; i++, voice++)
       if (retro_atomic_load_acquire_int(&voice->type)
-               != AUDIO_MIXER_TYPE_NONE && voice->is_s16)
+               != AUDIO_MIXER_TYPE_NONE && voice->is_s16
+            && !retro_atomic_load_acquire_int(&voice->paused))
          return true;
    return false;
 }

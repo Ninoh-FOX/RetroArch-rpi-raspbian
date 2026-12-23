@@ -73,18 +73,24 @@ struct m_ctl_elem_value
 #define M_IOCTL_PAUSE         _IOW('A', 0x45, int)
 #define M_IOCTL_WRITEI_FRAMES _IOW('A', 0x50, struct m_xferi)
 #define M_IOCTL_CTL_ELEM_READ _IOWR('U', 0x12, struct m_ctl_elem_value)
+#define M_CAPTURE_FD 98
 #define M_CTL_FD 99
 
 static char refine_why_buf[128];
 static ealsa_mock_caps_t caps;
 static int      fds, next_fd = 5, started, paused, prepares, xrun_pending, nonblock_open;
-static int      frozen;
-static unsigned eintr_pending, polls;
+static int      frozen, fail_prepare, delay_error;
+static unsigned delay_errors_left, start_errors_left;
+static int start_error;
+static int negative_delay_once;
+static size_t   xrun_at;
+static unsigned eintr_pending, interrupted_writes, scripted_polls, polls;
+static int poll_result;
 static unsigned took_rate, took_channels, took_period, took_buffer;
 static int      took_format = -1, committed;
 static size_t   queued, written;
 static struct m_sw_params sw_taken;
-static unsigned char first_bytes[256];
+static unsigned char first_bytes[65 * 8 * sizeof(float)];
 static size_t   first_len;
 static unsigned chmap_reads;
 
@@ -103,15 +109,40 @@ void ealsa_mock_reset(ealsa_mock_caps_t *c)
 {
    if (c) caps = *c; else caps_default();
    fds = started = paused = prepares = xrun_pending = nonblock_open = 0;
-   frozen = 0; eintr_pending = 0; polls = 0;
+   start_errors_left = 0;
+   negative_delay_once = 0;
+   delay_error = 0; fail_prepare = 0; frozen = 0; eintr_pending = interrupted_writes = 0; scripted_polls = 0; polls = 0;
    took_rate = took_channels = took_period = took_buffer = 0;
    took_format = -1; committed = 0; queued = written = 0;
    first_len = 0; chmap_reads = 0;
    memset(&sw_taken, 0, sizeof(sw_taken));
 }
 void ealsa_mock_drain(size_t frames) { queued = frames >= queued ? 0 : queued - frames; }
-void ealsa_mock_inject_xrun(void) { xrun_pending = 1; }
+void ealsa_mock_inject_poll(int events_or_error, unsigned count)
+{
+   poll_result = events_or_error;
+   scripted_polls = count;
+}
+void ealsa_mock_inject_xruns(unsigned count, size_t after_frames)
+{
+   xrun_pending = count;
+   xrun_at = written + after_frames;
+}
+void ealsa_mock_negative_delay_once(void) { negative_delay_once = 1; }
+void ealsa_mock_delay_error(int err, unsigned count)
+{
+   delay_error = err;
+   delay_errors_left = count;
+}
+void ealsa_mock_start_error(int err, unsigned count)
+{
+   start_error = err;
+   start_errors_left = count;
+}
+
+void ealsa_mock_fail_next_prepare(void) { fail_prepare = 1; }
 void ealsa_mock_freeze(int on) { frozen = on; }
+void ealsa_mock_interrupt_writes(unsigned n) { interrupted_writes = n; }
 void ealsa_mock_inject_eintr(unsigned n) { eintr_pending = n; }
 unsigned ealsa_mock_polls(void) { return polls; }
 size_t   ealsa_mock_queued(void)   { return queued; }
@@ -138,12 +169,20 @@ size_t ealsa_mock_first_bytes(void *out, size_t len)
 }
 unsigned ealsa_mock_chmap_reads(void) { return chmap_reads; }
 
+int ealsa_mock_opened_nonblocking(void) { return nonblock_open; }
+
 int ealsa_mock_open(const char *path, int flags)
 {
    if (strstr(path, "controlC0") && caps.chmap_n && !caps.open_fails)
    {
       fds++;
       return M_CTL_FD;
+   }
+   if (!caps.open_fails && strstr(path, "pcmC0D3c")
+         && (flags & O_ACCMODE) == O_RDONLY && (flags & O_NONBLOCK))
+   {
+      fds++;
+      return M_CAPTURE_FD;
    }
    /* only card 0, device 0 exists */
    if (caps.open_fails || !strstr(path, "pcmC0D0p"))
@@ -295,14 +334,30 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          sw_taken = *(struct m_sw_params*)arg;
          return 0;
       case M_IOCTL_DELAY:
-         *(m_sframes_t*)arg = (m_sframes_t)queued;
+         if (delay_error && delay_errors_left)
+         {
+            delay_errors_left--;
+            errno = delay_error;
+            return -1;
+         }
+         *(m_sframes_t*)arg = negative_delay_once ? -1 : (m_sframes_t)queued;
+         negative_delay_once = 0;
          return 0;
       case M_IOCTL_PREPARE:
+         if (fail_prepare) { fail_prepare = 0; errno = EIO; return -1; }
          prepares++; started = 0; queued = 0;
          return 0;
       case M_IOCTL_START:
+         if (start_errors_left)
+         {
+            start_errors_left--;
+            errno = start_error;
+            return -1;
+         }
          if (!committed) { errno = EBADFD; return -1; }
          started = 1;
+         if (fd == M_CAPTURE_FD)
+            queued = 64;
          return 0;
       case M_IOCTL_DROP:
          started = 0; queued = 0;
@@ -311,22 +366,61 @@ int ealsa_mock_ioctl(int fd, unsigned long req, void *arg)
          if (!caps.can_pause) { errno = ENOSYS; return -1; }
          paused = *(int*)arg ? 1 : 0;
          return 0;
+      case _IOR('A', 0x51, struct m_xferi):
+      {
+         struct m_xferi *x = (struct m_xferi*)arg;
+         size_t i;
+         if (xrun_pending && fd == M_CAPTURE_FD)
+         {
+            xrun_pending--;
+            errno = EPIPE;
+            return -1;
+         }
+         if (fd != M_CAPTURE_FD || !started || x->frames > queued)
+         {
+            errno = EAGAIN;
+            return -1;
+         }
+         for (i = 0; i < x->frames; i++)
+            ((int16_t*)x->buf)[i] = (int16_t)(64 - queued + i);
+         queued -= x->frames;
+         x->result = x->frames;
+         return 0;
+      }
       case M_IOCTL_WRITEI_FRAMES:
       {
          struct m_xferi *x = (struct m_xferi*)arg;
          size_t room;
          if (!committed) { errno = EBADFD; return -1; }
-         if (xrun_pending) { xrun_pending = 0; errno = EPIPE; return -1; }
+         if (interrupted_writes)
+         {
+            interrupted_writes--;
+            errno = EINTR;
+            return -1;
+         }
+         if (xrun_pending && written == xrun_at)
+         {
+            xrun_pending--;
+            errno = EPIPE;
+            return -1;
+         }
          if (paused || frozen) { errno = EAGAIN; return -1; }
          room = queued >= took_buffer ? 0 : took_buffer - queued;
          if (!room)        { errno = EAGAIN; return -1; }
          if (x->frames < room)
             room = x->frames;
-         if (!first_len)
+         if (xrun_pending && room > xrun_at - written)
+            room = xrun_at - written;
+         if (caps.max_write_frames && room > caps.max_write_frames)
+            room = caps.max_write_frames;
+         if (first_len < sizeof(first_bytes))
          {
             size_t fb = (took_format == M_FMT_FLOAT_LE ? 4 : 2) * took_channels;
-            first_len = room * fb < sizeof(first_bytes) ? room * fb : sizeof(first_bytes);
-            memcpy(first_bytes, x->buf, first_len);
+            size_t bytes = sizeof(first_bytes) - first_len;
+            if (room * fb < bytes)
+               bytes = room * fb;
+            memcpy(first_bytes + first_len, x->buf, bytes);
+            first_len += bytes;
          }
          queued    += room;
          written   += room;
@@ -352,6 +446,22 @@ int ealsa_mock_poll(void *fds_, unsigned n, int timeout)
       eintr_pending--;
       errno = EINTR;
       return -1;
+   }
+   if (scripted_polls)
+   {
+      scripted_polls--;
+      if (poll_result < 0)
+      {
+         errno = -poll_result;
+         return -1;
+      }
+      pfd->revents = (short)poll_result;
+      return 1;
+   }
+   if (pfd->fd == M_CAPTURE_FD)
+   {
+      pfd->revents = started && queued ? POLLIN : 0;
+      return pfd->revents ? 1 : 0;
    }
    if (!paused && !frozen && queued < took_buffer)
    {

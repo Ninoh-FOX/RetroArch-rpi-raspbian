@@ -44,8 +44,10 @@ bool d3d11_video_decode_init_adapter(void *adapter);
 
 /* Renderer import formats, frozen before publishing the backend. Main10
  * is offered only when @formats includes IMAGE_PIXFMT_P010. */
-/* D3D12 consumers can read shared decoder arrays directly. */
+/* Consumers that can read shared decoder arrays directly. */
 #define D3D11_VIDEO_DECODE_SHARED_DPB (1u << 31)
+/* Probe shader views before offering arrays to a D3D11 reader. */
+#define D3D11_VIDEO_DECODE_SHADER_DPB (1u << 29)
 /* Single-plane sample packing for Win32 external-memory consumers. */
 #define D3D11_VIDEO_DECODE_PACKED_YUV (1u << 30)
 bool d3d11_video_decode_init_formats(void *device, unsigned formats);
@@ -54,6 +56,12 @@ bool d3d11_video_decode_init_adapter_formats(void *adapter, unsigned formats);
 /* Withdraws it and frees what closed decoders left. Every decoder must
  * be closed by then. */
 void d3d11_video_decode_deinit(void);
+/* Withdraw codec offers while retaining the adapter capability snapshot. */
+void d3d11_video_decode_disable(void);
+/* Cold probe on the render adapter; NVDEC exports packed shared textures. */
+bool d3d11_video_decode_nvdec_available(void *adapter);
+bool d3d11_video_decode_select_nvdec(void);
+bool d3d11_video_decode_nvdec_luid(const uint8_t luid[8], bool enable);
 
 /* Main/NV12 and Main10/P010. Automatic selection requires the renderer
  * to offer the matching import format. The adapter must be initialized.
@@ -72,6 +80,7 @@ bool d3d11_video_decode_vp9_open(const rvp9_hdr *header,
 void d3d11_video_decode_vp9_close(rvp9_hw_ops_t *ops);
 
 /* Packed GPU exports for VP9/AV1, optionally replacing H.264. */
+bool d3d11_video_decode_init_packed_adapter_all(void *adapter, unsigned formats);
 bool d3d11_video_decode_init_packed_adapter(void *adapter, unsigned formats,
       bool h264);
 

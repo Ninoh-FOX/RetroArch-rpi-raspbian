@@ -31,6 +31,7 @@
 #endif
 
 #include <retro_common_api.h>
+#include <boolean.h>
 
 #include "query.h"
 #include "rmsgpack_dom.h"
@@ -96,6 +97,12 @@ libretrodb_scan_t *libretrodb_scan_begin(libretrodb_t *db,
 int libretrodb_scan_step(libretrodb_scan_t *scan, unsigned max_records,
       libretrodb_scan2_cb cb, void *ctx);
 
+/* Once a walk has run to its end: whether it read exactly as many
+ * records as the database's metadata counts, which a damaged file can
+ * miss either way.  A legacy file counts none, so a walk that reads
+ * any record from one is not complete. */
+bool libretrodb_scan_complete(const libretrodb_scan_t *scan);
+
 void libretrodb_scan_end(libretrodb_scan_t *scan);
 
 int libretrodb_read_at(libretrodb_t *db, uint64_t offset,
@@ -152,6 +159,37 @@ void libretrodb_query_free(void *q);
 
 int libretrodb_cursor_read_item(libretrodb_cursor_t *cursor,
       struct rmsgpack_dom_value *out);
+
+/* The next record's string @field, as a malloc()ed copy in *@out, or
+ * NULL when the record has none (or only an empty one): what reading
+ * the record with libretrodb_cursor_read_item() and strdup()ing the
+ * field would give, but with no query the record's other values are
+ * stepped over unread rather than built and freed. 0 when a record
+ * was read, EOF at the end, -1 on a read error (*@out NULL); with a
+ * query, LIBRETRODB_CURSOR_YIELD as libretrodb_cursor_read_item(). */
+int libretrodb_cursor_read_string_field(libretrodb_cursor_t *cursor,
+      const char *field, char **out);
+
+/* Same operation with a known field length, excluding the terminator. */
+int libretrodb_cursor_read_string_field_len(libretrodb_cursor_t *cursor,
+      const char *field, size_t field_len, char **out);
+
+/* Unfiltered cursors only. See rmsgpack_string_pool_free() for ownership. */
+struct rmsgpack_string_pool;
+int libretrodb_cursor_read_string_field_pool(libretrodb_cursor_t *cursor,
+      const char *field, size_t field_len, char **out,
+      struct rmsgpack_string_pool **pool);
+
+/* What libretrodb_cursor_read_item() returns, with no record read,
+ * when the budget set below ran out while a query passed over records
+ * that do not match: call it again to go on from the next one. */
+#define LIBRETRODB_CURSOR_YIELD 1
+
+/* @budget_cb, if not NULL, is consulted after each record a query
+ * passes over; once it returns false, the read returns
+ * LIBRETRODB_CURSOR_YIELD. A read with no query is one record anyway. */
+void libretrodb_cursor_set_budget(libretrodb_cursor_t *cursor,
+      bool (*budget_cb)(void *userdata), void *userdata);
 
 RETRO_END_DECLS
 

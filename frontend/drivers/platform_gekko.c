@@ -40,7 +40,7 @@
 #include <compat/strl.h>
 #include <file/file_path.h>
 #ifndef IS_SALAMANDER
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #endif
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
@@ -511,7 +511,7 @@ static enum frontend_architecture frontend_gekko_get_arch(void)
 static int frontend_gekko_parse_drive_list(void *data, bool load_content)
 {
 #ifndef IS_SALAMANDER
-   file_list_t *list            = (file_list_t*)data;
+   menu_rows_t *list            = (menu_rows_t*)data;
    enum msg_hash_enums enum_idx = load_content
       ? MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR
       : MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -538,6 +538,17 @@ static void frontend_gekko_shutdown(bool unused)
    exit(0);
 #endif
 }
+
+#ifndef HAVE_DYNAMIC
+static const char *frontend_gekko_core_name(bool salamander)
+{
+#ifdef HW_RVL
+   return salamander ? "boot.dol" : "dol";
+#else
+   return salamander ? NULL : "dol";
+#endif
+}
+#endif
 
 frontend_ctx_driver_t frontend_ctx_gx = {
    frontend_gekko_get_env,          /* get_env */
@@ -574,5 +585,10 @@ frontend_ctx_driver_t frontend_ctx_gx = {
    NULL,                            /* set_gamemode */
    NULL,                            /* get_display_type */
    "gx",                            /* ident */
-   NULL                             /* get_video_driver */
+   NULL,                             /* get_video_driver */
+   NULL, /* root_in_drive_list */
+   NULL, /* set_power_plan */
+#ifndef HAVE_DYNAMIC
+   frontend_gekko_core_name
+#endif
 };

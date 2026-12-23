@@ -66,6 +66,7 @@
 #include "ui_win32.h"
 
 #include "../../core_info.h"
+#include "../../gfx/video_driver.h"
 #include "../../tasks/task_content.h"
 #include "../../input/input_keymaps.h"
 #include <shellapi.h>
@@ -131,34 +132,16 @@ static void ui_application_win32_dispatch(MSG *msg)
    }
 }
 
-/* Raw input is Windows XP's: a build for anything older has no driver
- * for it and, with the SDKs of that time, no WM_INPUT either, so what
- * names it below is compiled only where the driver is. */
-#if defined(HAVE_WINRAWINPUT) && !defined(_XBOX) && _WIN32_WINNT >= 0x0501 && !defined(__WINRT__)
-extern bool winraw_poll_owns_thread(void);
-#define WIN32_RAW_INPUT_PUMP
-#endif
-
+/* Every message, raw input included. On the thread whose raw input the
+ * poll reads, a report met here goes to winraw_callback(), which takes
+ * it and reads whatever is behind it in bulk. Leaving the reports out
+ * with message ranges, as Microsoft's buffered-read sample does, had
+ * Windows show the window as not responding within seconds of a key
+ * held in another application, with video not threaded and the main
+ * window pumped here. */
 static bool ui_application_win32_next_message(void)
 {
    MSG msg;
-#ifdef WIN32_RAW_INPUT_PUMP
-   if (winraw_poll_owns_thread())
-   {
-      bool any = false;
-      if (PeekMessage(&msg, 0, 0, WM_INPUT - 1, PM_REMOVE))
-      {
-         ui_application_win32_dispatch(&msg);
-         any = true;
-      }
-      if (PeekMessage(&msg, 0, WM_INPUT + 1, 0xFFFFFFFF, PM_REMOVE))
-      {
-         ui_application_win32_dispatch(&msg);
-         any = true;
-      }
-      return any;
-   }
-#endif
    if (!PeekMessage(&msg, 0, 0, 0, PM_REMOVE))
       return false;
    ui_application_win32_dispatch(&msg);
@@ -208,7 +191,7 @@ static void ui_window_win32_set_visible(void *data,
    ShowWindow(window->hwnd, set_visible ? SW_SHOWNORMAL : SW_HIDE);
 }
 
-static void ui_window_win32_set_title(void *data, char *buf)
+static void ui_window_win32_set_title(void *data, const char *buf)
 {
    /* SetWindowText sends WM_SETTEXT, and a send does not return until the
     * window's own thread takes it off its queue. The title is updated from
@@ -224,15 +207,25 @@ static void ui_window_win32_set_title(void *data, char *buf)
    ui_window_win32_t *window = (ui_window_win32_t*)data;
    DWORD_PTR         result  = 0;
 #ifdef LEGACY_WIN32
-   char         *title_local = utf8_to_local_string_alloc(buf);
+   char title_buf[VIDEO_WINDOW_TITLE_LEN];
+   char *title_local = utf8_to_local_string_buf_or_alloc(buf, title_buf, sizeof(title_buf));
    SendMessageTimeoutA(window->hwnd, WM_SETTEXT, 0, (LPARAM)title_local,
          SMTO_ABORTIFHUNG | SMTO_NORMAL, 100, &result);
+   if (title_local != title_buf)
+      free(title_local);
 #else
-   wchar_t      *title_local = utf8_to_utf16_string_alloc(buf);
+   /* Converted in place: the title fits VIDEO_WINDOW_TITLE_LEN bytes,
+    * so as many UTF-16 units. ANSI where the system has no UTF-8 code
+    * page. */
+   wchar_t       title_local[VIDEO_WINDOW_TITLE_LEN];
+   if (     !MultiByteToWideChar(CP_UTF8, 0, buf, -1, title_local,
+               VIDEO_WINDOW_TITLE_LEN)
+         && !MultiByteToWideChar(CP_ACP, 0, buf, -1, title_local,
+               VIDEO_WINDOW_TITLE_LEN))
+      return;
    SendMessageTimeoutW(window->hwnd, WM_SETTEXT, 0, (LPARAM)title_local,
          SMTO_ABORTIFHUNG | SMTO_NORMAL, 100, &result);
 #endif
-   free(title_local);
 }
 
 void ui_window_win32_set_droppable(void *data, bool droppable)
@@ -247,7 +240,7 @@ void ui_window_win32_set_droppable(void *data, bool droppable)
 static bool ui_window_win32_focused(void *data)
 {
    ui_window_win32_t *window = (ui_window_win32_t*)data;
-   return (GetForegroundWindow() == window->hwnd);
+   return (win32_foreground_window() == window->hwnd);
 }
 
 static ui_window_t ui_window_win32 = {
@@ -418,8 +411,7 @@ static void ui_browser_window_win32_thread(void *userdata)
 
    data->result = ret;
 
-   /* Notify the main window.  LPARAM carries the heap pointer;
-    * the main-thread handler is responsible for freeing it.     */
+   /* Notify the main window. Its handler takes the heap pointer. */
    PostMessage(data->owner, ret
          ? WM_BROWSER_OPEN_RESULT
          : WM_BROWSER_CANCELLED,
@@ -473,8 +465,7 @@ static bool ui_browser_window_win32_core(
       return false;
    }
 
-   /* Detach — the thread frees nothing; the main-thread WM_USER
-    * handler owns *td and will free it after processing.          */
+   /* Detach: the result message hands off ownership of *td. */
    sthread_detach(thread);
 
    /* Return false here: the caller must NOT act on state->path yet.
@@ -604,6 +595,11 @@ static INT_PTR_COMPAT CALLBACK pick_core_proc(
                         (LPARAM)core_info[i].display_name);
                /* Select the first item in the list */
                SendMessage(hwndList, LB_SETCURSEL, 0, 0);
+               if (task_content_session_load_pending())
+               {
+                  EndDialog(hDlg, IDCANCEL);
+                  return TRUE;
+               }
                path_set(RARCH_PATH_CORE, core_info[0].path);
                SetFocus(hwndList);
             }
@@ -614,8 +610,11 @@ static INT_PTR_COMPAT CALLBACK pick_core_proc(
          switch (LOWORD(wParam))
          {
             case IDOK:
+               EndDialog(hDlg, task_content_session_load_pending()
+                     ? IDCANCEL : IDOK);
+               break;
             case IDCANCEL:
-               EndDialog(hDlg, LOWORD(wParam));
+               EndDialog(hDlg, IDCANCEL);
                break;
             case ID_CORELISTBOX:
                switch (HIWORD(wParam))
@@ -634,6 +633,11 @@ static INT_PTR_COMPAT CALLBACK pick_core_proc(
                               &list_size);
                         if (lbItem < 0 || (size_t)lbItem >= list_size)
                            break;
+                        if (task_content_session_load_pending())
+                        {
+                           EndDialog(hDlg, IDCANCEL);
+                           return TRUE;
+                        }
                         path_set(RARCH_PATH_CORE, core_info[lbItem].path);
                      }
                      break;
@@ -644,10 +648,17 @@ static INT_PTR_COMPAT CALLBACK pick_core_proc(
    return FALSE;
 }
 
-bool win32_load_content_from_gui(const char *szFilename)
+static bool win32_load_content_with_slot(const char *szFilename)
 {
    /* poll list of current cores */
    core_info_list_t *core_info_list = NULL;
+
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (task_content_warning_waits(szFilename))
+      return false;
+#endif
+   if (task_content_session_load_pending())
+      return false;
 
    core_info_get_list(&core_info_list);
 
@@ -713,9 +724,9 @@ bool win32_load_content_from_gui(const char *szFilename)
             if (needs_cursor)
                video_st->poke->show_mouse(video_st->data, true);
 
-            /* Pick one core that could be compatible. */
-            if (win32_resources_pick_core_dialog(
-                     main_window.hwnd, pick_core_proc) == IDOK)
+            if (     win32_resources_pick_core_dialog(
+                        main_window.hwnd, pick_core_proc) == IDOK
+                  && !task_content_session_load_pending())
             {
                task_push_load_content_with_current_core_from_companion_ui(
                      NULL, &content_info, CORE_TYPE_PLAIN, NULL, NULL);
@@ -732,9 +743,67 @@ bool win32_load_content_from_gui(const char *szFilename)
    return false;
 }
 
+bool win32_load_content_from_gui(const char *szFilename)
+{
+#ifdef HAVE_THREADS
+   bool loaded;
+
+   if (!task_content_win32_load_begin())
+      return false;
+   /* Pick Core reads and updates the staged paths inside its modal loop. */
+   loaded = win32_load_content_with_slot(szFilename);
+   task_content_win32_load_end();
+   return loaded;
+#else
+   return win32_load_content_with_slot(szFilename);
+#endif
+}
+
+void win32_load_core_from_gui(const char *core_path)
+{
+   content_ctx_info_t content_info = {0};
+#ifdef HAVE_THREADS
+   if (!task_content_win32_load_begin())
+      return;
+#endif
+#ifdef HAVE_CORE_LOAD_CHECK
+   if (!task_content_warning_waits(core_path))
+#endif
+   {
+      if (task_push_load_new_core(core_path, NULL, &content_info,
+               CORE_TYPE_PLAIN, NULL, NULL))
+      {
+#ifdef HAVE_MENU
+         /* Core-dependent entries must reflect the new selection. */
+         struct menu_state *menu_st = menu_state_get_ptr();
+         menu_st->flags            |= MENU_ST_FLAG_ENTRIES_NEED_REFRESH
+                                   | MENU_ST_FLAG_PREVENT_POPULATE;
+#endif
+      }
+#ifdef HAVE_CORE_LOAD_CHECK
+      else
+         task_content_park_core_load(core_path);
+#endif
+   }
+#ifdef HAVE_THREADS
+   task_content_win32_load_end();
+#endif
+}
+
+#ifdef HAVE_MENU
+static struct menu_file_drop *win32_menu_drop_new(HDROP handle, const POINT *position)
+{
+   POINT point;
+   if (position)
+      return menu_driver_drop_files_new(position->x, position->y);
+   if (DragQueryPoint(handle, &point))
+      return menu_driver_drop_files_new(point.x, point.y);
+   return menu_driver_drop_files_new(-1, -1);
+}
+#endif
 /* Windows 9x hands over ANSI paths, and DragQueryFileA has been in
  * shell32 since Windows 95. */
-static bool win32_drag_query_file_ansi(HWND hwnd, WPARAM wparam)
+static bool win32_drag_query_file_ansi(HWND hwnd, WPARAM wparam, const POINT *position)
 {
    UINT count = DragQueryFileA((HDROP)wparam, 0xFFFFFFFF, NULL, 0);
    if (count)
@@ -742,23 +811,21 @@ static bool win32_drag_query_file_ansi(HWND hwnd, WPARAM wparam)
       char szFilename[1024];
 #ifdef HAVE_MENU
       UINT i;
-      char utf8[1024];
-      union string_list_elem_attr attr;
-      struct string_list *files = string_list_new();
-      attr.i                    = 0;
+      struct menu_file_drop *files = win32_menu_drop_new((HDROP)wparam, position);
 
       for (i = 0; files && i < count; i++)
       {
          szFilename[0] = '\0';
          DragQueryFileA((HDROP)wparam, i, szFilename, sizeof(szFilename));
-         if (     local_to_utf8_string(szFilename, utf8, sizeof(utf8))
-               && !string_list_append(files, utf8, attr))
+         if (     local_to_utf8_string(szFilename, szFilename,
+                  sizeof(szFilename))
+               && !menu_driver_drop_add_path(files, szFilename))
          {
-            string_list_free(files);
+            menu_driver_drop_discard(files);
             files = NULL;
          }
       }
-      if (files && menu_driver_drop(files))
+      if (files && menu_driver_drop_files(files))
          return true;
 #endif
       szFilename[0]    = '\0';
@@ -769,12 +836,12 @@ static bool win32_drag_query_file_ansi(HWND hwnd, WPARAM wparam)
 }
 
 #ifdef LEGACY_WIN32
-bool win32_drag_query_file(HWND hwnd, WPARAM wparam)
+bool win32_drag_query_file(HWND hwnd, WPARAM wparam, const POINT *position)
 {
-   return win32_drag_query_file_ansi(hwnd, wparam);
+   return win32_drag_query_file_ansi(hwnd, wparam, position);
 }
 #else
-bool win32_drag_query_file(HWND hwnd, WPARAM wparam)
+bool win32_drag_query_file(HWND hwnd, WPARAM wparam, const POINT *position)
 {
    typedef UINT (WINAPI *DragQueryFileW_t)(HDROP, UINT, LPWSTR, UINT);
    static DragQueryFileW_t query_w = NULL;
@@ -794,44 +861,44 @@ bool win32_drag_query_file(HWND hwnd, WPARAM wparam)
    if (query_w)
       count = query_w((HDROP)wparam, 0xFFFFFFFF, NULL, 0);
    if (!count)
-      return win32_drag_query_file_ansi(hwnd, wparam);
+      return win32_drag_query_file_ansi(hwnd, wparam, position);
 
    {
       wchar_t wszFilename[4096];
+      char name_buf[256];
       bool ret        = false;
       char *szFilename = NULL;
 #ifdef HAVE_MENU
       UINT i;
-      union string_list_elem_attr attr;
-      struct string_list *files = string_list_new();
-      attr.i                    = 0;
+      struct menu_file_drop *files = win32_menu_drop_new((HDROP)wparam, position);
 
       for (i = 0; files && i < count; i++)
       {
          wszFilename[0] = L'\0';
          query_w((HDROP)wparam, i, wszFilename,
                sizeof(wszFilename) / sizeof(wszFilename[0]));
-         if ((szFilename = utf16_to_utf8_string_alloc(wszFilename)))
+         if ((szFilename = utf16_to_utf8_string_buf_or_alloc(wszFilename, name_buf, sizeof(name_buf))))
          {
-            bool appended = string_list_append(files, szFilename, attr);
-            free(szFilename);
+            bool appended = menu_driver_drop_add_path(files, szFilename);
+            if (szFilename != name_buf)
+               free(szFilename);
             if (!appended)
             {
-               string_list_free(files);
+               menu_driver_drop_discard(files);
                files = NULL;
             }
          }
       }
-      if (files && menu_driver_drop(files))
+      if (files && menu_driver_drop_files(files))
          return true;
 #endif
       wszFilename[0]   = L'\0';
 
       query_w((HDROP)wparam, 0, wszFilename,
             sizeof(wszFilename) / sizeof(wszFilename[0]));
-      szFilename = utf16_to_utf8_string_alloc(wszFilename);
+      szFilename = utf16_to_utf8_string_buf_or_alloc(wszFilename, name_buf, sizeof(name_buf));
       ret        = win32_load_content_from_gui(szFilename);
-      if (szFilename)
+      if (szFilename != name_buf)
          free(szFilename);
       if (ret)
          return true;
@@ -979,74 +1046,24 @@ LRESULT win32_menu_loop(HWND owner, WPARAM wparam)
    {
       case ID_M_LOAD_CORE:
          {
-#ifndef HAVE_THREADS
-            content_ctx_info_t content_info;
-#endif
             char win32_file[PATH_MAX_LENGTH] = {0};
             settings_t *settings    = config_get_ptr();
-            char    *title_cp       = NULL;
             const char *extensions  = "Libretro core (.dll)\0*.dll\0All Files\0*.*\0\0";
             const char *title       = msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CORE_LIST);
             const char *initial_dir = settings->paths.directory_libretro;
-
-            wchar_t *title_wide     = utf8_to_utf16_string_alloc(title);
-
-            if (title_wide)
-               title_cp             = utf16_to_utf8_string_alloc(title_wide);
 
 #ifdef HAVE_THREADS
             /* Fire-and-forget: the dialog runs on a worker thread.
              * The actual core-load happens in WM_BROWSER_OPEN_RESULT. */
             win32_browser(owner, win32_file, sizeof(win32_file),
-                     extensions, title_cp, initial_dir,
+                     extensions, title, initial_dir,
                      WIN32_BROWSER_MODE_LOAD_CORE);
-
-            if (title_wide)
-               free(title_wide);
-            if (title_cp)
-               free(title_cp);
 #else
-            /* Convert UTF8 to UTF16, then back to the
-             * local code page.
-             * This is needed for proper multi-byte
-             * string display until Unicode is
-             * fully supported.
-             */
             if (!win32_browser(owner, win32_file, sizeof(win32_file),
-                     extensions, title_cp, initial_dir))
-            {
-               if (title_wide)
-                  free(title_wide);
-               if (title_cp)
-                  free(title_cp);
+                     extensions, title, initial_dir))
                break;
-            }
 
-            if (title_wide)
-               free(title_wide);
-            if (title_cp)
-               free(title_cp);
-            content_info.argc        = 0;
-            content_info.argv        = NULL;
-            content_info.args        = NULL;
-            content_info.environ_get = NULL;
-            if (task_push_load_new_core(
-                     win32_file, NULL,
-                     &content_info,
-                     CORE_TYPE_PLAIN,
-                     NULL, NULL))
-            {
-#ifdef HAVE_MENU
-               /* Force the main menu to rebuild so that entries which
-                * depend on a loaded core (Start Core for contentless
-                * cores, Unload Core, etc.) appear on the fly instead
-                * of only after the next user-driven menu interaction. */
-               struct menu_state *menu_st = menu_state_get_ptr();
-               menu_st->flags            |=
-                     MENU_ST_FLAG_ENTRIES_NEED_REFRESH
-                   | MENU_ST_FLAG_PREVENT_POPULATE;
-#endif
-            }
+            win32_load_core_from_gui(win32_file);
 #endif
          }
          break;
@@ -1054,16 +1071,11 @@ LRESULT win32_menu_loop(HWND owner, WPARAM wparam)
          {
             char win32_file[PATH_MAX_LENGTH] = {0};
             char win32_root[4]      = {0};
-            char *title_cp          = NULL;
-            wchar_t *title_wide     = NULL;
             const char *extensions  = "All Files (*.*)\0*.*\0\0";
             const char *title       = msg_hash_to_str(
                   MENU_ENUM_LABEL_VALUE_LOAD_CONTENT_LIST);
             settings_t *settings    = config_get_ptr();
             const char *initial_dir = settings->paths.directory_menu_content;
-#ifndef HAVE_THREADS
-            bool browser            = true;
-#endif
 
             /* If the user hasn't configured a content directory, deliberately
              * open the dialog at the system drive's root rather than leaving
@@ -1100,38 +1112,15 @@ LRESULT win32_menu_loop(HWND owner, WPARAM wparam)
                break;
             }
 
-            /* Convert UTF8 to UTF16, then back to the
-             * local code page.
-             * This is needed for proper multi-byte
-             * string display until Unicode is
-             * fully supported.
-             */
-            title_wide = utf8_to_utf16_string_alloc(title);
-
-            if (title_wide)
-               title_cp = utf16_to_utf8_string_alloc(title_wide);
-
 #ifdef HAVE_THREADS
             /* Fire-and-forget: the dialog runs on a worker thread.
              * The actual content-load happens in WM_BROWSER_OPEN_RESULT. */
             win32_browser(owner, win32_file, sizeof(win32_file),
-                  extensions, title_cp, initial_dir,
+                  extensions, title, initial_dir,
                   WIN32_BROWSER_MODE_LOAD_CONTENT);
-
-            if (title_wide)
-               free(title_wide);
-            if (title_cp)
-               free(title_cp);
 #else
-            browser = win32_browser(owner, win32_file, sizeof(win32_file),
-                  extensions, title_cp, initial_dir);
-
-            if (title_wide)
-               free(title_wide);
-            if (title_cp)
-               free(title_cp);
-
-            if (browser)
+            if (win32_browser(owner, win32_file, sizeof(win32_file),
+                     extensions, title, initial_dir))
                win32_load_content_from_gui(win32_file);
 #endif
          }
@@ -1193,7 +1182,7 @@ LRESULT win32_menu_loop(HWND owner, WPARAM wparam)
       default:
          if (mode >= ID_M_WINDOW_SCALE_1X && mode <= ID_M_WINDOW_SCALE_10X)
          {
-            unsigned idx = (mode - (ID_M_WINDOW_SCALE_1X-1));
+            unsigned idx = (unsigned)(mode - (ID_M_WINDOW_SCALE_1X-1));
             retroarch_ctl(RARCH_CTL_SET_WINDOWED_SCALE, &idx);
             command_event(CMD_EVENT_RESIZE_WINDOWED_SCALE, NULL);
          }
@@ -1207,7 +1196,7 @@ LRESULT win32_menu_loop(HWND owner, WPARAM wparam)
          else if (mode >= (ID_M_STATE_INDEX_AUTO+1)
                && mode <= (ID_M_STATE_INDEX_AUTO+10))
          {
-            signed           idx = (mode - (ID_M_STATE_INDEX_AUTO+1));
+            signed           idx = (signed)(mode - (ID_M_STATE_INDEX_AUTO+1));
             settings_t *settings = config_get_ptr();
             configuration_set_int(
                   settings, settings->ints.state_slot, idx);
@@ -1303,29 +1292,17 @@ static unsigned int menu_id_to_meta_key(unsigned int menu_id)
    return 0;
 }
 
-/* Given a short key (meta key), get its name as a string.
- * For named keys the return value points into the global
- * input_config_key_map table.  For single printable-ASCII
- * characters the name is written into the caller-supplied
- * buffer (buf, buf_size) and the return value points there.
- * Returns NULL when no name can be determined. */
+/* Use the configuration name, falling back to a printable ASCII
+ * character in the caller's buffer for keys with no name. */
 static const char *win32_meta_key_to_name(unsigned int meta_key,
       char *buf, size_t buf_size)
 {
-   int i = 0;
-   const struct retro_keybind* key = input_config_bind(0, meta_key);
-   int key_code                    = RETRO_KEYBIND_KEY(key);
+   const struct retro_keybind *key = input_config_bind(0, meta_key);
+   enum retro_key key_code         = RETRO_KEYBIND_KEY(key);
+   const char *name                = input_keymaps_get_key_name(key_code);
 
-   for (;;)
-   {
-      const struct input_key_map* entry = &input_config_key_map[i];
-      if (!entry->str)
-         break;
-      if (entry->key == (enum retro_key)key_code)
-         return entry->str;
-      i++;
-   }
-
+   if (*name)
+      return name;
    if (key_code >= 32 && key_code < 127 && buf_size >= 2)
    {
       buf[0] = (char)key_code;
@@ -1373,37 +1350,19 @@ void win32_localize_menu(HMENU menu)
       label_enum = menu_id_to_label_enum(menu_item_info.wID);
       if (label_enum != MSG_UNKNOWN)
       {
-         size_t final_len;
-         size_t key_name_len;
+         size_t key_name_len = 0;
 #ifndef LEGACY_WIN32
-         wchar_t* new_label_unicode = NULL;
+         wchar_t native_buf[256], *native;
 #else
-         char* new_label_ansi       = NULL;
+         char native_buf[256], *native;
 #endif
-         const char* new_label      = msg_hash_to_str(label_enum);
-         unsigned int meta_key      = menu_id_to_meta_key(menu_item_info.wID);
-         const char* new_label2     = new_label;
-         const char* meta_key_name  = NULL;
-         char* new_label_text       = NULL;
-         char key_name_buf[2]       = {0};
-         /* Buffer for labels that need "..." appended (Load Core, Load
-          * Content); long enough for any plausible translation + dots. */
-         char ellipsis_buf[128];
-
-         /* Dialog-opening entries get a trailing ellipsis per Windows
-          * UI convention. Do it here rather than at menu-creation time
-          * so it survives language changes (this function is re-run
-          * whenever the menubar is rebuilt). */
-         if (  label_enum == MENU_ENUM_LABEL_VALUE_CORE_LIST
-            || label_enum == MENU_ENUM_LABEL_VALUE_LOAD_CONTENT_LIST)
-         {
-            size_t _len = strlcpy(ellipsis_buf, new_label,
-                  sizeof(ellipsis_buf));
-            strlcpy_lit(ellipsis_buf + _len, "...",
-                  sizeof(ellipsis_buf) - _len);
-            new_label  = ellipsis_buf;
-            new_label2 = ellipsis_buf;
-         }
+         const char *label = msg_hash_to_str(label_enum);
+         unsigned int meta_key = menu_id_to_meta_key(menu_item_info.wID);
+         const char *meta_key_name = NULL;
+         char key_name_buf[2] = {0};
+         char text_buf[256], *text = NULL;
+         size_t dots = (label_enum == MENU_ENUM_LABEL_VALUE_CORE_LIST
+                     || label_enum == MENU_ENUM_LABEL_VALUE_LOAD_CONTENT_LIST) ? 3 : 0;
 
          /* specific replacements:
             Load Content = "Ctrl+O"
@@ -1427,45 +1386,52 @@ void win32_localize_menu(HMENU menu)
             key_name_len  = meta_key_name ? strlen(meta_key_name) : 0;
          }
 
-         /* Append localized name, tab character, and Shortcut Key */
-         if (meta_key_name && string_is_not_equal(meta_key_name, "nul"))
+         if (!meta_key_name || string_is_equal(meta_key_name, "nul"))
+            key_name_len = 0;
+         if (dots || key_name_len)
          {
-            size_t label_len = strlen(new_label);
-            size_t buf_size  = label_len + key_name_len + 2;
-            new_label_text   = (char*)malloc(buf_size);
-
-            if (new_label_text)
+            size_t pos = strlen(label);
+            size_t bytes = pos + dots + (key_name_len ? key_name_len + 1 : 0) + 1;
+            text = bytes <= sizeof(text_buf) ? text_buf : (char*)malloc(bytes);
+            if (text)
             {
-               size_t copy_len;
-               new_label2              = new_label_text;
-               copy_len                = strlcpy(new_label_text, new_label,
-                     buf_size);
-               new_label_text[  copy_len] = '\t';
-               new_label_text[++copy_len] = '\0';
-               strlcpy(new_label_text + copy_len, meta_key_name, buf_size - copy_len);
-               /* Make first character of shortcut name uppercase */
-               new_label_text[label_len + 1] = toupper(new_label_text[label_len + 1]);
+               memcpy(text, label, pos);
+               if (dots)
+               {
+                  memcpy(text + pos, "...", dots);
+                  pos += dots;
+               }
+               if (key_name_len)
+               {
+                  text[pos++] = '\t';
+                  memcpy(text + pos, meta_key_name, key_name_len);
+                  text[pos] = (char)toupper((unsigned char)text[pos]);
+                  pos += key_name_len;
+               }
+               text[pos] = '\0';
+               label = text;
             }
          }
-
 #ifndef LEGACY_WIN32
-         /* Convert string from UTF-8, then assign menu text */
-         new_label_unicode         = utf8_to_utf16_string_alloc(new_label2);
-         final_len                 = wcslen(new_label_unicode);
-         menu_item_info.cch        = final_len;
-         menu_item_info.dwTypeData = new_label_unicode;
-         SetMenuItemInfoW(menu, index, true, &menu_item_info);
-         free(new_label_unicode);
+         native = utf8_to_utf16_string_buf_or_alloc(label, native_buf, ARRAY_SIZE(native_buf));
 #else
-         new_label_ansi            = utf8_to_local_string_alloc(new_label2);
-         final_len                 = strlen(new_label_ansi);
-         menu_item_info.cch        = final_len;
-         menu_item_info.dwTypeData = new_label_ansi;
-         SetMenuItemInfoA(menu, index, true, &menu_item_info);
-         free(new_label_ansi);
+         native = utf8_to_local_string_buf_or_alloc(label, native_buf, sizeof(native_buf));
 #endif
-         if (new_label_text)
-            free(new_label_text);
+         if (native)
+         {
+            menu_item_info.dwTypeData = native;
+#ifndef LEGACY_WIN32
+            menu_item_info.cch = (UINT)wcslen(native);
+            SetMenuItemInfoW(menu, index, true, &menu_item_info);
+#else
+            menu_item_info.cch = (UINT)strlen(native);
+            SetMenuItemInfoA(menu, index, true, &menu_item_info);
+#endif
+            if (native != native_buf)
+               free(native);
+         }
+         if (text != text_buf)
+            free(text);
       }
       index++;
    }
@@ -1489,20 +1455,24 @@ static void win32_append_popup_utf8(HMENU parent, HMENU submenu,
       const char *label_utf8)
 {
 #ifndef LEGACY_WIN32
-   wchar_t *label_w = utf8_to_utf16_string_alloc(label_utf8);
+   wchar_t buf[256];
+   wchar_t *label_w = utf8_to_utf16_string_buf_or_alloc(label_utf8, buf, ARRAY_SIZE(buf));
    if (label_w)
    {
       AppendMenuW(parent, MF_POPUP, (UINT_PTR)submenu, label_w);
-      free(label_w);
+      if (label_w != buf)
+         free(label_w);
    }
    else
       AppendMenuA(parent, MF_POPUP, (UINT_PTR)submenu, label_utf8);
 #else
-   char *label_a = utf8_to_local_string_alloc(label_utf8);
+   char buf[256];
+   char *label_a = utf8_to_local_string_buf_or_alloc(label_utf8, buf, sizeof(buf));
    if (label_a)
    {
       AppendMenuA(parent, MF_POPUP, (UINT_PTR)submenu, label_a);
-      free(label_a);
+      if (label_a != buf)
+         free(label_a);
    }
    else
       AppendMenuA(parent, MF_POPUP, (UINT_PTR)submenu, label_utf8);
@@ -1766,12 +1736,15 @@ ui_companion_driver_t ui_companion_win32 = {
    NULL, /* iterate */
    ui_companion_win32_event_command,
    NULL,
+   NULL, /* notify_thumbnails */
+   NULL, /* notify_core_updater_list */
+   NULL, /* notify_core_options */
    NULL,
    NULL,
    NULL,
    NULL, /* log_msg */
    NULL, /* is_active */
-   NULL, /* get_app_icons */
+   NULL, /* has_app_icons */
    NULL, /* set_app_icon */
    NULL, /* get_app_icon_texture */
    &ui_browser_window_win32,

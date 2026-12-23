@@ -7,7 +7,7 @@
 
 struct record_mediacodec_encoder
 {
-   unsigned delay, outputs, pumps, releases, inputs, finish_calls;
+   unsigned delay, outputs, pumps, releases, inputs, finish_calls, waits;
    unsigned channels, frames;
    bool audio, format, eos, borrowed;
    uint8_t data;
@@ -19,6 +19,13 @@ struct record_mux_mediacodec
 };
 static unsigned fault;
 
+bool record_mediacodec_encoder_wait(
+      record_mediacodec_encoder_t *e, int64_t timeout_us)
+{
+   assert(!e->audio && timeout_us == 20000);
+   e->waits++;
+   return true;
+}
 int record_mediacodec_encoder_pump(
       record_mediacodec_encoder_t *e, record_mediacodec_packet_t *p)
 {
@@ -189,16 +196,18 @@ static void exercise(unsigned video_delay, unsigned audio_delay,
    fault = failure;
    if (channels)
    {
-      q = record_audio_queue_new(channels, 8, 256);
+      q = record_audio_queue_new(channels, 8, late_close ? 16 + 16 * channels : 256);
       assert(q);
       for (i = 0; i < 8 * channels; i++)
          pcm[i] = (int16_t)i;
       assert(record_audio_queue_push(q, pcm, 8, 100) == RECORD_AUDIO_OK);
-      assert(record_audio_queue_finish(q));
+      if (!late_close)
+         assert(record_audio_queue_finish(q));
    }
    w = record_mediacodec_worker_new(&video, channels ? &audio : NULL,
          q, &mux, channels, 48000);
    assert(w);
+   assert(record_mediacodec_worker_wait(w, 20000) && video.waits == 1);
    assert(!record_mediacodec_worker_finish(w, -1, 960));
    if (!late_close)
    {
@@ -211,6 +220,14 @@ static void exercise(unsigned video_delay, unsigned audio_delay,
       if (late_close && i == 16)
          assert(record_mediacodec_worker_finish(w, 33333, 960));
       result = record_mediacodec_worker_step(w);
+      if (late_close && channels && audio.inputs && audio.frames < 8)
+      {
+         /* A busy codec or partial submit must keep the original PCM
+          * pinned. Only the header fits until the full packet is acked. */
+         assert(record_audio_queue_push(q, pcm, 1, 108) == RECORD_AUDIO_BUSY);
+      }
+      if (late_close && channels && audio.frames == 8)
+         assert(record_audio_queue_finish(q));
       if (result == RECORD_MC_WORKER_END || result == RECORD_MC_WORKER_ERROR)
          break;
       assert(!record_mediacodec_worker_free(w));
@@ -220,6 +237,7 @@ static void exercise(unsigned video_delay, unsigned audio_delay,
    calls = mux.calls + video.pumps + audio.pumps;
    assert(record_mediacodec_worker_step(w) == result);
    assert(calls == mux.calls + video.pumps + audio.pumps);
+   assert(!record_mediacodec_worker_wait(w, 20000) && video.waits == 1);
    if (!failure)
    {
       assert(mux.finished && video.releases == 2 && video.finish_calls == 1);

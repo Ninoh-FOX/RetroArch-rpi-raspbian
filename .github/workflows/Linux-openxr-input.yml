@@ -178,11 +178,11 @@ jobs:
         shell: bash
         run: |
           set -eu
-          # The loader shares its runtime, active instance, recorder and
-          # messenger tables and property set between threads with no
-          # lock. Threads enumerate, create, reinitialize and log against
-          # a stand-in runtime while the main thread cycles instances and
-          # messengers; a race or a use-after-free in any of it fails.
+          # The loader shares its runtime and active instance between
+          # threads with no lock. Threads enumerate, create and
+          # reinitialize against a stand-in runtime while the main
+          # thread cycles instances and calls into the runtime; a race
+          # or a use-after-free in any of it fails.
           make clean
           make SANITIZER=thread check
           make clean
@@ -193,7 +193,7 @@ jobs:
     name: Desktop headset output with the in-tree loader
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: build-essential pkg-config libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxxf86vm-dev libxv-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev libvulkan-dev libdbus-1-dev zlib1g-dev
+      APT_PKGS: build-essential pkg-config libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libx11-dev libx11-xcb-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrender-dev libxss-dev libxtst-dev libxrandr-dev libxinerama-dev libxxf86vm-dev libxv-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev libvulkan-dev libdbus-1-dev dbus zlib1g-dev cmake ninja-build xvfb xauth openbox weston mesa-vulkan-drivers
     timeout-minutes: 30
 
     steps:
@@ -225,11 +225,73 @@ jobs:
       - name: Link with lld
         run: sh .github/workflows/scripts/use-lld.sh
 
+      - name: Build SDL3 from a pinned release
+        shell: bash
+        run: |
+          set -eu
+          # For the SDL3 contexts' native windows below; the runner image
+          # ships no libsdl3-dev. samples-gfx's recipe, with GL and
+          # Vulkan.
+          # Includes SDL's 25f4af8f fix for X11 reparenting BadWindow errors.
+          SDL3_VER=3.4.20
+          SDL3_BUILD=/tmp/sdl3-build-$SDL3_VER
+          curl -fsSL --retry 3 -o /tmp/sdl3.tar.gz \
+             "https://github.com/libsdl-org/SDL/releases/download/release-$SDL3_VER/SDL3-$SDL3_VER.tar.gz"
+          echo "f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f  /tmp/sdl3.tar.gz" \
+             | sha256sum -c -
+          tar -C /tmp -xzf /tmp/sdl3.tar.gz
+          if ! PKG_CONFIG_PATH=/opt/sdl3/lib/pkgconfig pkg-config --exact-version="$SDL3_VER" sdl3; then
+             cmake -S "/tmp/SDL3-$SDL3_VER" -B "$SDL3_BUILD" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF \
+                -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_X11=ON -DSDL_WAYLAND=ON \
+                -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_VULKAN=ON \
+                -DCMAKE_INSTALL_PREFIX=/opt/sdl3 -DCMAKE_INSTALL_LIBDIR=lib \
+                > /tmp/sdl3-cmake.log
+             ninja -C "$SDL3_BUILD" > /tmp/sdl3-build.log
+             sudo ninja -C "$SDL3_BUILD" install > /tmp/sdl3-install.log
+          fi
+          # video_screens_test checks sizes strictly only on SDL 3.4+.
+          PKG_CONFIG_PATH=/opt/sdl3/lib/pkgconfig pkg-config --atleast-version=3.4.0 sdl3 \
+             || { echo "::error::SDL3 below 3.4: video_screens_test would loosen its size checks"; exit 1; }
+          echo "PKG_CONFIG_PATH=/opt/sdl3/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/opt/sdl3/lib" >> "$GITHUB_ENV"
+          echo "SDL3_SOURCE=/tmp/SDL3-$SDL3_VER" >> "$GITHUB_ENV"
+
+      - name: SDL X11 reparenting regression
+        run: |
+          set -eu
+          xvfb-run -a python3 samples/settings/video_screens/sdl_x11_reparent.py \
+            "$SDL3_SOURCE/src/video/x11/SDL_x11events.c"
+
+      - name: SDL3 audio lend (SDL 3.4, disk device)
+        shell: bash
+        working-directory: samples/audio/sdl3_lend
+        run: |
+          set -eu
+          # The SDL3 audio driver lends the frontend a ring of its own
+          # and hands each span to the stream by reference, through
+          # SDL_PutAudioStreamDataNoCopy - SDL 3.4, which the step
+          # above builds; samples-gfx's SDL3 jobs pin 3.2, where the
+          # driver keeps the copy and the test has nothing to run. Unbound
+          # streams read back by hand, then the real driver on SDL's
+          # disk device, its played file compared with what was lent.
+          make clean all SANITIZER=address,undefined
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+             LSAN_OPTIONS=suppressions=../../gfx/display_servers_sdl3_live/lsan.supp \
+             timeout 120 ./sdl3_lend_test
+          make clean all SANITIZER=thread
+          # Under a session bus, as SDL finds one on most desktops
+          dbus-run-session -- env \
+             TSAN_OPTIONS=halt_on_error=1:suppressions=$PWD/tsan.supp \
+             timeout 120 ./sdl3_lend_test
+          make clean
+          echo "[pass] sdl3_lend_test"
+
       - name: Build RetroArch with OpenXR
         shell: bash
         run: |
           set -eu
-          # OpenXR is opt-in; the vendored Khronos loader is built into
+          # OpenXR is opt-in; the loader in deps/openxr is built into
           # the tree, so nothing has to be installed. Qt has to go: the
           # menu harness below replaces main(), which lives in ui_qt.o
           # with Qt enabled.
@@ -237,6 +299,7 @@ jobs:
           ./configure --disable-qt --enable-openxr --enable-video_windows
           grep -q '^HAVE_OPENXR = 1' config.mk
           grep -q '^HAVE_VIDEO_WINDOWS = 1' config.mk
+          grep -q '^HAVE_SDL3 = 1' config.mk
           make -j$(nproc)
           # Vulkan's headset host and the desktop GL drivers', side by
           # side.
@@ -251,13 +314,94 @@ jobs:
           python3 samples/settings/video_screens/build.py \
             --output-dir "$RUNNER_TEMP/video-screens"
 
+      - name: Native windows on X11 (Xvfb, Openbox, llvmpipe, lavapipe)
+        shell: bash
+        env:
+          # Openbox has to be up: the fixture fails where it finds no
+          # window manager.
+          NATIVE_WM: 1
+        run: |
+          set -eu
+          # Each context's secondary-screen windows through its table,
+          # on a real main window: events, placement, fullscreen, GL
+          # binding and failures, titles, a restart. Under a reparenting
+          # window manager; the fixture's own deadlines bound each step.
+          # SDL's GL is GLX here, where gl_sdl3 has no screen windows;
+          # run again through EGL, it has to have them.
+          export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11
+          xvfb-run -a -s "-screen 0 1920x1080x24 +extension GLX" bash -c '
+             set -eu
+             openbox > "$RUNNER_TEMP/openbox.log" 2>&1 &
+             sleep 1
+             for c in x egl_x vk_x gl_sdl3 vk_sdl3; do
+                echo "== $c"
+                timeout 300 "$RUNNER_TEMP/video-screens/video_screens_test" \
+                   --native-windows $c
+             done
+             echo "== gl_sdl3 through EGL"
+             SDL_VIDEO_FORCE_EGL=1 timeout 300 \
+                "$RUNNER_TEMP/video-screens/video_screens_test" \
+                --native-windows gl_sdl3
+             kill %1'
+
+      - name: Native windows on X11, two monitors, no window manager (Xvfb, llvmpipe, lavapipe)
+        shell: bash
+        run: |
+          set -eu
+          # NATIVE_X11_MONITORS=2 splits the screen into two monitors;
+          # with no window manager the fixture places the main window on
+          # them itself and checks the monitor saved for it. A server
+          # each, so that every lane makes the split.
+          export LIBGL_ALWAYS_SOFTWARE=1 NATIVE_X11_MONITORS=2
+          for c in x egl_x vk_x; do
+             echo "== $c"
+             xvfb-run -a -s "-screen 0 1920x1080x24 +extension GLX" \
+                timeout 300 "$RUNNER_TEMP/video-screens/video_screens_test" \
+                --native-windows $c
+          done
+
+      - name: Native windows of SDL with no window manager (Xvfb, lavapipe)
+        shell: bash
+        run: |
+          set -eu
+          # The fixture plays the window manager and checks which bounds
+          # each edit asks SDL for. No client holds the server while it
+          # remakes the context, hence -noreset.
+          export SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11
+          xvfb-run -a -s "-screen 0 1920x1080x24 +extension GLX -noreset" \
+             timeout 300 "$RUNNER_TEMP/video-screens/video_screens_test" \
+             --native-windows vk_sdl3
+
+      - name: Native windows on Wayland (Weston headless, llvmpipe, lavapipe)
+        shell: bash
+        run: |
+          set -eu
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless --renderer=pixman --width=1280 \
+             --height=720 --socket=ra-native --no-config \
+             > "$RUNNER_TEMP/weston.log" 2>&1 &
+          weston_pid=$!
+          trap 'kill $weston_pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do
+             [ -S "$XDG_RUNTIME_DIR/ra-native" ] && break
+             sleep 0.5
+          done
+          unset DISPLAY
+          export WAYLAND_DISPLAY=ra-native LIBGL_ALWAYS_SOFTWARE=1
+          for c in wayland "wayland gl" vk_wayland; do
+             echo "== $c"
+             timeout 300 "$RUNNER_TEMP/video-screens/video_screens_test" \
+                --native-windows $c
+          done
+
       - name: Build and run stereo_headset_test
         shell: bash
         run: |
           set -eu
-          # The Stereo 3D & Screens list, with Headset Output off and
-          # on under each driver that has a headset path, against the
-          # shipping menu objects.
+          # The Stereo 3D, Game Screens and Headset lists, with Headset
+          # Output off and on under each driver that has a headset path,
+          # against the shipping menu objects.
           samples/menu/stereo_headset/build.sh
           ./samples/menu/stereo_headset/stereo_headset_test
           make -C samples/menu/stereo_headset clean
@@ -287,7 +431,7 @@ jobs:
     name: Desktop headset output on OpenGL alone, without Vulkan
     runs-on: ubuntu-latest
     env:
-      APT_PKGS: build-essential pkg-config libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxxf86vm-dev libxv-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev libdbus-1-dev zlib1g-dev
+      APT_PKGS: build-essential pkg-config libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxxf86vm-dev libxv-dev libxkbcommon-dev libwayland-dev wayland-protocols libdrm-dev libgbm-dev libasound2-dev libpulse-dev libudev-dev libusb-1.0-0-dev libdbus-1-dev zlib1g-dev libsdl2-dev xvfb xauth openbox
     timeout-minutes: 30
 
     steps:
@@ -330,8 +474,9 @@ jobs:
           grep -q '^HAVE_OPENXR = 1' config.mk
           grep -q '^HAVE_VIDEO_WINDOWS = 1' config.mk
           grep -q '^HAVE_VULKAN = 0' config.mk
+          grep -q '^HAVE_SDL2 = 1' config.mk
           make -j$(nproc)
-          test -f obj-unix/release/gfx/common/openxr_frame.o
+          test -f obj-unix/release/gfx/common/openxr.o
           test -f obj-unix/release/gfx/common/gl_openxr.o
           test ! -e obj-unix/release/gfx/common/vulkan_openxr.o
 
@@ -341,6 +486,41 @@ jobs:
           set -eu
           python3 samples/settings/video_screens/build.py \
             --output-dir "$RUNNER_TEMP/video-screens"
+
+      - name: Native windows of the SDL2 context (Xvfb, Openbox, llvmpipe)
+        shell: bash
+        env:
+          # Openbox has to be up, as in the Vulkan job
+          NATIVE_WM: 1
+        run: |
+          set -eu
+          # The distribution's SDL 2; the Vulkan job's build has SDL 3.
+          # "gl" asks for no GL version, as the gl driver does without a
+          # hardware core.
+          export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11
+          xvfb-run -a -s "-screen 0 1920x1080x24 +extension GLX" bash -c '
+             set -eu
+             openbox > "$RUNNER_TEMP/openbox.log" 2>&1 &
+             sleep 1
+             for c in gl_sdl "gl_sdl gl"; do
+                echo "== $c"
+                timeout 300 "$RUNNER_TEMP/video-screens/video_screens_test" \
+                   --native-windows $c
+             done
+             kill %1'
+
+      - name: Native windows of the SDL2 context with no window manager (Xvfb, llvmpipe)
+        shell: bash
+        run: |
+          set -eu
+          # As in the Vulkan job: the fixture plays the window manager,
+          # and -noreset keeps the server up while the context is remade.
+          # SDL 2 waits on the manager's answers.
+          export LIBGL_ALWAYS_SOFTWARE=1 SDL_VIDEODRIVER=x11 SDL_VIDEO_DRIVER=x11 \
+             SDL_VIDEO_X11_FORCE_EGL=1
+          xvfb-run -a -s "-screen 0 1920x1080x24 +extension GLX -noreset" \
+             timeout 300 "$RUNNER_TEMP/video-screens/video_screens_test" \
+             --native-windows gl_sdl
 
       - name: Build and run stereo_headset_test
         shell: bash

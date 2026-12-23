@@ -48,6 +48,100 @@ static void expect(const char *name,
       printf("[ok]   %s\n", name);
 }
 
+static void expect_hdr(const char *name,
+      unsigned asked, int hdr10, int scrgb, unsigned want)
+{
+   unsigned got = vulkan_hdr_surface_mode(asked, hdr10, scrgb);
+   if (got != want)
+   {
+      printf("[FAIL] %s: mode %u, expected %u\n", name, got, want);
+      failures++;
+   }
+   else
+      printf("[ok]   %s\n", name);
+}
+
+static void expect_serves(const char *name,
+      unsigned made, int hdr10, int scrgb, unsigned want)
+{
+   unsigned got = vulkan_hdr_surface_serves(made, hdr10, scrgb);
+   if (got != want)
+   {
+      printf("[FAIL] %s: asks 0x%x, expected 0x%x\n", name, got, want);
+      failures++;
+   }
+   else
+      printf("[ok]   %s\n", name);
+}
+
+static void expect_outcome(const char *name, unsigned w, unsigned ask,
+      unsigned mode, unsigned reason)
+{
+   unsigned got_mode   = VIDEO_HDR_OUTCOME_MODE(w, ask);
+   unsigned got_reason = VIDEO_HDR_OUTCOME_REASON(w, ask);
+   if (got_mode != mode || got_reason != reason)
+   {
+      printf("[FAIL] %s: ask %u makes %u for reason %u, expected %u for %u\n",
+            name, ask, got_mode, got_reason, mode, reason);
+      failures++;
+   }
+   else
+      printf("[ok]   %s\n", name);
+}
+
+/* The outcome word, each ask against the pairs the surface lists */
+static void test_surface_outcome(void)
+{
+   unsigned w = vulkan_hdr_surface_outcome(true, 0, 1, 2, 1, true);
+   expect_outcome("scrgb only, hdr10 asked", w, 1, 2,
+         VIDEO_HDR_REASON_NOT_AVAILABLE);
+   expect_outcome("scrgb only, scrgb asked", w, 2, 2,
+         VIDEO_HDR_REASON_NONE);
+   expect_outcome("scrgb only, off asked",   w, 0, 0,
+         VIDEO_HDR_REASON_NONE);
+   if (     VIDEO_HDR_OUTCOME_MADE(w)  != 2
+         || VIDEO_HDR_OUTCOME_ASKED(w) != 1)
+   {
+      printf("[FAIL] scrgb only: made %u asked %u, expected 2 and 1\n",
+            VIDEO_HDR_OUTCOME_MADE(w), VIDEO_HDR_OUTCOME_ASKED(w));
+      failures++;
+   }
+
+   w = vulkan_hdr_surface_outcome(true, 1, 0, 1, 2, true);
+   expect_outcome("hdr10 only, scrgb asked", w, 2, 1,
+         VIDEO_HDR_REASON_NOT_AVAILABLE);
+   expect_outcome("hdr10 only, hdr10 asked", w, 1, 1,
+         VIDEO_HDR_REASON_NONE);
+
+   w = vulkan_hdr_surface_outcome(true, 0, 0, 0, 1, true);
+   expect_outcome("no hdr pair, hdr10 asked", w, 1, 0,
+         VIDEO_HDR_REASON_DISPLAY_SDR);
+   expect_outcome("no hdr pair, scrgb asked", w, 2, 0,
+         VIDEO_HDR_REASON_DISPLAY_SDR);
+
+   /* A WSI that cannot tell an SDR display (X11) */
+   w = vulkan_hdr_surface_outcome(true, 0, 0, 0, 1, false);
+   expect_outcome("no hdr pair, sdr unknown, hdr10 asked", w, 1, 0,
+         VIDEO_HDR_REASON_NOT_SUPPORTED);
+   expect_outcome("no hdr pair, sdr unknown, scrgb asked", w, 2, 0,
+         VIDEO_HDR_REASON_NOT_SUPPORTED);
+   expect_outcome("no hdr pair, sdr unknown, off asked",   w, 0, 0,
+         VIDEO_HDR_REASON_NONE);
+   w = vulkan_hdr_surface_outcome(true, 0, 1, 2, 1, false);
+   expect_outcome("scrgb only, sdr unknown, hdr10 asked", w, 1, 2,
+         VIDEO_HDR_REASON_NOT_AVAILABLE);
+
+   w = vulkan_hdr_surface_outcome(false, 1, 1, 0, 2, true);
+   expect_outcome("no colour space, scrgb asked", w, 2, 0,
+         VIDEO_HDR_REASON_NOT_SUPPORTED);
+   expect_outcome("no colour space, hdr10 asked", w, 1, 0,
+         VIDEO_HDR_REASON_NOT_SUPPORTED);
+
+   w = vulkan_hdr_surface_outcome(true, 1, 1, 1, 1, true);
+   expect_outcome("both, hdr10 asked", w, 1, 1, VIDEO_HDR_REASON_NONE);
+   expect_outcome("both, scrgb asked", w, 2, 2, VIDEO_HDR_REASON_NONE);
+}
+
 int main(void)
 {
    /* RGBA listed first, as the NVIDIA Wayland WSI does. */
@@ -93,6 +187,29 @@ int main(void)
    expect("bgra extended only",    bgra_ext_only, 2, 1);
    expect("no 8-bit unorm",        none,          2, -1);
    expect("empty list",            none,          0, -1);
+
+   expect_hdr("off stays off",           0, 1, 1, 0);
+   expect_hdr("hdr10 asked, both",       1, 1, 1, 1);
+   expect_hdr("hdr10 asked, scrgb only", 1, 0, 1, 2);
+   expect_hdr("hdr10 asked, hdr10 only", 1, 1, 0, 1);
+   expect_hdr("hdr10 asked, neither",    1, 0, 0, 0);
+   expect_hdr("scrgb asked, both",       2, 1, 1, 2);
+   expect_hdr("scrgb asked, hdr10 only", 2, 1, 0, 1);
+   expect_hdr("scrgb asked, scrgb only", 2, 0, 1, 2);
+   expect_hdr("scrgb asked, neither",    2, 0, 0, 0);
+   expect_hdr("out of range",            3, 1, 1, 0);
+
+   /* The asks that make the swapchain made again, bit n for mode n */
+   expect_serves("scrgb only, scrgb made",  2, 0, 1, 0x6);
+   expect_serves("scrgb only, sdr made",    0, 0, 1, 0x1);
+   expect_serves("hdr10 only, hdr10 made",  1, 1, 0, 0x6);
+   expect_serves("both, hdr10 made",        1, 1, 1, 0x2);
+   expect_serves("both, scrgb made",        2, 1, 1, 0x4);
+   expect_serves("both, sdr made",          0, 1, 1, 0x1);
+   expect_serves("neither, sdr made",       0, 0, 0, 0x7);
+   expect_serves("neither, hdr10 made",     1, 0, 0, 0x0);
+
+   test_surface_outcome();
 
    if (failures)
    {

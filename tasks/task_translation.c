@@ -218,7 +218,7 @@ bool is_narrator_running(bool accessibility_enable)
 
 static void task_auto_translate_handler(retro_task_t *task)
 {
-   int               *mode_ptr = (int*)task->user_data;
+   int mode = *(const int*)task->state;
    uint32_t runloop_flags      = runloop_get_flags();
    access_state_t *access_st   = access_state_get_ptr();
 #ifdef HAVE_ACCESSIBILITY
@@ -229,7 +229,7 @@ static void task_auto_translate_handler(retro_task_t *task)
    if ((flg & RETRO_TASK_FLG_CANCELLED) > 0)
       goto task_finished;
 
-   switch (*mode_ptr)
+   switch (mode)
    {
       case 1: /* Speech   Mode */
 #ifdef HAVE_AUDIOMIXER
@@ -258,13 +258,11 @@ task_finished:
 
    task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
 
-   if (*mode_ptr == 1 || *mode_ptr == 2)
+   if (mode == 1 || mode == 2)
    {
       bool was_paused = (runloop_flags & RUNLOOP_FLAG_PAUSED) ? true : false;
       command_event(CMD_EVENT_AI_SERVICE_CALL, &was_paused);
    }
-   if (task->user_data)
-       free(task->user_data);
 }
 
 static void ai_service_call_auto_translate_task(access_state_t *access_st,
@@ -280,17 +278,10 @@ static void ai_service_call_auto_translate_task(access_state_t *access_st,
    }
    else /* Speech or Narrator Mode */
    {
-      int* mode          = (int*)malloc(sizeof(int));
-      retro_task_t  *t   = task_init();
-      if (!t || !mode)
-      {
-         free(t);
-         free(mode);
+      retro_task_t *t = task_init_with_state(sizeof(int));
+      if (!t)
          return;
-      }
-
-      *mode              = ai_service_mode;
-      t->user_data       = mode;
+      *(int*)t->state = ai_service_mode;
       t->handler         = task_auto_translate_handler;
       /* It waits on the mixer and the narrator, then sets the next
        * request off: the frontend's state, read and written where the
@@ -1376,6 +1367,27 @@ finish:
  * Sends frame data to a remote translation service via HTTP POST.
  */
 
+/* Appends "<sep><key><value>" to the URL at @_len and returns its
+ * new length: whatever does not fit is cut at the buffer's end, and
+ * nothing is written past it however long the URL already is. A
+ * '\0' @sep appends no separator; a NULL @value appends @key alone. */
+static size_t translation_url_append(char *s, size_t size, size_t _len,
+      char sep, const char *key, const char *value)
+{
+   if (_len + 2 > size)
+      return _len;
+   if (sep)
+   {
+      s[_len++] = sep;
+      s[_len]   = '\0';
+   }
+   if ((_len += strlcpy(s + _len, key, size - _len)) >= size)
+      return size - 1;
+   if (value && (_len += strlcpy(s + _len, value, size - _len)) >= size)
+      return size - 1;
+   return _len;
+}
+
 static bool http_translate(
       const uint8_t *bit24_image,
       unsigned dims,
@@ -1502,6 +1514,11 @@ static bool http_translate(
          size_t _len                     = strlcpy(new_ai_service_url,
                ai_service_url, sizeof(new_ai_service_url));
 
+         /* strlcpy() returns the URL's own length; a URL filling the
+          * buffer is cut there and gets no query appended */
+         if (_len >= sizeof(new_ai_service_url))
+            _len = sizeof(new_ai_service_url) - 1;
+
          /* if query already exists in url, then use &'s instead */
          if (strrchr(new_ai_service_url, '?'))
             separator = '&';
@@ -1509,28 +1526,18 @@ static bool http_translate(
          /* source lang */
          if (source_lang && *source_lang)
          {
-            new_ai_service_url[  _len] = separator;
-            new_ai_service_url[++_len] = '\0';
-            _len += strlcpy_lit(new_ai_service_url + _len,
-                  "source_lang=",
-                  sizeof(new_ai_service_url)   - _len);
-            _len += strlcpy(new_ai_service_url + _len,
-                  source_lang,
-                  sizeof(new_ai_service_url)   - _len);
+            _len = translation_url_append(new_ai_service_url,
+                  sizeof(new_ai_service_url), _len, separator,
+                  "source_lang=", source_lang);
             separator = '&';
          }
 
          /* target lang */
          if (target_lang && *target_lang)
          {
-            new_ai_service_url[  _len] = separator;
-            new_ai_service_url[++_len] = '\0';
-            _len += strlcpy_lit(new_ai_service_url + _len,
-                  "target_lang=",
-                  sizeof(new_ai_service_url)   - _len);
-            _len += strlcpy(new_ai_service_url + _len,
-                  target_lang,
-                  sizeof(new_ai_service_url)   - _len);
+            _len = translation_url_append(new_ai_service_url,
+                  sizeof(new_ai_service_url), _len, separator,
+                  "target_lang=", target_lang);
             separator = '&';
          }
 
@@ -1538,45 +1545,39 @@ static bool http_translate(
          {
             /*"image" is included for backwards compatibility with
              * vgtranslate < 1.04 */
-
-            new_ai_service_url[  _len] = separator;
-            new_ai_service_url[++_len] = '\0';
-            _len += strlcpy_lit(new_ai_service_url          + _len,
-                  "output=",
-                  sizeof(new_ai_service_url)            - _len);
-
+            const char *output = NULL;
             switch (mode)
             {
                case 2:
-                  strlcpy_lit(new_ai_service_url       + _len,
-                        "text",
-                        sizeof(new_ai_service_url) - _len);
+                  output = "text";
                   break;
                case 1:
+                  output = "sound,wav";
+                  break;
                case 3:
-                  _len += strlcpy_lit(new_ai_service_url    + _len,
-                        "sound,wav",
-                        sizeof(new_ai_service_url)      - _len);
-                  if (mode == 1)
-                     break;
-                  /* fall-through intentional for mode == 3 */
+                  /* As it always was: "sound,wav" then "image,png"
+                   * with no comma between them */
+                  output = "sound,wavimage,png";
+                  break;
                case 0:
-                  _len += strlcpy_lit(new_ai_service_url    + _len,
-                        "image,png",
-                        sizeof(new_ai_service_url)      - _len);
-#ifdef HAVE_GFX_WIDGETS
-                  if (     video_st->poke
-                        && video_st->poke->load_texture
-                        && video_st->poke->unload_texture)
-                     strlcpy_lit(new_ai_service_url       + _len,
-                           ",png-a",
-                           sizeof(new_ai_service_url) - _len);
-#endif
+                  output = "image,png";
                   break;
                default:
                   break;
             }
 
+            _len = translation_url_append(new_ai_service_url,
+                  sizeof(new_ai_service_url), _len, separator,
+                  "output=", output);
+#ifdef HAVE_GFX_WIDGETS
+            if (     (mode == 0 || mode == 3)
+                  && video_st->poke
+                  && video_st->poke->load_texture
+                  && video_st->poke->unload_texture)
+               _len = translation_url_append(new_ai_service_url,
+                     sizeof(new_ai_service_url), _len, '\0',
+                     ",png-a", NULL);
+#endif
          }
 #ifdef DEBUG
          if (access_st->ai_service_auto != 2)

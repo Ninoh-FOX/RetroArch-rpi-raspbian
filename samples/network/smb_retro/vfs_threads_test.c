@@ -8,6 +8,7 @@
 #include <net/net_compat.h>
 #include <streams/file_stream.h>
 #include <vfs/vfs.h>
+#include <vfs/vfs_implementation_file.h>
 #include <file/file_path.h>
 #include <retro_dirent.h>
 #include <rthreads/rthreads.h>
@@ -78,6 +79,13 @@ static void worker(void *arg)
       if (!path_is_valid(file))
       {
          report(id, i, "stat");
+         bad++;
+      }
+      /* not while the key flips: an evicted pool's code is whatever
+       * it last held */
+      else if (smb_url_failure(file) != SMB_FAILURE_CONNECTED && !flipping)
+      {
+         report(id, i, "failure code");
          bad++;
       }
       if ((d = retro_opendir(dir)))

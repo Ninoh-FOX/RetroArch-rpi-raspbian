@@ -19,6 +19,7 @@
 #include <stddef.h>
 
 #include <compat/strl.h>
+#include "../menu/menu_rows.h"
 #include <string/stdstring.h>
 
 #include "../msg_hash.h"
@@ -523,6 +524,20 @@ int msg_hash_get_help_us_enum(enum msg_hash_enums msg, char *s, size_t len)
 }
 #endif
 
+#if defined(MSG_HASH_HAVE_STRTAB)
+static const char *msg_hash_us_lookup(const msg_hash_strtab_t *tab,
+      msg_hash_strtab_index_t *index, unsigned id)
+{
+   /* Each US index always describes the same immutable table. */
+   if (index->id_slots)
+   {
+      uint32_t slot = id < MSG_LAST ? index->id_slots[id] : 0;
+      return slot ? tab->blob + (slot - 1) : NULL;
+   }
+   return msg_hash_strtab_lookup(tab, index, id);
+}
+#endif
+
 #ifdef HAVE_MENU
 #if defined(MSG_HASH_HAVE_STRTAB)
 /* The label rows are expanded three times, as the value rows are
@@ -569,7 +584,7 @@ static const char *menu_hash_to_str_us_label_enum(enum msg_hash_enums msg)
 
 #if defined(MSG_HASH_HAVE_STRTAB)
    {
-      const char *ret = msg_hash_strtab_lookup(&msg_hash_us_lbl_strtab,
+      const char *ret = msg_hash_us_lookup(&msg_hash_us_lbl_strtab,
             &msg_hash_us_lbl_index, (uint32_t)msg);
       if (ret)
          return ret;
@@ -586,7 +601,7 @@ static const char *menu_hash_to_str_us_label_enum(enum msg_hash_enums msg)
    }
 #endif
 
-   return "null";
+   return NULL;
 }
 #endif
 
@@ -627,13 +642,25 @@ static msg_hash_strtab_index_t msg_hash_us_index;
 
 void msg_hash_us_index_init(void)
 {
+   /* Both tables are read-only and live as long as the process, so
+    * menu entries naming their rows borrow the strings instead of
+    * copying them.  The first build runs from the configuration
+    * defaults, before the task thread exists. */
    if (msg_hash_us_index.tab != &msg_hash_us_strtab)
+   {
       msg_hash_strtab_index_build(&msg_hash_us_index,
             &msg_hash_us_strtab);
+      menu_rows_add_static_strings((const char*)&msg_hash_us_blob,
+            sizeof(msg_hash_us_blob));
+   }
 #ifdef HAVE_MENU
    if (msg_hash_us_lbl_index.tab != &msg_hash_us_lbl_strtab)
+   {
       msg_hash_strtab_index_build(&msg_hash_us_lbl_index,
             &msg_hash_us_lbl_strtab);
+      menu_rows_add_static_strings((const char*)&msg_hash_us_lbl_blob,
+            sizeof(msg_hash_us_lbl_blob));
+   }
 #endif
 }
 #endif
@@ -649,7 +676,7 @@ const char *msg_hash_to_str_us(enum msg_hash_enums msg)
 
 #if defined(MSG_HASH_HAVE_STRTAB)
     {
-       const char *s = msg_hash_strtab_lookup(&msg_hash_us_strtab,
+       const char *s = msg_hash_us_lookup(&msg_hash_us_strtab,
              &msg_hash_us_index, (uint32_t)msg);
        if (s)
           return s;

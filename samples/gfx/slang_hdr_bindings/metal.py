@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check shipping Metal HDR bindings, frame settings and view rebasing."""
+"""Check shipping Metal HDR bindings, frame settings, view rebasing and the
+main window's HDR outcome."""
 import os
 from pathlib import Path
 import re
@@ -11,8 +12,8 @@ root = Path(__file__).resolve().parents[3]
 source = (root / "gfx/drivers/metal.m").read_text(encoding="utf-8")
 header = (root / "gfx/drivers_shader/slang_process.h").read_text(encoding="utf-8")
 semantic_enum = re.search(r"enum slang_semantic\s*\{.*?\};", header, re.S).group()
-start = source.index("               mvp,                              /* MVP */")
-bindings = source[start:source.index("\n            }\n         };", start)]
+start = source.index("            mvp,                              /* MVP */")
+bindings = re.sub(r"\be->", "_engine.", source[start:source.index("\n         }\n      };", start)])
 start = source.index("      uint32_t frame_count;", source.index("} texture_t;"))
 fields = source[start:source.index("      pass_semantics_t semantics;", start)]
 state = re.search(r"   e->pass\[i\]\.hdr_mode =.*?"
@@ -27,19 +28,26 @@ assert "const HDRUniforms *hdr = [_context currentHDRUniforms];" in source
 assert "_hdrUniforms.Scanlines = scanlines ? 1.0f : 0.0f;" in source
 assert "_hdrUniforms.SubpixelLayout = layout;" in source
 assert state and latch and publish, "Metal HDR state assignments are missing"
+start = source.index("static void metal_hdr_outcome_publish(")
+outcome_helper = source[start:source.index("\n}\n", start) + 3]
+outcome_call = re.search(r"   metal_hdr_outcome_publish\(output_mode, mode,.*?;",
+                         source, re.S)
+assert outcome_call, "setHDROutputMode publishes no outcome"
 start = source.index("- (unsigned)hdrOutputMode\n{")
 getter = source[source.index("{", start) + 1:source.index("\n}", start)]
 
 start = source.index("- (void)setHDRShaderEmitsHDR10:(bool)emitsHDR10 emitsHDR16:(bool)emitsHDR16\n{")
 policy = source[source.index("{", start) + 1:source.index("\n}", start)]
 
-aliases = "\n".join(re.findall(r"         semantics_map\.uniforms\[SLANG_SEMANTIC_(?:PAPER_WHITE_ALIAS|PEAK_NITS|MAX_NITS_ALIAS|ENABLE_HDR|PASSTHROUGH)\] =.*?;", source, re.S))
+aliases = "\n".join(re.findall(r"      semantics_map\.uniforms\[SLANG_SEMANTIC_(?:PAPER_WHITE_ALIAS|PEAK_NITS|MAX_NITS_ALIAS|ENABLE_HDR|PASSTHROUGH)\] =.*?;", source, re.S))
+aliases = re.sub(r"\be->", "_engine.", aliases)
 
 fixture = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "HDR_METADATA_PATH"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 #define METAL_HDR_OUTPUT_OFF 0
 #define METAL_HDR_OUTPUT_HDR10 1
@@ -74,6 +82,27 @@ static unsigned publish_mode(unsigned mode, int wantEnable, const void *newCS)
    (void)output_mode;
 PUBLISH_CODE
    return _hdrActiveOutputMode;
+}
+static unsigned main_outcome;
+static int pq_found;
+const void *metal_colorspace_name_pq(void)
+{
+   return pq_found ? (const void *)&pq_found : NULL;
+}
+void video_driver_set_hdr_main_outcome(unsigned word)
+{
+   main_outcome = word;
+}
+OUTCOME_HELPER
+/* The word setHDROutputMode publishes once the layer is set */
+static unsigned outcome_of(unsigned mode, int wantEnable, const void *newCS)
+{
+   unsigned output_mode = 0, _hdrActiveOutputMode = 0;
+   (void)_hdrActiveOutputMode;
+   main_outcome = 0;
+PUBLISH_CODE
+OUTCOME_CALL
+   return main_outcome;
 }
 static struct values latch_frame(float paper_white, unsigned gamut, float peak)
 {
@@ -122,6 +151,27 @@ int main(void)
    CHECK(publish_mode(2, 1, NULL) == 0);
    CHECK(publish_mode(0, 0, NULL) == 0);
    CHECK(publish_mode(3, 1, &view) == 0);
+   pq_found = 1;
+   CHECK(outcome_of(1, 1, &view)
+         == video_hdr_outcome_table(1, 1, 1, 2, VIDEO_HDR_REASON_NONE));
+   CHECK(outcome_of(2, 1, &view)
+         == video_hdr_outcome_table(2, 2, 1, 2, VIDEO_HDR_REASON_NONE));
+   CHECK(outcome_of(0, 0, &view)
+         == video_hdr_outcome_table(0, 0, 1, 2, VIDEO_HDR_REASON_NONE));
+   /* No PQ colour space: HDR10 is not supported, scRGB still is */
+   pq_found = 0;
+   CHECK(outcome_of(1, 1, NULL)
+         == video_hdr_outcome_table(0, 1, 0, 2, VIDEO_HDR_REASON_NONE));
+   CHECK(VIDEO_HDR_OUTCOME_REASON(main_outcome, 1)
+         == VIDEO_HDR_REASON_NOT_SUPPORTED);
+   CHECK(outcome_of(2, 1, &view)
+         == video_hdr_outcome_table(2, 2, 0, 2, VIDEO_HDR_REASON_NONE));
+   /* An early return: no ask makes HDR */
+   pq_found = 1;
+   main_outcome = 0;
+   metal_hdr_outcome_publish(0, 2, VIDEO_HDR_REASON_NOT_SUPPORTED);
+   CHECK(main_outcome == video_hdr_outcome_table(0, 2, 1, 2,
+            VIDEO_HDR_REASON_NOT_SUPPORTED));
    memset(&_engine, 0, sizeof(_engine));
    memset(&view, 0, sizeof(view));
    for (i = 0; i < 2; i++)
@@ -237,7 +287,9 @@ for key, value in (("ALIASES", aliases), ("ENUM", semantic_enum), ("FIELDS", fie
                    ("GETTER", getter), ("LATCH", latch.group()),
                    ("STATE", state.group()), ("BINDINGS", bindings),
                    ("PUBLISH_CODE", publish.group()),
-                   ("REBASE_CODE", rebase)):
+                   ("REBASE_CODE", rebase), ("OUTCOME_HELPER", outcome_helper),
+                   ("OUTCOME_CALL", outcome_call.group()),
+                   ("HDR_METADATA_PATH", (root / "gfx/video_hdr_metadata.h").as_posix())):
     code = code.replace(key, value)
 cc = shlex.split(os.environ.get("CC", "cc"))
 flags = shlex.split(os.environ.get("CFLAGS", ""))
@@ -249,5 +301,6 @@ with tempfile.TemporaryDirectory(prefix="retroarch-metal-hdr-") as directory:
     for hdr in (0, 1):
         subprocess.run(cc + flags + ["-std=gnu89", "-O1", "-Wall", "-Wextra",
                        "-Werror", "-Werror=declaration-after-statement",
+                       "-I" + str(root / "libretro-common/include"),
                        f"-DMETAL_HDR_AVAILABLE={hdr}", str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

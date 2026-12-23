@@ -221,11 +221,11 @@ type in terminal
 
 when finish type
 
-```sudo make install```
+```sudo make -f Makefile.rpi install```
 
 or for deb package
 
-```sudo checkinstall --pkgname=retroarch-rpi400 --pkgversion=1.17.0 --arch=armhf --maintainer="Ninoh-FOX" --nodoc --conflicts=retroarch --replaces=retroarch --pkgsummary="Retroarch for raspbian"```
+```sudo checkinstall --pkgname=retroarch-rpi400 --pkgversion=1.22.2 --arch=armhf --maintainer="Ninoh-FOX" --nodoc --conflicts=retroarch --replaces=retroarch --pkgsummary="Retroarch for raspbian" make -f Makefile.rpi install```
 
 ## CRT 15Khz Resolution Switching
 

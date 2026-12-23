@@ -3,6 +3,100 @@
 #include "menu_driver.h"
 #include "../gfx/gfx_thumbnail.h"
 RETRO_BEGIN_DECLS
+
+void menu_tiles_media_icon(const char *path, struct texture_image *image);
+
+typedef struct menu_tiles_theme
+{
+   /* Surfaces and accents use RGB, text uses packed RGBA. */
+   unsigned background, header, selection, hover, accent, scrollbar;
+   unsigned button, button_hover, button_icon;
+   unsigned header_text, counter, text, selected_text, hint, selected_hint;
+   void *userdata;
+   void (*draw_highlight)(void *userdata, video_frame_info_t *info,
+         int x, int y, unsigned width, unsigned height, unsigned radius, unsigned rgb);
+   uintptr_t (*icon_texture)(void *userdata, unsigned type);
+   uintptr_t search_icon;
+   uintptr_t clear_icon;
+   uintptr_t icon_backplate;
+   uintptr_t play_icon;
+   uintptr_t play_backplate;
+   uintptr_t back_icon;
+   uintptr_t sort_icon[2]; /* Ascending, descending */
+   uintptr_t view_icon[2]; /* Tiles, list */
+   uintptr_t check_icon;
+   uintptr_t chevron_icon;
+   uintptr_t zipper_icon;
+   uintptr_t landscape_icon;
+   void (*draw_switch)(void *userdata, video_frame_info_t *info,
+         int x, int y, unsigned size, bool on, float *progress);
+   void (*draw_scrollbar)(void *userdata, video_frame_info_t *info,
+         int right, int y, unsigned width, unsigned height, bool dragging, bool moving);
+} menu_tiles_theme_t;
+
+int menu_browser_scrollbar_height(int track, int width, float fraction);
+int menu_browser_scrollbar_offset(int64_t position, int64_t range, int travel);
+
+extern const menu_tiles_theme_t menu_tiles_default_theme;
+
+#if defined(HAVE_OZONE) || defined(HAVE_XMB) || defined(HAVE_PIX16)
+enum menu_tile_icon
+{
+   MENU_TILE_PARENT, MENU_TILE_SEARCH,
+   MENU_TILE_ASCENDING, MENU_TILE_DESCENDING,
+   MENU_TILE_GRID, MENU_TILE_LIST, MENU_TILE_PLAY, MENU_TILE_CHECK,
+   MENU_TILE_ARCHIVE, MENU_TILE_ZIPPER,
+   MENU_TILE_IMAGE, MENU_TILE_LANDSCAPE,
+   MENU_TILE_MUSIC,
+   MENU_TILE_BACK, MENU_TILE_CLEAR, MENU_TILE_FOLDER, MENU_TILE_FILE, MENU_TILE_MOVIE,
+   MENU_TILE_CHEVRON, MENU_TILE_PLAY_DISC,
+   MENU_TILE_ICON_COUNT
+};
+
+typedef struct menu_tile_icon_set
+{
+   menu_tiles_theme_t theme;
+   struct gfx_surface *surfaces[MENU_TILE_ICON_COUNT];
+} menu_tile_icon_set_t;
+
+void menu_tile_icons_init(menu_tile_icon_set_t *icons, bool pixel_grid);
+void menu_tile_icons_free(menu_tile_icon_set_t *icons);
+#endif
+
+bool menu_browser_archive_label(const char *label);
+void menu_tiles_list_header(int x, int y, int width, int height,
+      int bar_width, int bar_margin);
+bool menu_tiles_draw_path(const font_data_t *font, video_frame_info_t *info,
+      int baseline, float scale, unsigned color, int search_hover_x);
+struct menu_media_controls;
+bool menu_tiles_update(struct menu_media_controls *media, unsigned dims, bool fullscreen, bool blocked,
+      gfx_thumbnail_t *primary, gfx_thumbnail_t *secondary);
+/* Call once per frame, even when inactive, to reset transient state.
+ * Only prepare driver textures and draw when this returns true. */
+bool menu_tiles_begin_frame(void);
+bool menu_tiles_draw_frame(video_frame_info_t *info, const font_data_t *font,
+      uintptr_t cursor, float cursor_size, const menu_tiles_theme_t *theme);
+void menu_tiles_button(video_frame_info_t *info);
+void menu_tiles_draw_transition(video_frame_info_t *info, unsigned background);
+bool menu_tiles_action(enum menu_action action);
+bool menu_tiles_sort_action(enum menu_action action);
+bool menu_tiles_activation_visible(size_t index, bool list_visible);
+bool menu_tiles_take_preview(gfx_thumbnail_t *dest, const char *path);
+bool menu_tiles_grid_active(void);
+bool menu_tiles_touch_active(void);
+bool menu_tiles_hold_select(bool down);
+bool menu_tiles_select_ready(void);
+bool menu_tiles_in_browser(void);
+bool menu_tiles_scroll(int rows);
+/* Main-thread displacement from the top of the grid in UI pixels. */
+int64_t menu_tiles_scroll_position(void);
+void menu_tiles_pinch(uint32_t first, uint32_t second, unsigned dims);
+bool menu_tiles_pointer(int x, int y, unsigned dims, bool down,
+      enum menu_input_pointer_gesture gesture, int *result);
+void menu_tiles_reset(void);
+bool menu_media_music_supported(const char *path);
+bool menu_media_open_dvd_file(gfx_thumbnail_t *primary,
+      gfx_thumbnail_t *secondary, const char *path);
 typedef struct menu_media_queue menu_media_queue_t;
 menu_media_queue_t *menu_media_queue_new(struct menu_state *menu_st);
 void menu_media_queue_free(menu_media_queue_t *queue);
@@ -10,21 +104,33 @@ unsigned menu_media_queue_directions(const menu_media_queue_t *queue);
 bool menu_media_queue_step(menu_media_queue_t *queue,
       struct menu_state *menu_st, int direction);
 
+void menu_media_viewer_begin(struct menu_media_controls *media,
+      struct menu_state *menu_st);
+/* Consume vertical navigation among pictures and, for movie sessions, movies. */
+bool menu_media_step_viewer(struct menu_media_controls *media,
+      struct menu_state *menu_st, enum menu_action action, bool wrap);
+
+bool menu_media_selected_is_image(const struct menu_state *menu_st);
+
 /* Whether the selected row may open in the viewer. Directories and
  * FILE_TYPE_IMAGE rows may not: an image row is a pick, such as the menu
  * background browser's, and keeps its own OK action. */
 bool menu_media_selected_is_viewable(struct menu_state *menu_st);
 
-/* The image of the selected image history row, or NULL */
+/* The file of the selected Images/Music history row, or NULL */
 const char *menu_media_selected_history_image(struct menu_state *menu_st);
 
-/* Whether the selected row is an image history entry, its file present,
+/* Whether the selected row is a viewer history entry, its file present,
  * that OK opens in the viewer rather than through its Run action. */
 bool menu_media_selected_in_history(struct menu_state *menu_st);
 
 /* Main-thread image/movie activation, independent of playlist thumbnail settings.
- * Retains a matching preview and removes a duplicate/obsolete second one. */
+ * Retains a matching preview and removes a duplicate/obsolete second one.
+ * @title (@title_len bytes) is the viewer's title: it is rewritten for the
+ * file opened, so the title follows every step to another file - the OK
+ * that opens the viewer, Up/Down/Left/Right, and continuous playback. */
 bool menu_media_open_selected_file(struct menu_state *menu_st,
-      gfx_thumbnail_t *primary, gfx_thumbnail_t *secondary);
+      gfx_thumbnail_t *primary, gfx_thumbnail_t *secondary,
+      char *title, size_t title_len);
 RETRO_END_DECLS
 #endif

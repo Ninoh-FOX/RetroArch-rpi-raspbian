@@ -27,7 +27,7 @@
 #include <file/file_path.h>
 
 #ifndef IS_SALAMANDER
-#include <lists/file_list.h>
+#include "../../menu/menu_rows.h"
 #endif
 
 #include <string/stdstring.h>
@@ -176,7 +176,7 @@ enum frontend_architecture frontend_wiiu_get_arch(void)
 static int frontend_wiiu_parse_drive_list(void *data, bool load_content)
 {
 #ifndef IS_SALAMANDER
-   file_list_t *list = (file_list_t *)data;
+   menu_rows_t *list = (menu_rows_t *)data;
    enum msg_hash_enums enum_idx = load_content ?
       MENU_ENUM_LABEL_FILE_DETECT_CORE_LIST_PUSH_DIR :
       MENU_ENUM_LABEL_FILE_BROWSER_DIRECTORY;
@@ -322,6 +322,17 @@ static void frontend_wiiu_exitspawn(char *s, size_t len, char *args)
    frontend_wiiu_exec(s, should_load_content);
 }
 
+#ifndef HAVE_DYNAMIC
+static const char *frontend_wiiu_core_name(bool salamander)
+{
+#ifdef HW_WUP
+   return salamander ? "retroarch.rpx" : "rpx|elf";
+#else
+   return NULL;
+#endif
+}
+#endif
+
 frontend_ctx_driver_t frontend_ctx_wiiu =
 {
    frontend_wiiu_get_env_settings,
@@ -358,7 +369,12 @@ frontend_ctx_driver_t frontend_ctx_wiiu =
    NULL,                         /* set_gamemode                   */
    NULL, /* get_display_type */
    "wiiu",                       /* ident                          */
-   NULL                          /* get_video_driver               */
+   NULL,                          /* get_video_driver               */
+   NULL, /* root_in_drive_list */
+   NULL, /* set_power_plan */
+#ifndef HAVE_DYNAMIC
+   frontend_wiiu_core_name
+#endif
 };
 
 /* main() and its supporting functions */

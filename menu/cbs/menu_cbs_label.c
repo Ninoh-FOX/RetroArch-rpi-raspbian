@@ -29,19 +29,21 @@
 #endif
 
 #define FILL_LABEL_MACRO(func, lbl) \
-static int (func)(file_list_t *list, unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len) \
+static int (func)(menu_rows_t *list, unsigned type, unsigned i, const char *label, const char *path, char *s, size_t len) \
 { \
    strlcpy(s, msg_hash_to_str(lbl), len); \
    return 0; \
 }
 
-static int action_bind_label_generic(
-      file_list_t *list,
-      unsigned type, unsigned i,
-      const char *label, const char *path,
-      char *s, size_t len)
+const char *menu_cbs_get_file_caption(const struct menu_row *item)
 {
-   return 0;
+   const menu_file_list_cbs_t *cbs = (const menu_file_list_cbs_t*)item->actiondata;
+   if (!cbs || cbs->setting || cbs->action_sublabel
+         || cbs->file_extension_state != MENU_FILE_BROWSER_EXTENSION_STATE_FULL
+         || cbs->action_label
+         || !menu_entry_is_filename(item->type))
+      return NULL;
+   return item->path;
 }
 
 FILL_LABEL_MACRO(action_bind_label_rdb_entry_detail,         MENU_ENUM_LABEL_VALUE_RDB_ENTRY_DETAIL)
@@ -49,9 +51,12 @@ FILL_LABEL_MACRO(action_bind_label_internal_memory,          MSG_INTERNAL_STORAG
 FILL_LABEL_MACRO(action_bind_label_removable_storage,        MSG_REMOVABLE_STORAGE)
 FILL_LABEL_MACRO(action_bind_label_external_application_dir, MSG_EXTERNAL_APPLICATION_DIR)
 FILL_LABEL_MACRO(action_bind_label_application_dir,          MSG_APPLICATION_DIR)
+#if defined(VIDEO_WINDOWS_PLACED)
+FILL_LABEL_MACRO(action_bind_label_video_windows_enable_android, MENU_ENUM_LABEL_VALUE_VIDEO_WINDOWS_ENABLE_ANDROID)
+#endif
 
 static int action_bind_label_playlist_collection_entry(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
@@ -90,12 +95,118 @@ static int action_bind_label_playlist_collection_entry(
 
 #ifdef HAVE_CHEATS
 static int action_bind_label_cheat_browse_address(
-      file_list_t *list,
+      menu_rows_t *list,
       unsigned type, unsigned i,
       const char *label, const char *path,
       char *s, size_t len)
 {
    snprintf(s, len, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_CHEAT_BROWSE_MEMORY), cheat_manager_state.browse_address);
+   return 0;
+}
+#endif
+
+/* A screen's Display: "Display" on its page, the screen itself in Game
+ * Screens */
+static int action_bind_label_video_screen_display(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+      list->list[i].actiondata;
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+   if (     video_driver_test_all_flags(GFX_CTX_FLAGS_VIDEO_WINDOWS)
+         && config_get_ptr()->bools.video_windows_enable)
+   {
+      strlcpy(s, msg_hash_to_str(
+               MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_DISPLAY), len);
+      return 0;
+   }
+#endif
+   video_driver_screen_label(
+         (unsigned)(cbs->enum_idx - MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY),
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS),
+         s, len);
+   return 0;
+}
+
+/* A screen's rows after its Display row, without "Game Screen N" */
+static int action_bind_label_video_screen_page(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   static const enum msg_hash_enums rows[][2] = {
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_CORNER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SIZE,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_SIZE },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_OPACITY,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_OPACITY },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_SHADER,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_SHADER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_FILTER,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_FILTER },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_INTEGER,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_INTEGER },
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_FULLSCREEN },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_X,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_X },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_Y,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_Y },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_WIDTH,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_WIDTH },
+      { MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT,
+        MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_PAGE_WINDOW_HEIGHT }
+#endif
+   };
+   menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+      list->list[i].actiondata;
+   unsigned r;
+   for (r = 0; r < ARRAY_SIZE(rows); r++)
+      if (     cbs->enum_idx >= rows[r][0]
+            && cbs->enum_idx <= rows[r][0] + RETRO_VIDEO_VIEWS_MAX)
+      {
+         strlcpy(s, msg_hash_to_str(rows[r][1]), len);
+         break;
+      }
+   return 0;
+}
+
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+/* Game Screens' row for a screen, as the core names it */
+static int action_bind_label_video_screen_settings(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   menu_file_list_cbs_t *cbs = (menu_file_list_cbs_t*)
+      list->list[i].actiondata;
+   video_driver_screen_label(
+         (unsigned)(cbs->enum_idx - MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS),
+         msg_hash_to_str(MENU_ENUM_LABEL_VALUE_VIDEO_SCREEN_SETTINGS),
+         s, len);
+   return 0;
+}
+#endif
+
+#ifdef HAVE_VIDEO_WINDOWS
+/* Video > HDR's row for a display: the display as a Display row names
+ * it, kept in its path when the list was built; the label is drawn on
+ * the video thread under threaded video, where the list is not read */
+static int action_bind_label_video_hdr_display(
+      menu_rows_t *list,
+      unsigned type, unsigned i,
+      const char *label, const char *path,
+      char *s, size_t len)
+{
+   if (path)
+      strlcpy(s, path, len);
    return 0;
 }
 #endif
@@ -106,10 +217,45 @@ int menu_cbs_init_bind_label(menu_file_list_cbs_t *cbs,
    if (!cbs)
       return -1;
 
-   BIND_ACTION_LABEL(cbs, action_bind_label_generic);
+   cbs->action_label = NULL;
 
    if (cbs->enum_idx == MSG_UNKNOWN)
       return 0;
+
+   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_DISPLAY_LAST)
+   {
+      BIND_ACTION_LABEL(cbs, action_bind_label_video_screen_display);
+      return 0;
+   }
+   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_CORNER
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_INTEGER_LAST)
+   {
+      BIND_ACTION_LABEL(cbs, action_bind_label_video_screen_page);
+      return 0;
+   }
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(VIDEO_WINDOWS_PLACED)
+   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_FULLSCREEN
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_WINDOW_HEIGHT_LAST)
+   {
+      BIND_ACTION_LABEL(cbs, action_bind_label_video_screen_page);
+      return 0;
+   }
+   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_SCREEN_SETTINGS_LAST)
+   {
+      BIND_ACTION_LABEL(cbs, action_bind_label_video_screen_settings);
+      return 0;
+   }
+#endif
+#ifdef HAVE_VIDEO_WINDOWS
+   if (     cbs->enum_idx >= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS
+         && cbs->enum_idx <= MENU_ENUM_LABEL_VIDEO_HDR_DISPLAY_SETTINGS_LAST)
+   {
+      BIND_ACTION_LABEL(cbs, action_bind_label_video_hdr_display);
+      return 0;
+   }
+#endif
 
    switch (cbs->enum_idx)
    {
@@ -142,6 +288,11 @@ int menu_cbs_init_bind_label(menu_file_list_cbs_t *cbs,
          break;
       case MENU_ENUM_LABEL_RDB_ENTRY_DETAIL:
          BIND_ACTION_LABEL(cbs, action_bind_label_rdb_entry_detail);
+         break;
+      case MENU_ENUM_LABEL_VIDEO_WINDOWS_ENABLE:
+#if defined(VIDEO_WINDOWS_PLACED)
+         BIND_ACTION_LABEL(cbs, action_bind_label_video_windows_enable_android);
+#endif
          break;
       default:
          break;

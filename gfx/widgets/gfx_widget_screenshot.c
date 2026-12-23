@@ -32,6 +32,10 @@
 struct gfx_widget_screenshot_state
 {
    gfx_surface_t *texture;
+   /* The next image, decoding on the task queue while the widget keeps
+    * showing the current one; swapped in with its caption once it has
+    * landed, so a new slot never blanks the widget in between */
+   gfx_surface_t *texture_next;
 
    unsigned video_height;
    unsigned texture_dims;
@@ -46,9 +50,13 @@ struct gfx_widget_screenshot_state
    float timer;         /* float alignment */
 
    char shotname[256];
+   char shotname_next[256];   /* shown with texture_next */
    char filename[256];
    bool loaded;
    bool state_slot;
+   /* The image is decoding on the task queue: the widget comes up when
+    * it has landed (or failed) */
+   bool pending;
 
    /* The flash-speed and duration settings, latched here on the main
     * thread at the widget's two entry points. The fadeout and end
@@ -63,6 +71,7 @@ typedef struct gfx_widget_screenshot_state gfx_widget_screenshot_state_t;
 
 static gfx_widget_screenshot_state_t p_w_screenshot_st = {
    0,             /* texture */
+   0,             /* texture_next */
    0,             /* video_height */
    0,             /* texture_dims */
    0,             /* dims */
@@ -73,9 +82,11 @@ static gfx_widget_screenshot_state_t p_w_screenshot_st = {
    0.0f,          /* alpha */
    0.0f,          /* timer */
    {0},           /* shotname */
+   {0},           /* shotname_next */
    {0},           /* filename */
    false,         /* loaded */
-   false          /* state_slot */
+   false,         /* state_slot */
+   false          /* pending */
 };
 
 /* Animation callback: the draw thread. Settings come from the latch,
@@ -111,9 +122,12 @@ static void gfx_widget_screenshot_dispose(void *userdata)
 {
    gfx_widget_screenshot_state_t *state = &p_w_screenshot_st;
 
-   state->loaded  = false;
+   state->loaded       = false;
+   state->pending      = false;
    gfx_surface_free(state->texture);
-   state->texture = NULL;
+   gfx_surface_free(state->texture_next);
+   state->texture      = NULL;
+   state->texture_next = NULL;
 }
 
 static void gfx_widgets_play_screenshot_flash(void *data, unsigned flash_mode)
@@ -208,7 +222,8 @@ static void gfx_widget_screenshot_apply(const struct screenshot_cmd *cmd)
    if (cmd->show)
    {
       strlcpy(state->filename, cmd->filename, sizeof(state->filename));
-      strlcpy(state->shotname, cmd->shotname, sizeof(state->shotname));
+      strlcpy(state->shotname_next, cmd->shotname,
+            sizeof(state->shotname_next));
    }
 }
 
@@ -231,15 +246,18 @@ void gfx_widget_screenshot_taken(
 static void gfx_widget_screenshot_end(void *userdata)
 {
    gfx_animation_ctx_entry_t entry;
-   dispgfx_widget_t *p_dispwidget       = (dispgfx_widget_t*)userdata;
    gfx_widget_screenshot_state_t *state = &p_w_screenshot_st;
    unsigned duration                    = (unsigned)
          retro_atomic_load_relaxed_int(&state->show_duration);
 
+   (void)userdata;
+
    entry.cb             = gfx_widget_screenshot_dispose;
    entry.easing_enum    = EASING_OUT_QUAD;
    entry.subject        = &state->y;
-   entry.tag            = p_dispwidget->gfx_widgets_generic_tag;
+   /* Its own tag: a new slot or shot coming in kills the slide-out,
+    * so its dispose never takes the image that replaces this one */
+   entry.tag            = (uintptr_t)&state->y;
    entry.target_value   = -((float)VIDEO_SCALE_H(state->dims));
    entry.userdata       = NULL;
 
@@ -441,20 +459,75 @@ static void gfx_widget_screenshot_iterate(
       free(cmd);
    }
 
-   /* Load screenshot and start its animation */
+   /* Load the screenshot: on the task queue, not here on the main
+    * thread, where a whole screenshot's decode was a hitch just after
+    * it was taken; and to the size it is shown at, not the frame's.
+    * The image fits a box four lines tall (eight for a state slot), so
+    * four times that on the longer edge is all a landscape shot as wide
+    * as 4:1 (or any portrait one) is drawn at - the rest of a 4K frame
+    * would only have been decoded, uploaded and minified away. */
    if (state->filename[0] != '\0')
+   {
+      unsigned box_h = font_regular->line_height * 4
+         * (state->state_slot ? 2 : 1);
+      uintptr_t tag  = (uintptr_t)&state->timer;
+
+      /* The last one's timer must not end this one (and dispose of its
+       * texture) while it decodes: the new timer starts once it lands,
+       * as starting it used to kill the old one here */
+      gfx_animation_kill_widget_by_tag(&tag);
+      tag = (uintptr_t)&state->y;
+      gfx_animation_kill_widget_by_tag(&tag);
+      /* Decoded beside the image on show, which stays up (loaded) until
+       * this one lands: freeing it here blanked the widget, backdrop
+       * and all, for the frames the decode took. Only a decode this
+       * one supersedes is dropped. */
+      gfx_surface_free(state->texture_next);
+      state->texture_next = gfx_surface_new_still(
+            gfx_display_texture_filter_latched());
+      state->pending      = true;
+      /* Nothing queued leaves no decode in hand: the widget comes up
+       * below without the image, as a failed decode always has */
+      gfx_surface_submit_path_capped(state->texture_next, state->filename,
+            gfx_surface_wants_rgba(), 4 * box_h);
+      state->filename[0]  = '\0';
+   }
+
+   /* Start its animation once the decode has landed (dims) or failed
+    * (no decode in hand, no dims) */
+   if (     state->pending
+         && (   !state->texture_next
+             ||  state->texture_next->dims
+             || !state->texture_next->decoding))
    {
       video_driver_state_t *video_st = video_state_get_ptr();
       gfx_timer_ctx_entry_t timer;
 
+      /* The new image and its caption replace the shown ones together */
       gfx_surface_free(state->texture);
-      state->texture = gfx_surface_new_still(
-            gfx_display_texture_filter_latched());
-      state->y       = 0.0f;
+      state->texture      = state->texture_next;
+      state->texture_next = NULL;
+      strlcpy(state->shotname, state->shotname_next,
+            sizeof(state->shotname));
 
-      gfx_surface_submit_file(state->texture, state->filename,
-            gfx_surface_wants_rgba());
+      state->pending      = false;
+      state->y            = 0.0f;
       state->texture_dims = state->texture ? state->texture->dims : 0;
+
+      /* No image (an empty slot, a failed decode): lay out the box an
+       * image would have, so the placeholder is drawn and the caption
+       * stays where it is. The core's geometry is always there - the
+       * cached frame is not before the first frame or after it was
+       * invalidated, and reading it takes the frame cache's lock - and
+       * gives the same box: its width is set from the core's aspect
+       * below whatever the image's own. */
+      if (     !state->texture_dims
+            && video_st
+            && video_st->av_info.geometry.base_width
+            && video_st->av_info.geometry.base_height)
+         state->texture_dims = VIDEO_SCALE_PACK(
+               video_st->av_info.geometry.base_width,
+               video_st->av_info.geometry.base_height);
 
       state->dims   = VIDEO_SCALE_PACK(VIDEO_SCALE_W(dims),
             font_regular->line_height * 4);
@@ -515,7 +588,6 @@ static void gfx_widget_screenshot_iterate(
       gfx_animation_timer_start_widget(&state->timer, &timer);
 
       state->loaded       = true;
-      state->filename[0]  = '\0';
    }
 }
 

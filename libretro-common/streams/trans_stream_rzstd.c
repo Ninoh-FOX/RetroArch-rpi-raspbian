@@ -38,6 +38,8 @@ struct rzstd_trans_stream
    uint32_t       in_size;
    uint32_t       out_size;
    uint32_t       level;
+   rzstd_decoder_t *decoder;
+   rzstd_encoder_t encoder;
 };
 
 static void *rzstd_stream_new(void)
@@ -50,7 +52,12 @@ static void *rzstd_stream_new(void)
 
 static void rzstd_stream_free(void *data)
 {
-   free(data);
+   struct rzstd_trans_stream *s = (struct rzstd_trans_stream*)data;
+   if (s && s->decoder)
+      rzstd_decoder_free(s->decoder);
+   if (s)
+      rzstd_encoder_clear(&s->encoder);
+   free(s);
 }
 
 static bool rzstd_define(void *data, const char *prop, uint32_t val)
@@ -94,7 +101,8 @@ static bool rzstd_encode_trans(void *data, bool flush,
    if (!flush)
       return true;
 
-   rc = rzstd_encode(s->out, s->out_size, s->in, s->in_size, (int)s->level, &wrote);
+   rc = rzstd_encode_reuse(&s->encoder, s->out, s->out_size,
+         s->in, s->in_size, (int)s->level, &wrote);
    if (rc != RZSTD_PROCESS_END)
    {
       if (error)
@@ -124,7 +132,16 @@ static bool rzstd_decode_trans(void *data, bool flush,
    if (!flush)
       return true;
 
-   rc = rzstd_decode(s->out, s->out_size, s->in, s->in_size, &wrote);
+   /* Frames are independent. Retain only the decoder workspace,
+    * allocated on the first flush and owned by this stream. */
+   if (!s->decoder && !(s->decoder = rzstd_decoder_new()))
+   {
+      if (error)
+         *error = TRANS_STREAM_ERROR_ALLOCATION_FAILURE;
+      return false;
+   }
+   rc = rzstd_decode_reuse(s->decoder, s->out, s->out_size,
+         s->in, s->in_size, &wrote);
    if (rc != RZSTD_PROCESS_END)
    {
       if (error)
@@ -150,7 +167,8 @@ const struct trans_stream_backend rzstd_encode_backend = {
    rzstd_define,
    rzstd_set_in,
    rzstd_set_out,
-   rzstd_encode_trans
+   rzstd_encode_trans,
+   NULL
 };
 
 const struct trans_stream_backend rzstd_decode_backend = {
@@ -161,7 +179,8 @@ const struct trans_stream_backend rzstd_decode_backend = {
    NULL,
    rzstd_set_in,
    rzstd_set_out,
-   rzstd_decode_trans
+   rzstd_decode_trans,
+   NULL
 };
 
 const struct trans_stream_backend *trans_stream_get_rzstd_encode_backend(void)

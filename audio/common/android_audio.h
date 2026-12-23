@@ -22,11 +22,13 @@
 
 RETRO_BEGIN_DECLS
 
-struct string_list;
+struct audio_device_list;
 
 /* The outputs AudioManager lists, as "<id> (<name>, <type>)" entries;
  * NULL when they cannot be read. Caller frees. */
-struct string_list *frontend_android_audio_outputs_new(void);
+struct audio_device_list *frontend_android_audio_outputs_new(void);
+struct audio_device_list *frontend_android_audio_inputs_new(void);
+bool frontend_android_microphone_permission(void);
 
 /* What the output with this id says it takes: the most PCM channels
  * (0 when it lists none, which means any count) and whether AC-3 is

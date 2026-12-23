@@ -4,7 +4,10 @@
 #include <stdio.h>
 #include "mock_worker.h"
 #include "mock_file.h"
-#include "../../../record/record_gpu_output_d3d12.c"
+#define RECORD_GPU_D3D12_ONLY
+#define RECORD_GPU_D3D12_WITH_OUTPUT
+#include "../../../record/record_gpu_d3d12.c"
+#undef RECORD_GPU_D3D12_WITH_OUTPUT
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %u: %s\n", (unsigned)__LINE__, #x); return 1; } } while (0)
 static const uint8_t headers[] = {0,0,0,1,0x67,0x42,0,0x1e,0x80,0,0,0,1,0x68,0x80};
 static void setup(record_gpu_output_config_t *c, record_gpu_worker_d3d12_t *w)
@@ -81,14 +84,20 @@ int main(void)
    CHECK(!record_gpu_output_d3d12_wait_handle(p));
    w.retry = true;
    CHECK(!record_gpu_output_d3d12_retry_needed(p));
+   for (i = 0; i < 1536 * 2; i++) p->pcm[i] = 1.0f;
    CHECK(record_gpu_output_d3d12_audio(p, samples, 1) == RECORD_GPU_OUTPUT_PROGRESS);
    CHECK(record_gpu_output_d3d12_step(p) == RECORD_GPU_OUTPUT_PROGRESS);
    CHECK(record_gpu_output_d3d12_step(p) == RECORD_GPU_OUTPUT_BUSY);
    CHECK(!record_gpu_output_d3d12_retry_needed(p));
    CHECK(record_gpu_output_d3d12_audio_finish(p));
-   CHECK(drain(p) == RECORD_GPU_OUTPUT_END && record_gpu_output_d3d12_free(p));
+   CHECK(drain(p) == RECORD_GPU_OUTPUT_END);
+   CHECK(p->pcm[0] == 32767.0f / 32768.0f && p->pcm[1] == -1.0f);
+   for (i = 2; i < 1536 * 2; i++) CHECK(p->pcm[i] == 0.0f);
+   CHECK(record_gpu_output_d3d12_free(p));
    setup(&c, &w); c.audio_rate = 44100; c.audio_layout = 3; c.audio_kbps = 192; c.audio_fifo_frames = 1536;
    p = record_gpu_output_d3d12_new(&w, &c, "unused"); CHECK(p != NULL);
+   CHECK(p->packet == (uint8_t*)(p->pcm + 1536 * 2));
+   CHECK(p->packet_bytes == 2 * (192 * 320 / 147 + 1));
    block = (int16_t*)calloc(1536 * 2, sizeof(*block)); CHECK(block != NULL);
    CHECK(record_gpu_output_d3d12_audio(p, block, 1536) == RECORD_GPU_OUTPUT_PROGRESS);
    CHECK(record_gpu_output_d3d12_audio(p, samples, 1) == RECORD_GPU_OUTPUT_BUSY);

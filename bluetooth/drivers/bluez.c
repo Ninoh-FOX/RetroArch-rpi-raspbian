@@ -42,15 +42,11 @@ typedef struct
    int trusted;
 } device_info_t;
 
-#define VECTOR_LIST_TYPE device_info_t
-#define VECTOR_LIST_NAME device_info
-#include "../../libretro-common/lists/vector_list.c"
-#undef VECTOR_LIST_TYPE
-#undef VECTOR_LIST_NAME
-
 typedef struct
 {
-    struct device_info_vector_list *devices;
+    device_info_t *devices;
+    size_t device_count;
+    size_t device_capacity;
     char adapter[256];
     DBusConnection* dbus_connection;
     /* Discovery started by scan_begin, on the connection it keeps open
@@ -75,8 +71,7 @@ static void bluez_free (void *data)
       return;
    /* A scan freed between begin and end still holds its connection. */
    bluez_dbus_disconnect(bluez);
-   if (bluez->devices)
-      device_info_vector_list_free(bluez->devices);
+   free(bluez->devices);
    free(bluez);
 }
 
@@ -466,8 +461,19 @@ static int read_scanned_devices (bluez_t *bluez, DBusMessage *reply)
             }
          } while (dbus_message_iter_next(&array_3_iter));
 
-         if (!device_info_vector_list_append(bluez->devices, device))
-            return 1;
+         if (bluez->device_count == bluez->device_capacity)
+         {
+            size_t capacity = bluez->device_capacity ? bluez->device_capacity * 2 : 8;
+            device_info_t *devices;
+            if (bluez->device_capacity > (size_t)-1 / sizeof(*devices) / 2)
+               return 1;
+            devices = (device_info_t*)realloc(bluez->devices, capacity * sizeof(*devices));
+            if (!devices)
+               return 1;
+            bluez->devices = devices;
+            bluez->device_capacity = capacity;
+         }
+         bluez->devices[bluez->device_count++] = device;
 
       } while (dbus_message_iter_next(&array_2_iter));
    } while (dbus_message_iter_next(&array_1_iter));
@@ -547,9 +553,7 @@ static void bluez_scan_end(void *data)
    if (!reply)
       return;
 
-   if (bluez->devices)
-      device_info_vector_list_free(bluez->devices);
-   bluez->devices = device_info_vector_list_new();
+   bluez->device_count = 0;
 
    read_scanned_devices(bluez, reply);
    dbus_message_unref(reply);
@@ -557,22 +561,19 @@ static void bluez_scan_end(void *data)
 }
 
 static void bluez_get_devices(void *data,
-      struct string_list* devices_string_list)
+      bluetooth_device_cb_t visit, void *userdata)
 {
    unsigned i;
-   union string_list_elem_attr attr;
    bluez_t *bluez = (bluez_t*)data;
-
-   attr.i = 0;
 
    if (!bluez->devices)
       return;
 
-   for (i = 0; i < bluez->devices->count; i++)
+   for (i = 0; i < bluez->device_count; i++)
    {
       char device[64];
-      strlcpy(device, bluez->devices->data[i].name, sizeof(device));
-      string_list_append(devices_string_list, device, attr);
+      strlcpy(device, bluez->devices[i].name, sizeof(device));
+      visit(userdata, device);
    }
 }
 
@@ -587,7 +588,7 @@ static bool bluez_device_is_connected(void *data, unsigned i)
       bluez_dbus_connect(bluez);
 
       /* Device disappeared */
-      if (get_bool_property(bluez, bluez->devices->data[i].path,
+      if (get_bool_property(bluez, bluez->devices[i].path,
             "org.bluez.Device1", "Connected", &value))
           value = false;
 
@@ -605,7 +606,7 @@ static void bluez_device_get_sublabel(
       void *data, char *s, unsigned i, size_t len)
 {
    bluez_t *bluez = (bluez_t*)data;
-   strlcpy(s, bluez->devices->data[i].address, len);
+   strlcpy(s, bluez->devices[i].address, len);
 }
 
 static bool bluez_connect_device(void *data, unsigned i)
@@ -614,16 +615,16 @@ static bool bluez_connect_device(void *data, unsigned i)
    bluez_dbus_connect(bluez);
 
    /* Trust the device */
-   if (set_bool_property(bluez, bluez->devices->data[i].path,
+   if (set_bool_property(bluez, bluez->devices[i].path,
             "org.bluez.Device1", "Trusted", 1))
       return false;
 
    /* Pair the device */
-   device_method(bluez, bluez->devices->data[i].path, "Pair");
+   device_method(bluez, bluez->devices[i].path, "Pair");
 
    /* Can be "Already Exists" */
    /* Connect the device */
-   if (device_method(bluez, bluez->devices->data[i].path, "Connect"))
+   if (device_method(bluez, bluez->devices[i].path, "Connect"))
       return false;
 
    bluez_dbus_disconnect(bluez);
@@ -639,10 +640,10 @@ static bool bluez_remove_device(void *data, unsigned i)
    bluez_dbus_connect(bluez);
 
    /* Disconnect the device */
-   device_method(bluez, bluez->devices->data[i].path, "Disconnect");
+   device_method(bluez, bluez->devices[i].path, "Disconnect");
 
    /* Remove the device */
-   if (device_method(bluez, bluez->devices->data[i].path, "RemoveDevice"))
+   if (device_method(bluez, bluez->devices[i].path, "RemoveDevice"))
       return false;
 
    msg = msg_hash_to_str(MSG_BLUETOOTH_PAIRING_REMOVED);

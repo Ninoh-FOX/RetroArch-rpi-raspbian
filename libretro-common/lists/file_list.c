@@ -22,12 +22,14 @@
 
 #include <retro_posix_source.h>
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <retro_common.h>
 #include <retro_inline.h>
+#include <retro_atomic.h>
 #include <lists/file_list.h>
 #include <compat/strcasestr.h>
 
@@ -47,19 +49,372 @@
  * to every entry of every list. */
 static char file_list_empty_str[1] = "";
 
-static char *file_list_strdup(const char *s)
+/* Read-only string tables registered by file_list_add_static_strings():
+ * an entry string inside one is lent to the list rather than copied.
+ * One unsigned compare per range, so a pointer below a range's start
+ * wraps past its length and falls outside it too. */
+#define FILE_LIST_STATIC_RANGES 4
+static uintptr_t file_list_static_lo [FILE_LIST_STATIC_RANGES];
+static size_t    file_list_static_len[FILE_LIST_STATIC_RANGES];
+static unsigned  file_list_static_count;
+
+static INLINE bool file_list_is_static(const char *s)
+{
+   unsigned i;
+   uintptr_t p = (uintptr_t)s;
+   /* Unregistered slots have zero length and cannot match. */
+   for (i = 0; i < FILE_LIST_STATIC_RANGES; i++)
+      if (p - file_list_static_lo[i] < file_list_static_len[i])
+         return true;
+   return false;
+}
+
+bool file_list_add_static_strings(const char *s, size_t len)
+{
+   unsigned i;
+   if (!s || !len)
+      return false;
+   for (i = 0; i < file_list_static_count; i++)
+      if (file_list_static_lo[i] == (uintptr_t)s)
+         return true;
+   if (file_list_static_count >= FILE_LIST_STATIC_RANGES)
+      return false;
+   file_list_static_lo [file_list_static_count] = (uintptr_t)s;
+   file_list_static_len[file_list_static_count] = len;
+   file_list_static_count++;
+   return true;
+}
+
+/* A list's string store (file_list_set_strings()): a chain of blocks,
+ * the newest first, that strings are copied into one after another.
+ * A block's bytes follow its header. */
+typedef struct file_list_strings_block
+{
+   struct file_list_strings_block *next;
+   size_t size;
+   size_t used;
+} file_list_strings_block_t;
+
+struct file_list_strings
+{
+   file_list_strings_block_t *head;
+   struct file_list_strings *source;
+   const file_list_strings_block_t *source_hint;
+   uintptr_t source_lo, source_hi;
+   char *shared_label;
+   size_t block_size;   /* of the next block: doubles up to the max */
+   /* Holders: the owner's one, plus one per file_list_strings_retain() */
+   retro_atomic_int_t refs;
+};
+
+#define FILE_LIST_STRINGS_BLOCK_DEFAULT (16 * 1024)
+#define FILE_LIST_STRINGS_BLOCK_MAX     (1024 * 1024)
+
+#define FILE_LIST_STRINGS_DATA(b) ((char*)((b) + 1))
+
+static file_list_strings_block_t *file_list_strings_block_new(size_t size)
+{
+   file_list_strings_block_t *block = (file_list_strings_block_t*)
+      malloc(sizeof(*block) + size);
+   if (!block)
+      return NULL;
+   block->next = NULL;
+   block->size = size;
+   block->used = 0;
+   return block;
+}
+
+char *file_list_strings_alloc(struct file_list_strings *strings, size_t want)
+{
+   char *out;
+   file_list_strings_block_t *head;
+
+   if (!strings || !want || want > (size_t)-1 - sizeof(*head))
+      return NULL;
+   head = strings->head;
+
+   if (!head || head->size - head->used < want)
+   {
+      file_list_strings_block_t *block;
+      /* A string as big as half a block gets one of its own, kept
+       * behind the newest so the room left in that one is not lost */
+      if (want > strings->block_size / 2)
+      {
+         if (!(block = file_list_strings_block_new(want)))
+            return NULL;
+         if (head)
+         {
+            block->next   = head->next;
+            head->next    = block;
+         }
+         else
+            strings->head = block;
+         block->used      = want;
+         return FILE_LIST_STRINGS_DATA(block);
+      }
+      if (!(block = file_list_strings_block_new(strings->block_size)))
+         return NULL;
+      block->next         = head;
+      strings->head       = block;
+      head                = block;
+      if (strings->block_size < FILE_LIST_STRINGS_BLOCK_MAX)
+         strings->block_size *= 2;
+   }
+   out         = FILE_LIST_STRINGS_DATA(head) + head->used;
+   head->used += want;
+   return out;
+}
+
+static char *file_list_strings_copy(struct file_list_strings *strings,
+      const char *s, size_t len)
+{
+   char *out = file_list_strings_alloc(strings, len + 1);
+   if (out)
+      memcpy(out, s, len + 1);
+   return out;
+}
+
+/* Rewinds the store for the next build: the largest block is kept,
+ * empty, and the rest go back */
+static void file_list_strings_rewind(struct file_list_strings *strings)
+{
+   file_list_strings_block_t *block;
+   file_list_strings_block_t *keep = strings->head;
+   for (block = strings->head; block; block = block->next)
+      if (block->size > keep->size)
+         keep = block;
+   block = strings->head;
+   while (block)
+   {
+      file_list_strings_block_t *next = block->next;
+      if (block != keep)
+         free(block);
+      block = next;
+   }
+   file_list_strings_release(strings->source);
+   strings->source = NULL;
+   strings->source_hint = NULL;
+   strings->shared_label = NULL;
+   strings->head = keep;
+   if (keep)
+   {
+      keep->next = NULL;
+      keep->used = 0;
+   }
+}
+
+struct file_list_strings *file_list_strings_new(size_t block_size)
+{
+   struct file_list_strings *strings = (struct file_list_strings*)
+      malloc(sizeof(*strings));
+   if (!strings)
+      return NULL;
+   if (!block_size)
+      block_size = FILE_LIST_STRINGS_BLOCK_DEFAULT;
+   else if (block_size > FILE_LIST_STRINGS_BLOCK_MAX)
+      block_size = FILE_LIST_STRINGS_BLOCK_MAX;
+   strings->source = NULL;
+   strings->source_hint = NULL;
+   strings->shared_label = NULL;
+   strings->head       = NULL;
+   strings->block_size = block_size;
+   retro_atomic_int_init(&strings->refs, 1);
+   return strings;
+}
+
+char *file_list_strings_dup(struct file_list_strings *strings,
+      const char *s)
+{
+   if (!strings || !s)
+      return NULL;
+   return file_list_strings_copy(strings, s, strlen(s));
+}
+
+char *file_list_strings_dup_len(struct file_list_strings *strings,
+      const char *s, size_t len)
+{
+   char *out;
+   if (!strings || !s || len == (size_t)-1)
+      return NULL;
+   if ((out = file_list_strings_alloc(strings, len + 1)))
+   {
+      memcpy(out, s, len);
+      out[len] = '\0';
+   }
+   return out;
+}
+
+static bool file_list_strings_contains(const struct file_list_strings *strings,
+      const char *s)
+{
+   const file_list_strings_block_t *block;
+   uintptr_t p = (uintptr_t)s;
+   /* Database rows can all point to the same label in an older block. */
+   if (s == strings->shared_label)
+      return true;
+   for (block = strings->head; block; block = block->next)
+      if (p - (uintptr_t)FILE_LIST_STRINGS_DATA(block) < block->size)
+         return true;
+   return false;
+}
+
+bool file_list_strings_has(const struct file_list_strings *strings,
+      const char *s)
+{
+   if (!strings || !s)
+      return false;
+   return file_list_strings_contains(strings, s)
+         || (strings->source && file_list_strings_contains(strings->source, s));
+}
+
+/* Only the list owner updates this hint. Retained readers use the
+ * read-only membership test above. Sequential rows usually come from
+ * the same source block, even on a playlist with many blocks. */
+static bool file_list_borrowed(struct file_list_strings *strings, const char *s)
+{
+   const file_list_strings_block_t *block = strings->source_hint;
+   uintptr_t p = (uintptr_t)s;
+   if (block && p - (uintptr_t)FILE_LIST_STRINGS_DATA(block) < block->size)
+      return true;
+   /* Reject generated titles outside the source range without a block walk. */
+   if (p < strings->source_lo || p >= strings->source_hi)
+      return false;
+   for (block = strings->source->head; block; block = block->next)
+      if (p - (uintptr_t)FILE_LIST_STRINGS_DATA(block) < block->size)
+      {
+         strings->source_hint = block;
+         return true;
+      }
+   return false;
+}
+
+void file_list_strings_retain(struct file_list_strings *strings)
+{
+   if (strings)
+      retro_atomic_fetch_add_int(&strings->refs, 1);
+}
+
+void file_list_strings_release(struct file_list_strings *strings)
+{
+   file_list_strings_block_t *block;
+   if (!strings || retro_atomic_fetch_sub_int(&strings->refs, 1) != 1)
+      return;
+   block = strings->head;
+   while (block)
+   {
+      file_list_strings_block_t *next = block->next;
+      free(block);
+      block = next;
+   }
+   file_list_strings_release(strings->source);
+   free(strings);
+}
+
+static void file_list_strings_free(file_list_t *list)
+{
+   file_list_strings_release(list->strings);
+   list->strings = NULL;
+}
+
+bool file_list_set_strings(file_list_t *list, size_t block_size)
+{
+   if (!list)
+      return false;
+   if (!list->strings)
+      list->strings = file_list_strings_new(block_size);
+   return list->strings != NULL;
+}
+
+bool file_list_borrow_strings(file_list_t *list, struct file_list_strings *source)
+{
+   struct file_list_strings *strings;
+   const file_list_strings_block_t *block;
+   if (!list || !source || source->source || !file_list_set_strings(list, 0))
+      return false;
+   strings = list->strings;
+   if (strings->source == source)
+      return true;
+   /* A retained store cannot itself acquire a source. This also
+    * prevents cycles and keeps the ownership chain one level deep. */
+   if (strings == source || strings->source
+         || retro_atomic_load_acquire_int(&strings->refs) != 1)
+      return false;
+   file_list_strings_retain(source);
+   strings->source = source;
+   strings->source_lo = (uintptr_t)-1;
+   strings->source_hi = 0;
+   for (block = source->head; block; block = block->next)
+   {
+      uintptr_t lo = (uintptr_t)FILE_LIST_STRINGS_DATA(block);
+      uintptr_t hi = lo + block->size;
+      if (lo < strings->source_lo)
+         strings->source_lo = lo;
+      if (hi > strings->source_hi)
+         strings->source_hi = hi;
+   }
+   return true;
+}
+
+/* Keep one commonly repeated label in the destination list's store. */
+const char *file_list_shared_label(file_list_t *list, const char *label)
+{
+   struct file_list_strings *strings;
+   if (!label || !*label || !file_list_set_strings(list, 256))
+      return label;
+   strings = list->strings;
+   if (!strings->shared_label || strcmp(strings->shared_label, label))
+      strings->shared_label = file_list_strings_dup(strings, label);
+   return strings->shared_label ? strings->shared_label : label;
+}
+
+static char *file_list_strdup(const file_list_t *list, const char *s)
 {
    if (!s)
       return NULL;
    if (!*s)
       return file_list_empty_str;
+   if (file_list_is_static(s))
+      return (char*)s;
+   if (list->strings)
+   {
+      char *out;
+      if (list->strings->source && file_list_borrowed(list->strings, s))
+         return (char*)s;
+      out = file_list_strings_copy(list->strings, s, strlen(s));
+      if (out)
+         return out;
+   }
    return strdup(s);
 }
 
-static void file_list_strfree(char *s)
+/* Both owned and borrowed blocks outlive the row. */
+static bool file_list_strings_keeps(struct file_list_strings *strings,
+      const char *s)
 {
-   if (s && s != file_list_empty_str)
+   return (strings->source && file_list_borrowed(strings, s))
+         || file_list_strings_contains(strings, s);
+}
+
+static INLINE void file_list_strfree(const file_list_t *list, char *s)
+{
+   if (     s
+         && s != file_list_empty_str
+         && !file_list_is_static(s)
+         && !(list->strings && file_list_strings_keeps(list->strings, s)))
       free(s);
+}
+
+static INLINE void file_list_clear_strings(const file_list_t *list,
+      struct item_file *item)
+{
+   /* Static and pooled rows may use the same text twice. */
+   if (item->path != item->label)
+      file_list_strfree(list, item->path);
+   file_list_strfree(list, item->label);
+   file_list_strfree(list, item->alt);
+   item->path  = NULL;
+   item->label = NULL;
+   item->alt   = NULL;
 }
 
 static bool file_list_deinitialize_internal(file_list_t *list)
@@ -70,18 +425,12 @@ static bool file_list_deinitialize_internal(file_list_t *list)
       file_list_free_userdata(list, i);
       file_list_free_actiondata(list, i);
 
-      file_list_strfree(list->list[i].path);
-      list->list[i].path  = NULL;
-
-      file_list_strfree(list->list[i].label);
-      list->list[i].label = NULL;
-
-      file_list_strfree(list->list[i].alt);
-      list->list[i].alt   = NULL;
+      file_list_clear_strings(list, &list->list[i]);
    }
    if (list->list)
       free(list->list);
    list->list = NULL;
+   file_list_strings_free(list);
    return true;
 }
 
@@ -95,10 +444,18 @@ bool file_list_reserve(file_list_t *list, size_t nitems)
    if (nitems == list->capacity)
       return true;
 
-   if (!(new_data = (struct item_file*)realloc(list->list, nitems * item_size)))
-      return false;
-
-   memset(&new_data[list->capacity], 0, item_size * (nitems - list->capacity));
+   if (!list->list)
+   {
+      /* Let the allocator supply zeroed pages for large initial reserves. */
+      if (!(new_data = (struct item_file*)calloc(nitems, item_size)))
+         return false;
+   }
+   else
+   {
+      if (!(new_data = (struct item_file*)realloc(list->list, nitems * item_size)))
+         return false;
+      memset(&new_data[list->capacity], 0, item_size * (nitems - list->capacity));
+   }
 
    list->list     = new_data;
    list->capacity = nitems;
@@ -107,7 +464,8 @@ bool file_list_reserve(file_list_t *list, size_t nitems)
 }
 
 /* Helper function to initialize item_file structure */
-static INLINE bool init_item_file(struct item_file *item,
+static INLINE bool init_item_file(const file_list_t *list,
+    struct item_file *item,
     const char *path, const char *label, unsigned type,
     size_t directory_ptr, size_t entry_idx)
 {
@@ -117,12 +475,13 @@ static INLINE bool init_item_file(struct item_file *item,
      * pass NULL path here via menu_entries_prepend when
      * msg_hash_to_str returns NULL for an enum that no active
      * language handler recognises. */
-    item->path          = file_list_strdup(path);
-    item->label         = file_list_strdup(label);
+    item->path          = file_list_strdup(list, path);
+    item->label         = list->strings && label == list->strings->shared_label
+       ? list->strings->shared_label : file_list_strdup(list, label);
     if ((path && !item->path) || (label && !item->label))
     {
-       file_list_strfree(item->path);
-       file_list_strfree(item->label);
+       /* At least one pointer is NULL on failure. */
+       file_list_strfree(list, item->path ? item->path : item->label);
        return false;
     }
     item->alt           = NULL;
@@ -156,7 +515,8 @@ bool file_list_insert(file_list_t *list,
          return false;
    }
 
-   if (!init_item_file(&item, path, label, type, directory_ptr, entry_idx))
+   if (!init_item_file(list, &item, path, label, type, directory_ptr,
+            entry_idx))
       return false;
 
    /* Shift elements to the right using memmove */
@@ -185,12 +545,57 @@ bool file_list_append(file_list_t *list,
          return false;
    }
 
-   if (!init_item_file(&list->list[idx], path, label,
+   if (!init_item_file(list, &list->list[idx], path, label,
             type, directory_ptr, entry_idx))
       return false;
 
    list->size++;
 
+   return true;
+}
+
+bool file_list_append_owned(file_list_t *list,
+      char *path, const char *label,
+      unsigned type, size_t directory_ptr,
+      size_t entry_idx)
+{
+   struct item_file *item;
+   size_t idx = list->size;
+   if (!path)
+      return file_list_append(list, NULL, label, type,
+            directory_ptr, entry_idx);
+   if (!*path)
+   {
+      /* Empty paths share one static string; the buffer goes now. */
+      if (!file_list_append(list, "", label, type, directory_ptr, entry_idx))
+         return false;
+      free(path);
+      return true;
+   }
+   if (idx >= list->capacity)
+   {
+      if (list->capacity > ((size_t)-1 - 1) / 2)
+         return false;
+      if (!file_list_reserve(list, list->capacity * 2 + 1))
+         return false;
+   }
+   item        = &list->list[idx];
+   /* A directory walk can already have placed the label in this
+    * list's store. Its lifetime then covers the whole row. */
+   item->label = label && *label && list->strings
+         && file_list_strings_has(list->strings, label)
+         ? (char*)label : file_list_strdup(list, label);
+   if (label && !item->label)
+      return false;
+   /* The heap string is the entry's from here: no copy made. */
+   item->path          = path;
+   item->alt           = NULL;
+   item->type          = type;
+   item->directory_ptr = (uint32_t)directory_ptr;
+   item->entry_idx     = entry_idx;
+   item->userdata      = NULL;
+   item->actiondata    = NULL;
+   list->size++;
    return true;
 }
 
@@ -211,14 +616,7 @@ void file_list_pop(file_list_t *list, size_t *directory_ptr)
       file_list_free_userdata  (list, list->size);
       file_list_free_actiondata(list, list->size);
 
-      file_list_strfree(list->list[list->size].path);
-      list->list[list->size].path  = NULL;
-
-      file_list_strfree(list->list[list->size].label);
-      list->list[list->size].label = NULL;
-
-      file_list_strfree(list->list[list->size].alt);
-      list->list[list->size].alt   = NULL;
+      file_list_clear_strings(list, &list->list[list->size]);
    }
 
    /* A list that never had an entry has no backing array to read a
@@ -243,10 +641,13 @@ bool file_list_deinitialize(file_list_t *list)
       return false;
    list->capacity = 0;
    list->size     = 0;
+   list->browser_status = 0;
+   list->browser_sortable = false;
+   list->browser_preview = false;
    return true;
 }
 
-void file_list_clear(file_list_t *list)
+static void file_list_clear_internal(file_list_t *list, bool actions)
 {
    size_t i;
 
@@ -255,17 +656,39 @@ void file_list_clear(file_list_t *list)
 
    for (i = 0; i < list->size; i++)
    {
-      file_list_strfree(list->list[i].path);
-      list->list[i].path  = NULL;
-
-      file_list_strfree(list->list[i].label);
-      list->list[i].label = NULL;
-
-      file_list_strfree(list->list[i].alt);
-      list->list[i].alt   = NULL;
+      struct item_file *item;
+      if (actions)
+         file_list_free_actiondata(list, i);
+      item = &list->list[i];
+      file_list_clear_strings(list, item);
    }
 
    list->size = 0;
+   list->browser_status = 0;
+   list->browser_sortable = false;
+   list->browser_preview = false;
+   /* Rewound only while no one else holds it: a holder keeps reading
+    * what is in its blocks */
+   if (list->strings)
+   {
+      if (retro_atomic_load_acquire_int(&list->strings->refs) == 1)
+         file_list_strings_rewind(list->strings);
+      else
+      {
+         file_list_strings_release(list->strings);
+         list->strings = file_list_strings_new(0);
+      }
+   }
+}
+
+void file_list_clear(file_list_t *list)
+{
+   file_list_clear_internal(list, false);
+}
+
+void file_list_clear_with_actiondata(file_list_t *list)
+{
+   file_list_clear_internal(list, true);
 }
 
 static void file_list_get_label_at_offset(const file_list_t *list, size_t idx,
@@ -291,7 +714,7 @@ void file_list_free_label(file_list_t *list, size_t idx)
 {
    if (!list || idx >= list->size)
       return;
-   file_list_strfree(list->list[idx].label);
+   file_list_strfree(list, list->list[idx].label);
    list->list[idx].label = NULL;
 }
 
@@ -300,8 +723,28 @@ void file_list_set_label_at_offset(file_list_t *list, size_t idx,
 {
    if (!list || !label)
       return;
-   file_list_strfree(list->list[idx].label);
-   list->list[idx].label = file_list_strdup(label);
+   file_list_strfree(list, list->list[idx].label);
+   list->list[idx].label = file_list_strdup(list, label);
+}
+
+char *file_list_alloc_alt(file_list_t *list, size_t idx, size_t len)
+{
+   char *out;
+   if (!list || idx >= list->size || len == (size_t)-1)
+      return NULL;
+   if (!len)
+      out = file_list_empty_str;
+   else
+   {
+      out = list->strings ? file_list_strings_alloc(list->strings, len + 1) : NULL;
+      if (!out && !(out = (char*)malloc(len + 1)))
+         return NULL;
+      out[len] = '\0';
+   }
+   if (list->list[idx].alt)
+      file_list_strfree(list, list->list[idx].alt);
+   list->list[idx].alt = out;
+   return out;
 }
 
 void file_list_set_alt_at_offset(file_list_t *list, size_t idx,
@@ -309,8 +752,8 @@ void file_list_set_alt_at_offset(file_list_t *list, size_t idx,
 {
    if (!list || !alt)
       return;
-   file_list_strfree(list->list[idx].alt);
-   list->list[idx].alt   = file_list_strdup(alt);
+   file_list_strfree(list, list->list[idx].alt);
+   list->list[idx].alt   = file_list_strdup(list, alt);
 }
 
 static int file_list_alt_cmp(const void *a_, const void *b_)
@@ -390,12 +833,13 @@ void file_list_free_userdata(const file_list_t *list, size_t idx)
 
 bool file_list_search(const file_list_t *list, const char *needle, size_t *idx)
 {
-   size_t i;
+   size_t i, needle_len;
    bool ret        = false;
 
-   if (!list)
+   if (!list || !list->size || !needle)
       return false;
 
+   needle_len = strlen(needle);
    for (i = 0; i < list->size; i++)
    {
       const char *str = NULL;
@@ -410,7 +854,7 @@ bool file_list_search(const file_list_t *list, const char *needle, size_t *idx)
             continue;
       }
 
-      if ((str = (const char *)compat_strcasestr(alt, needle)) == alt)
+      if ((str = compat_strcasestr_len(alt, needle, needle_len)) == alt)
       {
          /* Found match with first chars, best possible match. */
          *idx = i;

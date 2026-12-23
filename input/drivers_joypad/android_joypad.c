@@ -19,6 +19,7 @@
 #include "../../config.def.h"
 
 #include "../input_driver.h"
+#include "../include/input_pad_view.h"
 #include "../drivers_keyboard/keyboard_event_android.h"
 
 static const char *android_joypad_name(unsigned pad)
@@ -28,78 +29,34 @@ static const char *android_joypad_name(unsigned pad)
 
 static void *android_joypad_init(void *data) { return (void*)-1; }
 
-static int32_t android_joypad_button_state(
-      struct android_app *android_app,
-      uint8_t *buf,
-      unsigned port, uint16_t joykey)
+/* Each pad's view, filled in android_input.c's poll: lent to the
+ * readers until the next */
+static const input_pad_view_t *android_joypad_view(unsigned port)
 {
-   unsigned hat_dir = GET_HAT_DIR(joykey);
-
-   if (hat_dir)
-   {
-      unsigned h = GET_HAT(joykey);
-      if (h > 0)
-         return 0;
-
-      switch (hat_dir)
-      {
-         case HAT_LEFT_MASK:
-            return (android_app->hat_state[port][0] == -1);
-         case HAT_RIGHT_MASK:
-            return (android_app->hat_state[port][0] ==  1);
-         case HAT_UP_MASK:
-            return (android_app->hat_state[port][1] == -1);
-         case HAT_DOWN_MASK:
-            return (android_app->hat_state[port][1] ==  1);
-         default:
-            break;
-      }
-      /* hat requested and no hat button down */
-   }
-   else if (joykey < LAST_KEYCODE)
-      return BIT_GET(buf, joykey);
-   return 0;
+   if (port >= DEFAULT_MAX_PADS)
+      return NULL;
+   return android_input_pad_view(port);
 }
 
 static int32_t android_joypad_button(unsigned port, uint16_t joykey)
 {
-   struct android_app *android_app = (struct android_app*)g_android;
-   uint8_t *buf;
-
-   if (port >= DEFAULT_MAX_PADS)
-      return 0;
-   buf = android_keyboard_state_get(port);
-
-   return android_joypad_button_state(android_app, buf, port, joykey);
+   const input_pad_view_t *v = android_joypad_view(port);
+   return v ? input_pad_view_button(v, joykey) : 0;
 }
 
-static int16_t android_joypad_axis_state(
-      struct android_app *android_app,
-      unsigned port, uint32_t joyaxis)
+static void android_joypad_get_buttons(unsigned port, input_bits_t *state)
 {
-   if (AXIS_NEG_GET(joyaxis) < MAX_AXIS)
-   {
-      int16_t val = android_app->analog_state[port][AXIS_NEG_GET(joyaxis)];
-      if (val < 0)
-         return val;
-   }
-   else if (AXIS_POS_GET(joyaxis) < MAX_AXIS)
-   {
-      int16_t val = android_app->analog_state[port][AXIS_POS_GET(joyaxis)];
-      if (val > 0)
-         return val;
-   }
-   return 0;
+   const input_pad_view_t *v = android_joypad_view(port);
+   if (v)
+      *state = v->buttons;
+   else
+      BIT256_CLEAR_ALL_PTR(state);
 }
 
 static int16_t android_joypad_axis(unsigned port, uint32_t joyaxis)
 {
-   struct android_app *android_app = (struct android_app*)g_android;
-
-   if (port >= DEFAULT_MAX_PADS)
-      return 0;
-
-   return android_joypad_axis_state(android_app, port, joyaxis);
+   const input_pad_view_t *v = android_joypad_view(port);
+   return v ? input_pad_view_axis(v, joyaxis) : 0;
 }
 
 static int16_t android_joypad_state(
@@ -108,37 +65,8 @@ static int16_t android_joypad_state(
       const uint32_t *joyaxes,
       unsigned port)
 {
-   int i;
-   int16_t ret                          = 0;
-   struct android_app *android_app      = (struct android_app*)g_android;
-   uint8_t *buf;
-   uint16_t port_idx                    = joypad_info->joy_idx;
-
-   if (port_idx >= DEFAULT_MAX_PADS)
-      return 0;
-
-   buf = android_keyboard_state_get(port_idx);
-
-   for (i = 0; i < RARCH_FIRST_CUSTOM_BIND; i++)
-   {
-      const uint64_t joykey = joykeys[i];
-
-      const uint32_t joyaxis = joyaxes[i];
-
-      if ((uint16_t)joykey != NO_BTN
-            && android_joypad_button_state(
-               android_app,
-               buf,
-               port_idx, (uint16_t)joykey))
-         ret |= (1 << i);
-      else if (joyaxis != AXIS_NONE
-            && ((float)abs(android_joypad_axis_state(
-               android_app, port_idx, joyaxis))
-               / 0x8000) > joypad_info->axis_threshold)
-         ret |= (1 << i);
-   }
-
-   return ret;
+   const input_pad_view_t *v = android_joypad_view(joypad_info->joy_idx);
+   return v ? input_pad_view_state(v, joypad_info, joykeys, joyaxes) : 0;
 }
 
 static void android_joypad_poll(void) { }
@@ -155,10 +83,14 @@ static void android_joypad_destroy(void)
 
    for (i = 0; i < DEFAULT_MAX_PADS; i++)
    {
+      input_pad_view_t *v = android_input_pad_view(i);
       for (j = 0; j < 2; j++)
-         android_app->hat_state[i][j]    = 0;
-      for (j = 0; j < MAX_AXIS; j++)
-         android_app->analog_state[i][j] = 0;
+         android_app->hat_state[i][j] = 0;
+      if (v)
+      {
+         memset(v->axes, 0, sizeof(v->axes));
+         v->hats = 0;
+      }
    }
 
    for (i = 0; i < MAX_USERS; i++)
@@ -178,10 +110,7 @@ static void android_input_set_rumble_internal(
       int      id,
       enum retro_rumble_effect effect)
 {
-   JNIEnv *env = (JNIEnv*)jni_thread_getenv();
-
-   if (!env)
-      return;
+   JNIEnv *env;
 
    /* Update the per-channel state independently. */
    if (effect == RETRO_RUMBLE_STRONG)
@@ -189,98 +118,34 @@ static void android_input_set_rumble_internal(
    else if (effect == RETRO_RUMBLE_WEAK)
       *last_strength_weak  = strength;
 
-   /* USB HID raw-output path.
-    *
-    * doVibrateUSB sends an output report directly to the controller via
-    * UsbManager, bypassing the Android HID driver stack. This is required
-    * for USB-connected DS4/DualSense controllers where the HID driver exposes
-    * only 1 vibrator instead of the 2 the hardware has.
-    *
-    * Returns true if the HID report was sent successfully, in which case we
-    * skip the VibratorManager path. Falls back gracefully on unknown VID/PID,
-    * permission denial, or transfer failure.
-    *
-    * id == -1 is the device-vibration sentinel (not a controller); skip it. */
-   if (id != -1 && g_android->doVibrateUSB)
-   {
-      int      strong_usb;
-      int      weak_usb;
-      uint16_t new_combined_usb;
-      jboolean usb_handled;
-
-      strong_usb      = (int)((255.0f / 65535.0f) * (float)*last_strength_strong);
-      weak_usb        = (int)((255.0f / 65535.0f) * (float)*last_strength_weak);
-      new_combined_usb = (uint16_t)((strong_usb << 8) | weak_usb);
-
-      if (new_combined_usb != *last_strength)
-      {
-         CALL_BOOLEAN_METHOD_PARAM(env, usb_handled,
-               g_android->activity->clazz,
-               g_android->doVibrateUSB,
-               (jint)id, (jint)strong_usb, (jint)weak_usb);
-
-         if (usb_handled != JNI_FALSE)
-         {
-            *last_strength = new_combined_usb;
-            return;
-         }
-      }
-      else
-         return; /* No change; assume last USB send is still active. */
-      /* Fall through to VibratorManager path. */
-   }
-
-   /* Controller dual-motor path (Android 12+):
-    *
-    * doVibrateJoypad receives both channels separately so the Java side
-    * can drive each controller motor independently via VibratorManager.
-    *
-    * The old code OR-merged strong | weak into a single amplitude before
-    * calling doVibrate, which destroyed motor separation and made the
-    * weak (small/high-freq) and strong (large/low-freq) motors feel
-    * identical. */
    if (id >= 0 && g_android->doVibrateJoypad)
    {
-      /* Normalize the 0–65535 libretro range into 0–255 Android amplitude.
-       * Storing first avoids the JNI zero-value bug noted below. */
-      int strong_final = (int)((255.0f / 65535.0f) * (float)*last_strength_strong);
-      int weak_final   = (int)((255.0f / 65535.0f) * (float)*last_strength_weak);
+      int strong = (int)((255.0f / 65535.0f) * (float)*last_strength_strong);
+      int weak   = (int)((255.0f / 65535.0f) * (float)*last_strength_weak);
+      uint16_t combined = (uint16_t)((strong << 8) | weak);
 
-      /* Pack both 0–255 amplitudes into the uint16_t for change detection:
-       * high byte = strong amplitude, low byte = weak amplitude. */
-      uint16_t new_combined = (uint16_t)((strong_final << 8) | weak_final);
+      if (combined == *last_strength || !(env = jni_thread_getenv()))
+         return;
 
-      if (new_combined != *last_strength)
-      {
-         CALL_VOID_METHOD_PARAM(env, g_android->activity->clazz,
-               g_android->doVibrateJoypad, (jint)id,
-               (jint)strong_final, (jint)weak_final, (jint)0);
-
-         *last_strength = new_combined;
-      }
-      return;
+      /* Java tries USB HID first, then the platform vibrators. */
+      CALL_VOID_METHOD_PARAM(env, g_android->activity->clazz,
+            g_android->doVibrateJoypad, (jint)id, (jint)strong, (jint)weak);
+      *last_strength = combined;
    }
-
-   /* Legacy single-vibrator fallback:
-    * - Device vibration path (id == -1)
-    * - Android < 12 builds where doVibrateJoypad is unavailable
-    * OR-merge preserves the original behavior for these cases so that
-    * controllers still rumble rather than going completely silent. */
+   else
    {
-      uint16_t new_strength = *last_strength_strong | *last_strength_weak;
+      /* Device vibration and the legacy single-vibrator fallback. */
+      uint16_t combined = *last_strength_strong | *last_strength_weak;
+      int amplitude;
 
-      if (new_strength != *last_strength)
-      {
-         /* trying to send this value as a JNI param without
-          * storing it first was causing 0 to be seen on the other side ?? */
-         int strength_final   = (255.0f / 65535.0f) * (float)new_strength;
+      if (combined == *last_strength || !(env = jni_thread_getenv()))
+         return;
 
-         CALL_VOID_METHOD_PARAM(env, g_android->activity->clazz,
-               g_android->doVibrate, (jint)id, (jint)RETRO_RUMBLE_STRONG,
-               (jint)strength_final, (jint)0);
-
-         *last_strength = new_strength;
-      }
+      amplitude = (int)((255.0f / 65535.0f) * (float)combined);
+      CALL_VOID_METHOD_PARAM(env, g_android->activity->clazz,
+            g_android->doVibrate, (jint)id, (jint)RETRO_RUMBLE_STRONG,
+            (jint)amplitude, (jint)0);
+      *last_strength = combined;
    }
 }
 
@@ -328,7 +193,7 @@ input_device_driver_t android_joypad = {
    android_joypad_destroy,
    android_joypad_button,
    android_joypad_state,
-   NULL,
+   android_joypad_get_buttons,
    android_joypad_axis,
    android_joypad_poll,
    android_joypad_rumble,
@@ -337,4 +202,9 @@ input_device_driver_t android_joypad = {
    NULL, /* get_sensor_input */
    android_joypad_name,
    "android",
+   NULL, /* get_bt_host */
+   NULL, /* set_bt_host */
+   NULL, /* survives_video */
+   NULL, /* set_player */
+   android_joypad_view
 };

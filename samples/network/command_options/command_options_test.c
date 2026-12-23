@@ -1,4 +1,5 @@
 /* Real option handlers and runloop setters, with driver events counted. */
+#include <locale.h>
 #include <stdio.h>
 #include <string.h>
 #include <string/stdstring.h>
@@ -6,6 +7,7 @@
 #include "../../../configuration.h"
 #include "../../../command.h"
 #include "../../../core_info.h"
+#include "../../../core_session.h"
 #include "../../../driver.h"
 #include "../../../runloop.h"
 #include "../../../paths.h"
@@ -34,6 +36,23 @@ static char reply[1024];
 #define CHECK(test) do { if (!(test)) { \
    fprintf(stderr, "FAIL line %u: %s\n", (unsigned)__LINE__, #test); \
    failures++; } } while (0)
+
+/* the volume setter's on-screen message and its log, and the driver */
+static unsigned volume_sets;
+static float    volume_set;
+const char *msg_hash_to_str(enum msg_hash_enums msg) { (void)msg; return "msg"; }
+void RARCH_LOG(const char *fmt, ...) { (void)fmt; }
+void audio_set_float(enum audio_action action, float val)
+{
+   if (action == AUDIO_ACTION_VOLUME_GAIN)
+   {
+      volume_sets++;
+      volume_set = val;
+   }
+}
+void ui_companion_driver_msg_queue_push(const char *msg, unsigned priority,
+      unsigned duration, bool flush)
+{ (void)msg; (void)priority; (void)duration; (void)flush; }
 
 settings_t *config_get_ptr(void) { return &settings; }
 input_driver_state_t *input_state_get_ptr(void) { return &input_st; }
@@ -88,6 +107,13 @@ void audio_driver_fastforward_end(void)
 { CHECK(nonblock_updates == 1); ff_ends++; }
 bool netplay_driver_ctl(enum rarch_netplay_ctl_state state, void *data)
 { (void)data; CHECK(state == RARCH_NETPLAY_CTL_ALLOW_TIMESKIP); return allow_timeskip; }
+#if defined(CORE_INSTANCE_HAVE_CONSOLES) && defined(HAVE_DYNAMIC)
+unsigned core_session_count;
+#endif
+bool core_session_linked(void) { return false; }
+/* no session: no link */
+bool core_session_link_interface(unsigned console, void *data)
+{ (void)console; (void)data; return false; }
 
 bool command_event(enum event_command event, void *data)
 {
@@ -140,8 +166,8 @@ bool core_option_manager_get_val_idx(core_option_manager_t *opt,
       size_t idx, const char *val, size_t *val_idx)
 {
    size_t i;
-   for (i = 0; i < opt->opts[idx].vals->size; i++)
-      if (string_is_equal(opt->opts[idx].vals->elems[i].data, val))
+   for (i = 0; i < opt->opts[idx].num_values; i++)
+      if (string_is_equal(opt->opts[idx].vals[i].value, val))
       {
          *val_idx = i;
          return true;
@@ -270,31 +296,27 @@ int main(void)
    CHECK(!cmd.state[RARCH_SLOWMOTION_KEY]);
 
    {
-      static struct string_list_elem res_vals[3];
-      static struct string_list_elem fps_vals[2];
-      static struct string_list res_list;
-      static struct string_list fps_list;
+      static struct retro_core_option_value res_vals[3];
+      static struct retro_core_option_value fps_vals[2];
       static struct core_option opts[2];
       static core_option_manager_t mgr;
 
       CHECK(!command_get_core_option(&cmd, ""));
       CHECK(cmd.error && strstr(reply, "has no options"));
 
-      res_vals[0].data = (char*)"320x240";
-      res_vals[1].data = (char*)"640x480";
-      res_vals[2].data = (char*)"1280x960 (slow)";
-      res_list.elems   = res_vals;
-      res_list.size    = 3;
-      fps_vals[0].data = (char*)"disabled";
-      fps_vals[1].data = (char*)"enabled";
-      fps_list.elems   = fps_vals;
-      fps_list.size    = 2;
+      res_vals[0].value = (char*)"320x240";
+      res_vals[1].value = (char*)"640x480";
+      res_vals[2].value = (char*)"1280x960 (slow)";
+      fps_vals[0].value = (char*)"disabled";
+      fps_vals[1].value = (char*)"enabled";
       opts[0].key      = (char*)"core_resolution";
       opts[0].desc     = (char*)"Internal resolution";
-      opts[0].vals     = &res_list;
+      opts[0].vals     = res_vals;
+      opts[0].num_values = ARRAY_SIZE(res_vals);
       opts[1].key      = (char*)"core_fps";
       opts[1].desc     = (char*)"Show FPS";
-      opts[1].vals     = &fps_list;
+      opts[1].vals     = fps_vals;
+      opts[1].num_values = ARRAY_SIZE(fps_vals);
       opts[1].index    = 1;
       mgr.opts         = opts;
       mgr.size         = 2;
@@ -328,22 +350,22 @@ int main(void)
 
    {
       static uint8_t wram[16];
-      static rarch_memory_descriptor_t descs[2];
+      static struct retro_memory_descriptor descs[2];
 
       cmd.error = false;
       CHECK(!command_get_memory_map(&cmd, ""));
       CHECK(cmd.error && strstr(reply, "no memory map"));
 
-      descs[0].core.flags     = RETRO_MEMDESC_SYSTEM_RAM;
-      descs[0].core.ptr       = wram;
-      descs[0].core.start     = 0x7e0000;
-      descs[0].core.len       = sizeof(wram);
-      descs[0].core.addrspace = "WRAM";
-      descs[1].core.flags     = RETRO_MEMDESC_CONST | RETRO_MEMDESC_BIGENDIAN;
-      descs[1].core.start     = 0x8000;
-      descs[1].core.select    = 0xff8000;
-      descs[1].core.disconnect= 0x7f0000;
-      descs[1].core.len       = 0x400000;
+      descs[0].flags     = RETRO_MEMDESC_SYSTEM_RAM;
+      descs[0].ptr       = wram;
+      descs[0].start     = 0x7e0000;
+      descs[0].len       = sizeof(wram);
+      descs[0].addrspace = "WRAM";
+      descs[1].flags     = RETRO_MEMDESC_CONST | RETRO_MEMDESC_BIGENDIAN;
+      descs[1].start     = 0x8000;
+      descs[1].select    = 0xff8000;
+      descs[1].disconnect= 0x7f0000;
+      descs[1].len       = 0x400000;
       runloop_st->system.mmaps.descriptors     = descs;
       runloop_st->system.mmaps.num_descriptors = 2;
 
@@ -411,6 +433,38 @@ int main(void)
    CHECK(!command_set_input(&cmd, "1 start 1"));
    CHECK(cmd.error && !input_st.cmd_input);
    hardcore = false;
+
+   /* the volume: set outright, held to its range, read with '.' in
+    * any locale, and stored as the value sent rather than a sum */
+   settings.floats.audio_volume = 0.0f;
+   volume_sets                  = 0;
+   CHECK(set(&cmd, "volume -6.5"));
+   CHECK(!strcmp(reply, "volume\t-6.5\n"));
+   CHECK(settings.floats.audio_volume == -6.5f);
+   CHECK(volume_sets == 1 && volume_set == -6.5f);
+   CHECK(set(&cmd, "volume -6.5"));
+   CHECK(volume_sets == 1);
+   CHECK(set(&cmd, "volume 0.1"));
+   CHECK(settings.floats.audio_volume == 0.1f && volume_set == 0.1f);
+   CHECK(set(&cmd, "volume -80") && settings.floats.audio_volume == -80.0f);
+   CHECK(set(&cmd, "volume 12") && settings.floats.audio_volume == 12.0f);
+   volume_sets = 0;
+   CHECK(!set(&cmd, "volume 12.5") && cmd.error);
+   CHECK(!set(&cmd, "volume -80.5") && cmd.error);
+   CHECK(!set(&cmd, "volume nan") && cmd.error);
+   CHECK(!set(&cmd, "volume loud") && cmd.error);
+   CHECK(!set(&cmd, "volume 3dB") && cmd.error);
+   CHECK(!set(&cmd, "volume -6,5") && cmd.error);
+   CHECK(!set(&cmd, "volume on") && cmd.error);
+   CHECK(volume_sets == 0 && settings.floats.audio_volume == 12.0f);
+   if (setlocale(LC_NUMERIC, "de_DE.UTF-8") || setlocale(LC_NUMERIC, "de_DE"))
+   {
+      CHECK(set(&cmd, "volume -3.5"));
+      CHECK(settings.floats.audio_volume == -3.5f);
+      setlocale(LC_NUMERIC, "C");
+   }
+   CHECK(command_get_option(&cmd, "volume"));
+   CHECK(!strncmp(reply, "volume\t", 7));
 
    printf("command_options: %s\n", failures ? "FAIL" : "PASS");
    return failures ? 1 : 0;

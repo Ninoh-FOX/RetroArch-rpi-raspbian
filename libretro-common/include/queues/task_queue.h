@@ -277,7 +277,8 @@ struct retro_task
    /**
     * Pointer to arbitrary data, intended for state that exists for the task's lifetime.
     * If owned by the task, it should be cleaned up within \c cleanup.
-    * Not modified or freed by the task queue.
+    * Separately allocated state is never freed by the queue. Storage from
+    * \c task_init_with_state is released with the task.
     */
    void *state;
 
@@ -432,6 +433,10 @@ struct retro_task
     * task queue, read and written under its running lock.
     */
    bool busy;
+
+   /** @private Predecessor cached by the checking thread only.
+    * NULL also covers a task whose predecessor is not yet known. */
+   retro_task_t *live_prev;
 };
 
 /**
@@ -549,8 +554,8 @@ void *task_queue_retriever_info_next(task_retriever_info_t **link);
  * May be \c NULL, in which case this function does nothing.
  * The list, its nodes, and its elements will all be freed.
  *
- * If the list's elements must be cleaned up with anything besides \c free,
- * then the caller must do that itself before invoking this function.
+ * Each node owns its inline result. Release any resources held inside
+ * a result before this call, but do not free the result separately.
  */
 void task_queue_retriever_info_free(task_retriever_info_t *list);
 
@@ -623,6 +628,8 @@ typedef struct task_progress_snapshot
    char *error;
    uint8_t flags;
    int8_t progress;
+   /* Byte count, or UINT16_MAX when the title needs measuring. */
+   uint16_t title_len;
 } task_progress_snapshot_t;
 
 /* Copies display properties, the strings under their lock. The flags
@@ -855,6 +862,10 @@ void task_queue_set_parallel_workers(unsigned count);
  * way.  Such a find can miss a task, its own thread's held push
  * included, so a push it guards against may be made twice.
  *
+ * A task is found until its callback has run, on every runner.  From a
+ * handler or callback on the unthreaded queue it misses the tasks that
+ * check has taken off the queue.
+ *
  * @param find_data Parameters for the search.
  * Behavior is undefined if \c NULL.
  * @return \c true if \c find_data::func returned \c true for any task.
@@ -1020,14 +1031,17 @@ void task_queue_init(bool threaded, retro_task_queue_msg_t msg_push);
  * however long the callbacks took. With a budget, a check retires at
  * least one task, then stops once @retire_max tasks or @retire_usec
  * microseconds have gone by; the rest stay queued, still findable,
- * for the next check.
+ * for the next check. On the lock-free runner a reader can delay
+ * cleanup past retirement. Once safe, those cleanups get a separate
+ * allowance with the same limits. While a backlog remains, each check
+ * retires at most one new task. Waits drain eligible cleanups in full.
  *
- * Handlers (unthreaded queue only): task handlers run on the checking
- * thread, one call per running task per check. With a budget, a check
- * runs at least one due handler, then stops once @handler_usec has
- * gone by; the tasks not run keep their place at the front of the
- * queue so the list rotates rather than starving its tail. On the
- * threaded queue handlers run on the worker and this bound is unused.
+ * The handler budget applies to handlers on the checking thread:
+ * all handlers on the unthreaded queue and RETRO_TASK_FLG_MAIN_THREAD
+ * handlers on the threaded queue. A check runs at least one due
+ * handler, then stops once @handler_usec has elapsed. Unvisited ready
+ * tasks go ahead of those that yielded, so a busy queue rotates.
+ * Worker handlers are outside this budget.
  *
  * Zero for any bound means unbounded, which is the default and the
  * behaviour before budgets existed.
@@ -1079,6 +1093,16 @@ void task_queue_set_slow_handler_cb(retro_task_slow_handler_t cb,
  * or \c NULL if allocation fails.
  */
 retro_task_t *task_init(void);
+
+/**
+ * Like \c task_init, with \c state_size uninitialized bytes immediately
+ * after the task. The state pointer is NULL for zero bytes. Use only for
+ * types whose alignment requirement does not exceed that of retro_task_t.
+ * Initialize state before pushing. Cleanup must release any resources it
+ * owns, but must never free or reallocate the trailing storage itself.
+ * Returns NULL on size overflow or allocation failure.
+ */
+retro_task_t *task_init_with_state(size_t state_size);
 
 RETRO_END_DECLS
 

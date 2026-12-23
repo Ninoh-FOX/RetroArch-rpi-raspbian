@@ -35,6 +35,23 @@ bool autosave_init(bool compress_files, unsigned autosave_interval);
 
 void autosave_deinit(void);
 
+/* A session's consoles 1+; console 0's saves are the functions without
+ * _console. */
+struct save_console;
+
+struct save_console *save_console_new(void);
+void save_console_free(struct save_console *save);
+bool event_load_save_files_console(unsigned console,
+      bool is_sram_load_disabled);
+void path_init_savefile_new_console(unsigned console);
+void path_init_savefile_rtc_console(unsigned console,
+      const char *savefile_path);
+void path_deinit_savefile_console(unsigned console);
+void savefile_add(const char *path, unsigned type);
+size_t savefile_count_console(unsigned console);
+/* index must be below savefile_count_console(console). */
+unsigned savefile_memory_type(unsigned console, size_t index);
+
 RETRO_END_DECLS
 
 #endif

@@ -31,6 +31,13 @@ RETRO_BEGIN_DECLS
 
 struct wp_presentation;
 
+typedef struct wl_present_feedback
+{
+   struct wp_presentation_feedback *feedback;
+   struct wl_list link;
+   bool overflow;
+} wl_present_feedback_t;
+
 /* Presentation-time feedback (wp_presentation). The feedback objects
  * live on their own event queue, which only the thread presenting
  * frames dispatches, so their events never run on the thread that
@@ -42,10 +49,14 @@ typedef struct wl_present
    struct wp_presentation *presentation;
    struct wl_event_queue  *queue;
    struct wl_list          feedbacks;
+   /* Requests past the inline capacity still get compositor feedback. */
+   wl_present_feedback_t   feedback_slots[16];
    clockid_t               clock_id;
    /* The compositor's clock is one clock_gettime can read */
    bool                    clock;
    bool                    presented;
+   /* The last frame presented was not held for a vblank: it tore */
+   bool                    tearing;
 } wl_present_t;
 
 /* From the registry listener. */
@@ -75,10 +86,10 @@ typedef struct wl_frame
 void wl_frame_request(wl_frame_t *frame, struct wl_display *dpy,
       struct wl_surface *surface);
 
-/* Waits for it until 'deadline' (cpu_features_get_time_usec); true if
- * it came. Nothing is left pending either way. */
+/* Waits for it at most 'timeout_us', held on marks; true if it came.
+ * Nothing is left pending either way. */
 bool wl_frame_wait(wl_frame_t *frame, struct wl_display *dpy,
-      retro_time_t deadline);
+      retro_time_t timeout_us);
 
 void wl_frame_cancel(wl_frame_t *frame);
 

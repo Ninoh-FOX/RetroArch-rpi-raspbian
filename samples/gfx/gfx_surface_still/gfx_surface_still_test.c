@@ -6,20 +6,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <formats/image_narrow.h>
 
 #include <queues/task_queue.h>
 #include <rthreads/rthreads.h>
 #include <retro_timers.h>
 #include <features/features_cpu.h>
+#include <retro_atomic.h>
 
 #include "gfx/video_driver.h"
 #include "gfx/video_thread_wrapper.h"
 #include "gfx/gfx_surface.h"
 #include <formats/image_yuv_blit.h>
 
+#undef memcpy
+
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { failures++; \
    printf("[FAIL] " __VA_ARGS__); printf("\n"); } } while (0)
+
+static retro_atomic_ptr_t st_copy_target;
+static retro_atomic_int_t st_copy_size, st_copy_bytes;
+
+void *gfx_surface_still_copy(void *dest, const void *src, size_t size)
+{
+   uintptr_t target = (uintptr_t)retro_atomic_load_acquire_ptr(&st_copy_target);
+   size_t length = (size_t)retro_atomic_load_acquire_int(&st_copy_size);
+   if (target && (uintptr_t)dest >= target
+         && (uintptr_t)dest - target < length)
+      retro_atomic_fetch_add_int(&st_copy_bytes, (int)size);
+   return memcpy(dest, src, size);
+}
 
 /* --- stub driver ------------------------------------------------- */
 static uintptr_t st_next = 1;
@@ -57,8 +74,14 @@ static void st_saw(void *data)
    }
    if (ti && ti->pixels && ti->width && ti->height)
    {
+      size_t pitch = (size_t)ti->width * (ti->fp16 ? 8 : 4);
+      unsigned k;
+      for (k = 0; k < 2; k++)
+         if (ti->pixels == st_lent_pixels[k] && st_lend_pitch[k])
+            pitch = st_lend_pitch[k];
       st_px_first = ti->pixels[0];
-      st_px_last  = ti->pixels[(size_t)ti->width * ti->height * (ti->fp16 ? 2 : 1) - 1];
+      st_px_last  = ti->pixels[(ti->height - 1) * pitch / sizeof(uint32_t)
+            + ti->width * (ti->fp16 ? 2 : 1) - 1];
    }
 }
 
@@ -122,6 +145,14 @@ enum video_texture_update video_driver_texture_update(uintptr_t id,
 }
 
 bool video_driver_texture_can_update(void) { return true; }
+static unsigned st_batches;
+
+uintptr_t video_thread_run_blocking(custom_command_method_t func, void *data)
+{
+   st_batches++;
+   return func(data);
+}
+
 bool video_driver_thread_wrapper_active(void) { return st_async != 0; }
 bool task_is_on_main_thread(void) { return true; }
 unsigned video_driver_get_disp_flags(void) { return 0; }
@@ -310,12 +341,17 @@ bool image_texture_load_buffer_request(struct texture_image *img,
       const image_texture_request_t *req,
       bool (*should_abort)(void *ud), void *ud)
 {
-   (void)img; (void)type; (void)s; (void)len; (void)req;
-   (void)should_abort; (void)ud;
-   return false;
+   return type == IMAGE_TYPE_PNG && s && len == 1
+      && image_texture_load_request(img, "16", req, should_abort, ud);
 }
 
-void image_texture_narrow_10bit(struct texture_image *img) { (void)img; }
+void image_texture_narrow_10bit(struct texture_image *img)
+{
+   if (!img || !img->pix10 || !img->pixels) return;
+   image_texture_narrow_10bit_row(img->pixels, img->pixels,
+         (size_t)img->width * img->height, img->supports_rgba);
+   img->pix10 = false;
+}
 
 void image_texture_free(struct texture_image *img)
 {
@@ -448,9 +484,19 @@ static void st_compressed_stills(void)
 
 /* The path of slot @i in the set lane: "<8 + i>.png", but slot 3's
  * file does not exist and slot 5 has no still */
+static void st_set_work(void *data)
+{
+   unsigned *calls = (unsigned*)data;
+   CHECK(st_batches == 0, "work ran after uploads started");
+   (*calls)++;
+}
+
 static void st_set_path(unsigned i, void *ud, char *buf, size_t len)
 {
    (void)ud;
+   /* Leave a previously populated path buffer untouched on reuse. */
+   if (i == 64)
+      return;
    if (i == 3)
       snprintf(buf, len, "missing.png");
    else
@@ -463,9 +509,17 @@ static void st_abandon_import(void *owner, uint64_t done, uint64_t value)
          "retired import lost its release destination");
    st_abandoned++;
 }
+static void st_plane_released(void *user, gfx_surface_t *surface, unsigned slot)
+{
+   (void)surface;
+   *(unsigned*)user = slot;
+}
+
+static unsigned st_last_released;
 static void st_release_import(void *user, gfx_surface_t *surface, unsigned slot)
 {
-   (void)user; (void)surface; (void)slot;
+   (void)user; (void)surface;
+   st_last_released = slot;
    st_released++;
 }
 static void st_retired_imports(void)
@@ -619,8 +673,14 @@ static void st_pitched_lending(void)
       old = s->handle;
       unloaded = st_unloads;
       s->filter = TEXTURE_FILTER_NEAREST;
+      retro_atomic_store_release_int(&st_copy_bytes, 0);
+      retro_atomic_store_release_int(&st_copy_size, format ? 128 : 64);
+      retro_atomic_store_release_ptr(&st_copy_target, s->own_slots[0]);
       gfx_surface_submit(s, 0, false);
       st_flush();
+      retro_atomic_store_release_ptr(&st_copy_target, NULL);
+      CHECK(retro_atomic_load_acquire_int(&st_copy_bytes) == (format ? 128 : 64),
+            "packed replacement copied the submitted slot more than once");
       CHECK(!st_load_lent && st_px_first == 0x100 && st_px_last == 0x100 + (format ? 32 : 16) - 1,
             "replacement load did not repack padded rows");
       if (active)
@@ -655,14 +715,186 @@ static void st_pitched_lending(void)
       CHECK(gfx_surface_slot_writable(s, 0) && s->pitch[0] == 32,
             "one-slot pitch did not follow spare");
       for (i = 0; i < 16; i++) pixels[i] = i + 0x300;
-      gfx_surface_submit_pixels(s, pixels, false);
+      gfx_surface_submit_pixels_held(s, 0, pixels, false);
       CHECK(st_lent_pixels[1][8] == 0x304 && st_lent_pixels[1][24] == 0x30c,
             "external canvas was not copied row by row");
       st_lend_busy = 0;
+      s->filter = TEXTURE_FILTER_NEAREST;
+      retro_atomic_store_release_int(&st_copy_bytes, 0);
+      retro_atomic_store_release_int(&st_copy_size, 64);
+      retro_atomic_store_release_ptr(&st_copy_target, s->own_slots[0]);
+      gfx_surface_submit(s, 0, false);
+      retro_atomic_store_release_ptr(&st_copy_target, NULL);
+      CHECK(retro_atomic_load_acquire_int(&st_copy_bytes) == 64,
+            "one-slot replacement recopied its packed frame");
+      CHECK(s->own_slots[0][0] == 0x300 && s->own_slots[0][15] == 0x30f,
+            "one-slot replacement lost pixels");
       gfx_surface_free(s);
       st_lend = false;
       st_lend_pitch[0] = st_lend_pitch[1] = 0;
    }
+   for (threaded = 0; threaded < 2; threaded++)
+   {
+      gfx_surface_t *s;
+      st_async = (int)threaded;
+      st_lend = true;
+      s = gfx_surface_new(VIDEO_SCALE_PACK(4, 4), 1, IMAGE_PIXFMT_8888,
+            TEXTURE_FILTER_LINEAR, NULL, NULL);
+      if (!s) continue;
+      gfx_surface_submit(s, 0, false);
+      st_flush();
+      gfx_surface_submit(s, 0, false);
+      st_flush();
+      CHECK(s->lent, "tight replacement was not lent");
+      st_pitched_write(s, 0, 0x400);
+      s->filter = TEXTURE_FILTER_NEAREST;
+      retro_atomic_store_release_int(&st_copy_bytes, 0);
+      retro_atomic_store_release_int(&st_copy_size, 64);
+      retro_atomic_store_release_ptr(&st_copy_target, s->own_slots[0]);
+      gfx_surface_submit(s, 0, false);
+      st_flush();
+      retro_atomic_store_release_ptr(&st_copy_target, NULL);
+      CHECK(retro_atomic_load_acquire_int(&st_copy_bytes) == 64,
+            "tight replacement did not preserve its frame once");
+      CHECK(s->own_slots[0][0] == 0x400 && s->own_slots[0][15] == 0x40f,
+            "tight replacement lost pixels");
+      gfx_surface_free(s);
+      st_flush();
+      st_lend = false;
+   }
+   st_async = 0;
+}
+
+/* Immutable input and decoder-written slots narrow without a raw-frame
+ * copy, including padded loans. Literal colours pin the >>2 baseline. */
+static void st_narrow_upload(bool decoded)
+{
+   static const uint32_t source[] = {0, 0x3fffffffu, 0x3ff00000u,
+      0x000ffc00u, 0x000003ffu, 0x20080002u, 0x1ff7fdffu,
+      0x0040200cu, 0xc0000000u, 0x00100803u};
+   static const uint32_t argb[] = {0xff000000u, 0xffffffffu, 0xffff0000u,
+      0xff00ff00u, 0xff0000ffu, 0xff808000u, 0xff7f7f7fu,
+      0xff010203u, 0xff000000u, 0xff000000u};
+   unsigned threaded, rgba, frame, i;
+   int async = st_async;
+   for (threaded = 0; threaded < 2; threaded++)
+      for (rgba = 0; rgba < 2; rgba++)
+      {
+         gfx_surface_t *s;
+         uint32_t pixels[16], saved[16], inplace[16];
+         st_async = threaded;
+         st_lend = true;
+         st_lend_pitch[0] = 24;
+         st_lend_pitch[1] = 32;
+         memset(st_lent_pixels, 0x55, sizeof(st_lent_pixels));
+         s = gfx_surface_new(VIDEO_SCALE_PACK(4, 4), 1,
+               IMAGE_PIXFMT_2101010, TEXTURE_FILTER_LINEAR, NULL, NULL);
+         CHECK(s != NULL, "narrow upload: surface");
+         if (!s) continue;
+         s->padded = 1;
+         for (frame = 0; frame < 5; frame++)
+         {
+            const uint8_t *upload;
+            size_t pitch;
+            unsigned pad;
+            for (i = 0; i < 16; i++) pixels[i] = source[(i + frame) % 10];
+            memcpy(saved, pixels, sizeof(pixels));
+            memcpy(inplace, pixels, sizeof(pixels));
+            image_texture_narrow_10bit_row(inplace, inplace, 16, rgba != 0);
+            if (frame == 3 && s->lent)
+            {
+               st_lend_busy = 1;
+               CHECK(gfx_surface_slot_writable(s, 0), "narrow upload: spare unavailable");
+            }
+            if (decoded)
+               for (i = 0; i < 4; i++)
+                  memcpy((uint8_t*)s->slots[0] + i * s->pitch[0], pixels + i * 4, 16);
+            retro_atomic_store_release_int(&st_copy_bytes, 0);
+            retro_atomic_store_release_int(&st_copy_size,
+                  decoded ? sizeof(pixels) : s->pitch[0] * 4);
+            retro_atomic_store_release_ptr(&st_copy_target,
+                  decoded ? s->own_slots[0] : s->slots[0]);
+            CHECK((decoded ? gfx_surface_submit(s, 0, rgba != 0)
+                           : gfx_surface_submit_pixels(s, pixels, rgba != 0))
+                  == (threaded ? GFX_SURFACE_SUBMIT_QUEUED : GFX_SURFACE_SUBMIT_DONE),
+                  "narrow upload: submit");
+            upload = (const uint8_t*)s->img.pixels;
+            pitch = s->img_pitch;
+            CHECK(!s->img.pix10 && s->img.supports_rgba == (rgba != 0),
+                  "narrow upload: descriptor not converted");
+            st_flush();
+            CHECK(!memcmp(pixels, saved, sizeof(pixels)), "narrow upload: source rewritten");
+            CHECK(!retro_atomic_load_acquire_int(&st_copy_bytes),
+                  "narrow upload: raw frame copied before conversion");
+            retro_atomic_store_release_ptr(&st_copy_target, NULL);
+            for (i = 0; i < 16; i++)
+            {
+               uint32_t expected = argb[(i + frame) % 10];
+               const uint8_t *actual = upload + (i / 4) * pitch + (i % 4) * 4;
+               if (rgba)
+               {
+                  uint8_t *bytes = (uint8_t*)&expected;
+                  bytes[0] = (uint8_t)(argb[(i + frame) % 10] >> 16);
+                  bytes[1] = (uint8_t)(argb[(i + frame) % 10] >> 8);
+                  bytes[2] = (uint8_t)argb[(i + frame) % 10];
+                  bytes[3] = 255;
+               }
+               CHECK(!memcmp(actual, &expected, 4) && inplace[i] == expected,
+                     "narrow upload: colour/order mismatch at %u", i);
+            }
+            for (i = 0; i < 4; i++)
+               for (pad = 16; pad < pitch; pad++)
+                  CHECK(upload[i * pitch + pad] == 0x55,
+                        "narrow upload: rewrote row padding");
+            CHECK(s->lent == 3 || (threaded && !frame),
+                  "narrow upload: streaming loans not retained");
+         }
+         st_lend_busy = 0;
+         gfx_surface_free(s);
+         st_flush();
+         CHECK(!st_live, "narrow upload: leaked texture");
+         st_lend = false;
+         st_lend_pitch[0] = st_lend_pitch[1] = 0;
+      }
+   st_async = async;
+}
+
+static void st_canvas_lease(void)
+{
+   uint32_t pixels[16];
+   gfx_surface_t *s;
+   unsigned i, slot, releases;
+   int async = st_async;
+   st_async = 1;
+   for (i = 0; i < 16; i++) pixels[i] = 0xff001100u + i;
+   for (slot = 0; slot < 2; slot++)
+   {
+      releases = st_released;
+      s = gfx_surface_new(VIDEO_SCALE_PACK(4, 4), 2, IMAGE_PIXFMT_8888,
+            TEXTURE_FILTER_LINEAR, st_release_import, NULL);
+      CHECK(s != NULL, "canvas lease: surface");
+      if (!s) return;
+      memset(s->slots[slot], 0x55, 16 * sizeof(uint32_t));
+      CHECK(gfx_surface_submit_pixels_held(s, slot, pixels, false) == GFX_SURFACE_SUBMIT_QUEUED,
+            "canvas lease: not queued");
+      CHECK(s->img.pixels == pixels && s->slots[slot][0] == 0x55555555u,
+            "canvas lease: copied the decoder canvas");
+      CHECK(gfx_surface_submit_pixels_held(s, slot, pixels, false) == GFX_SURFACE_SUBMIT_BUSY,
+            "canvas lease: replaced an in-flight pointer");
+      CHECK(st_released == releases, "canvas lease: released before upload");
+      st_flush();
+      CHECK(st_released == releases + 1 && st_last_released == slot && st_px_first == pixels[0]
+            && st_px_last == pixels[15], "canvas lease: pixels or release");
+      CHECK(gfx_surface_submit_pixels_held(s, slot, pixels, false) == GFX_SURFACE_SUBMIT_QUEUED,
+            "canvas lease: update not queued");
+      CHECK(s->node.lend == 0, "canvas lease: asked for an unnecessary staging lend");
+      st_flush();
+      CHECK(st_last_released == slot && st_released == releases + 2,
+            "canvas lease: update released wrong slot");
+      gfx_surface_free(s);
+      CHECK(!st_live, "canvas lease: leaked texture");
+   }
+   st_async = async;
 }
 
 static void st_still_recovery(void)
@@ -777,7 +1009,27 @@ int main(void)
    st_pitched_lending();
    st_compressed_stills();
    st_async = 1;
+   st_narrow_upload(false);
+   st_narrow_upload(true);
+   st_canvas_lease();
    st_still_recovery();
+
+   /* The immediate caller owns the descriptor and pixels on both paths. */
+   {
+      uint32_t pixels[4] = {0};
+      struct texture_image img = {0};
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_LINEAR);
+      img.width = img.height = 2;
+      img.pixels = pixels;
+      CHECK(gfx_surface_submit_image_now_borrowed(s, &img)
+            && s->handle && !s->inflight && img.pixels == pixels,
+            "immediate upload did not finish with caller-owned pixels");
+      st_load_fail = 1;
+      CHECK(!gfx_surface_submit_image_now_borrowed(s, &img)
+            && !s->inflight && img.pixels == pixels,
+            "failed immediate upload took the caller's image");
+      gfx_surface_free(s);
+   }
 
    /* 1. threaded: a same-size image updates the texture up in place
     *    once landed, another size replaces it, and one given while
@@ -914,26 +1166,34 @@ int main(void)
     *    up in slot order; a file that is not there and a slot that is
     *    not there are skipped */
    {
-      enum { SET_N = 70 };
+      /* Windows splits each full 32-icon group into two uploads.
+       * Caller work replaces the first split. */
+#if defined(_WIN32) && !defined(_XBOX)
+      enum { SET_N = 70, BATCHES = 5, WORK_BATCHES = 4 };
+#else
+      enum { SET_N = 70, BATCHES = 3, WORK_BATCHES = 3 };
+#endif
       gfx_surface_t *slots[SET_N];
-      unsigned i, up, loads = st_loads;
+      unsigned i, up, calls = 0, loads = st_loads;
       memset(slots, 0, sizeof(slots));
       slots[5] = (gfx_surface_t*)NULL;
       st_decode_threads = 0;
       st_flush_threads  = 0;
       up = gfx_surface_submit_named(slots, SET_N, TEXTURE_FILTER_NEAREST,
             st_set_path, NULL, true);
-      CHECK(up == SET_N - 1, "%u of %u files went up, wanted all but the missing one",
+      CHECK(up == SET_N - 2, "%u of %u files went up, wanted all but the missing and unnamed slots",
             up, SET_N);
       CHECK(slots[5] != NULL, "a slot with no still was not given one");
+      CHECK(slots[64] && !slots[64]->handle && !slots[64]->dims,
+            "unnamed slot reused a prior batch path");
       CHECK(slots[3] && slots[3]->handle == 0 && slots[3]->dims == 0,
             "the missing file's slot got an image");
       st_flush();
-      CHECK(st_loads - loads == SET_N - 1, "%d textures loaded for the set",
+      CHECK(st_loads - loads == SET_N - 2, "%d textures loaded for the set",
             st_loads - loads);
       for (i = 0; i < SET_N; i++)
       {
-         if (i == 3)
+         if (i == 3 || i == 64)
             continue;
          CHECK(slots[i] && VIDEO_SCALE_W(slots[i]->dims) == 8 + i,
                "slot %u holds a %u-wide image, wanted %u", i,
@@ -965,7 +1225,89 @@ int main(void)
       }
       for (i = 0; i < SET_N; i++)
          gfx_surface_free(slots[i]);
+      memset(slots, 0, sizeof(slots));
+      st_batches = 0;
+      up = gfx_surface_submit_named_now(slots, SET_N, TEXTURE_FILTER_NEAREST,
+            st_set_path, NULL, true);
+      CHECK(up == SET_N - 2, "unexpected immediate upload count %u", up);
+      CHECK(st_batches == BATCHES, "unexpected upload batch count %u", st_batches);
+      up = gfx_surface_submit_named_now(slots, SET_N, TEXTURE_FILTER_NEAREST,
+            st_set_path, NULL, true);
+      CHECK(up == SET_N - 2 && st_batches == BATCHES,
+            "replacements must retain normal retirement");
+      for (i = 0; i < SET_N; i++)
+      {
+         CHECK((GFX_SURFACE_HANDLE(slots[i]) != 0) == (i != 3 && i != 64),
+               "unexpected first-frame handle for slot %u", i);
+         gfx_surface_free(slots[i]);
+      }
+      memset(slots, 0, sizeof(slots));
+      st_batches = 0;
+      up = gfx_surface_submit_named_now_with_work(slots, 0,
+            TEXTURE_FILTER_NEAREST, st_set_path, NULL, true, st_set_work, &calls);
+      CHECK(!up && calls == 1, "empty set skipped caller work");
+      up = gfx_surface_submit_named_now_with_work(slots, SET_N,
+            TEXTURE_FILTER_NEAREST, st_set_path, NULL, true, st_set_work, &calls);
+      CHECK(st_batches == WORK_BATCHES, "unexpected batch count with caller work");
+      CHECK(up == SET_N - 2 && calls == 2, "unexpected caller work or upload count");
+      for (i = 0; i < SET_N; i++)
+         gfx_surface_free(slots[i]);
+      memset(slots, 0, sizeof(slots));
+      st_batches = 0;
+      loads = st_loads;
+      up = gfx_surface_submit_named_with_work(slots, SET_N,
+            TEXTURE_FILTER_NEAREST, st_set_path, NULL, true, st_set_work, &calls);
+      CHECK(up == SET_N - 2 && calls == 3, "unexpected deferred work or upload count");
+      CHECK(!st_batches && st_loads == loads, "caller work forced immediate uploads");
+      CHECK(slots[0]->inflight && slots[0]->payload == slots[0]->img.pixels
+            && slots[0]->payload_free == free,
+            "pending icon did not take its pixel allocation directly");
+      st_flush();
+      CHECK(st_loads - loads == SET_N - 2, "missing deferred uploads after work");
+      for (i = 0; i < SET_N; i++)
+         gfx_surface_free(slots[i]);
       CHECK(st_live == 0, "%d live after the set went", st_live);
+   }
+
+   /* A temporary descriptor may go away immediately. A replacement
+    * arriving before completion must still have its own descriptor. */
+   {
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      struct texture_image *first = st_image(8);
+      struct texture_image *next  = st_image(16);
+      void *pixels = first->pixels;
+      CHECK(gfx_surface_take_image(s, first) && !first->pixels
+            && s->payload == pixels, "first pixel buffer did not move");
+      free(first);
+      CHECK(gfx_surface_take_image(s, next) && !next->pixels
+            && s->next_img && s->next_img->width == 16,
+            "queued replacement did not retain its descriptor");
+      free(next);
+      st_flush();
+      st_flush();
+      CHECK(!s->inflight && !s->payload && VIDEO_SCALE_W(s->dims) == 16,
+            "queued replacement did not complete");
+      gfx_surface_free(s);
+      CHECK(!st_live, "taken images leaked a texture");
+   }
+
+   /* Single decodes keep only the pixels past the submit call. */
+   {
+      gfx_surface_t *s = gfx_surface_new_still(TEXTURE_FILTER_NEAREST);
+      CHECK(!gfx_surface_submit_file(s, "0", true) && !s->payload,
+            "failed decode retained a payload");
+      CHECK(gfx_surface_submit_file(s, "8", true) && s->inflight
+            && s->payload == s->img.pixels && s->payload_free == free,
+            "file submission did not transfer pixels");
+      st_flush();
+      CHECK(gfx_surface_submit_buffer(s, IMAGE_TYPE_PNG, "x", 1, true)
+            && s->inflight && s->payload == s->img.pixels
+            && s->payload_free == free, "buffer did not transfer pixels");
+      st_flush();
+      CHECK(!s->payload && VIDEO_SCALE_W(s->dims) == 16,
+            "buffer upload did not complete");
+      gfx_surface_free(s);
+      CHECK(!st_live, "single uploads leaked a texture");
    }
 
    /* 8. direct: the image goes up at once */
@@ -985,6 +1327,13 @@ int main(void)
                && VIDEO_SCALE_W(s->dims) == 16 && st_live == 1,
                "a taken image did not go up");
          image_texture_free(img);
+         free(img);
+      }
+      {
+         struct texture_image *img = st_image(16);
+         st_load_fail = 1;
+         CHECK(!gfx_surface_take_image(s, img) && !img->pixels && st_live == 1,
+               "failed load left ownership with the caller");
          free(img);
       }
       gfx_surface_free(s);
@@ -1066,8 +1415,9 @@ int main(void)
    {
       static uint8_t frame[64];
       gfx_surface_planes_t p;
-      gfx_surface_t *s = gfx_surface_new(VIDEO_SCALE_PACK(4, 4), 1,
-            IMAGE_PIXFMT_NV12, TEXTURE_FILTER_NEAREST, NULL, NULL);
+      unsigned returned_slot = 99;
+      gfx_surface_t *s = gfx_surface_new(VIDEO_SCALE_PACK(4, 4), 2,
+            IMAGE_PIXFMT_NV12, TEXTURE_FILTER_NEAREST, st_plane_released, &returned_slot);
       int reads = st_planar_reads;
       memset(frame, 0, sizeof(frame));
       frame[16] = 1;  /* Cb, Cr of the first pair */
@@ -1091,6 +1441,21 @@ int main(void)
             && !s->rgb,
             "direct planes not handed over as they lie");
       st_async = 1;
+      memset(s->slots[0], 0x55, IMAGE_PIXFMT_FRAME_SIZE(s->pixfmt, 4, 4));
+      CHECK(gfx_surface_submit_planes_held(s, 1, &p, false)
+            == GFX_SURFACE_SUBMIT_QUEUED, "leased planes not queued");
+      CHECK(s->planar.planes[0] == frame && s->planar.planes[1] == frame + 17
+            && s->planar.planes[2] == frame + 16 && s->planar.strides[1] == 8
+            && ((uint8_t*)s->slots[0])[0] == 0x55 && !s->rgb,
+            "leased planes copied or lost padded chroma metadata");
+      CHECK(gfx_surface_submit_planes_held(s, 1, &p, false)
+            == GFX_SURFACE_SUBMIT_BUSY, "leased planes replaced while in flight");
+      CHECK(s->inflight_slot == 1, "leased planes lost the producer slot");
+      st_flush();
+      CHECK(returned_slot == 1, "leased planes released the wrong producer slot");
+      CHECK(st_planar.planes[0] == frame && st_planar.planes[1][0] == 2
+            && st_planar.strides[1] == 8 && st_planar.yuv == IMAGE_YUV_FLAG_BT709,
+            "leased planes lost their source on the video thread");
       CHECK(gfx_surface_submit_planes(s, &p, false)
             == GFX_SURFACE_SUBMIT_QUEUED, "wrapper planes not queued");
       memset(frame, 0xee, sizeof(frame)); /* the caller's again */

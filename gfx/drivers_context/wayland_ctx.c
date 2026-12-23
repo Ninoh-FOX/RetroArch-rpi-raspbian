@@ -24,7 +24,7 @@
 #include <wayland-cursor.h>
 
 #include <string/stdstring.h>
-#include <lists/string_list.h>
+#include "../gpu_names.h"
 
 #ifdef HAVE_CONFIG_H
 #include "../../config.h"
@@ -99,7 +99,7 @@ static void gfx_ctx_wl_destroy_resources(gfx_ctx_wayland_data_t *wl)
    if (wl->gl_gpu_list)
    {
       video_driver_set_gpu_api_devices(wl_api, NULL);
-      string_list_free(wl->gl_gpu_list);
+      free(wl->gl_gpu_list);
       wl->gl_gpu_list = NULL;
    }
 
@@ -221,7 +221,7 @@ static bool gfx_ctx_wl_egl_init_context(gfx_ctx_wayland_data_t *wl)
       void *device         = NULL;
       settings_t *settings = config_get_ptr();
       if (wl->gl_gpu_list)
-         string_list_free(wl->gl_gpu_list);
+         free(wl->gl_gpu_list);
       wl->gl_gpu_list = egl_gpu_list_new();
       /* The device the index was chosen as, wherever the list now
        * puts it */
@@ -233,7 +233,7 @@ static bool gfx_ctx_wl_egl_init_context(gfx_ctx_wayland_data_t *wl)
          if ((device = egl_gpu_device_at(settings->ints.gl_gpu_index)))
             RARCH_LOG("[Wayland] Using GPU #%d: \"%s\".\n",
                   settings->ints.gl_gpu_index,
-                  wl->gl_gpu_list->elems[settings->ints.gl_gpu_index].data);
+                  gfx_gpu_name_at(wl->gl_gpu_list, settings->ints.gl_gpu_index));
          else
             RARCH_WARN("[Wayland] GPU #%d not found; using the default.\n",
                   settings->ints.gl_gpu_index);
@@ -269,16 +269,17 @@ static bool gfx_ctx_wl_egl_init_context(gfx_ctx_wayland_data_t *wl)
    /* HDR: an FP16 framebuffer the compositor is told is scRGB, as
     * OpenGL HDR is on Windows, and only where all of it is there. */
    if (     wl_api == GFX_CTX_OPENGL_API
-         && wl_color_scrgb_supported(&wl->color))
+         && (wl_color_scrgb_supported(&wl->color)
+             || wl_color_parametric_supported(&wl->color)))
    {
-      settings_t *settings = config_get_ptr();
-      if (settings && settings->uints.video_hdr_mode > 0)
+      unsigned hdr_mode = video_driver_hdr_main()->mode;
+      if (hdr_mode > 0)
       {
          if (egl_choose_scrgb_config(&wl->egl, true))
          {
             wl->color.flags |= WL_COLOR_FP16;
             RARCH_LOG("[Wayland] Using FP16 scRGB framebuffer for HDR.\n");
-            if (settings->uints.video_hdr_mode == 1)
+            if (hdr_mode == 1)
                RARCH_LOG("[Wayland] OpenGL HDR output is scRGB-only; HDR10 setting maps to scRGB.\n");
          }
          else
@@ -314,7 +315,8 @@ static void *gfx_ctx_wl_init(void *data)
          | VIDEO_FLAG_HDR10_SUPPORT
          | VIDEO_FLAG_SCRGB_SUPPORT);
    if (     wl_api == GFX_CTX_OPENGL_API
-         && wl_color_scrgb_supported(&wl->color)
+         && (wl_color_scrgb_supported(&wl->color)
+             || wl_color_parametric_supported(&wl->color))
          && egl_choose_scrgb_config(&wl->egl, false))
    {
       video_driver_modify_disp_flags(
@@ -336,16 +338,20 @@ static void *gfx_ctx_wl_init(void *data)
       {
          settings_t *settings = config_get_ptr();
          bool tagged          = false;
-         /* The frame's own luminances where the user asked for them and
-          * the compositor takes them; otherwise Windows-scRGB, as
-          * before */
-         if (     settings
-               && settings->bools.video_hdr_send_luminance
+         bool send_luminances = settings && settings->bools.video_hdr_send_luminance;
+         bool named_scrgb     = wl_color_scrgb_supported(&wl->color);
+         if ((send_luminances || !named_scrgb)
                && wl_color_parametric_supported(&wl->color))
+         {
+            /* With frame metadata disabled, describe the fixed scRGB
+             * scale with reference white at 80 nits. */
             tagged = wl_color_attach_luminances(&wl->color, wl->surface,
-                  settings->floats.video_hdr_paper_white_nits,
-                  video_driver_get_hdr_max_nits());
-         if (!tagged && !wl_color_attach_scrgb(&wl->color, wl->surface))
+                  send_luminances ? video_driver_hdr_main()->paper_white_nits : 80.0f,
+                  send_luminances ? video_driver_get_hdr_max_nits() : 0.0f);
+         }
+         if (!tagged && named_scrgb)
+            tagged = wl_color_attach_scrgb(&wl->color, wl->surface);
+         if (!tagged)
             RARCH_WARN("[Wayland] Could not tag the surface for HDR output.\n");
       }
    }
@@ -443,6 +449,144 @@ static EGLint *egl_fill_attribs(gfx_ctx_wayland_data_t *wl, EGLint *attr)
 }
 #endif
 
+#if defined(HAVE_EGL) && defined(HAVE_VIDEO_WINDOWS) && !defined(WEBOS)
+/* A secondary window is drawn with the main window's context, on a
+ * surface of the same config; NULL puts the context back on the main
+ * window. */
+static bool gfx_ctx_wl_window_bind_gl(void *data,
+      video_window_native_t *window)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wl_video_window_t *state   = window
+      ? (wl_video_window_t*)window->state : NULL;
+
+   if (!wl)
+      return false;
+   if (!window)
+      return egl_window_surface_bind(&wl->egl, EGL_NO_SURFACE, false);
+   if (     !state || state->common.owner != wl || state->common.closed
+         || !state->drawable)
+      return false;
+   /* Before the frame is drawn, so it is drawn at the new size */
+   if (state->win_dims != window->dims)
+   {
+      wl_egl_window_resize((struct wl_egl_window*)state->win,
+            VIDEO_SCALE_W(window->dims), VIDEO_SCALE_H(window->dims), 0, 0);
+      state->win_dims = window->dims;
+   }
+   if (!egl_window_surface_bind(&wl->egl, (EGLSurface)state->drawable,
+            !state->interval_set))
+   {
+      /* A surface that cannot be drawn to fails the window, and the
+       * main window's is current again */
+      gfx_ctx_wl_window_bind_gl(data, NULL);
+      video_window_mark_closed(&state->common);
+      return false;
+   }
+   state->interval_set = true;
+   return true;
+}
+
+static bool gfx_ctx_wl_window_present_gl(void *data,
+      video_window_native_t *window)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wl_video_window_t *state   = window
+      ? (wl_video_window_t*)window->state : NULL;
+   /* Nothing goes on the surface before the compositor configured it */
+   if (     !wl || !state || state->common.owner != wl
+         || state->common.closed || !state->drawable || !window->presentable)
+      return false;
+   if (egl_window_surface_swap(&wl->egl, (EGLSurface)state->drawable))
+      return true;
+   video_window_mark_closed(&state->common);
+   return false;
+}
+
+/* The window's EGL surface and native window gone, for its own
+ * teardown or a keep */
+static bool gfx_ctx_wl_window_unbind(void *data,
+      video_window_native_t *window)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   wl_video_window_t *state   = window
+      ? (wl_video_window_t*)window->state : NULL;
+   if (!wl || !state || state->common.owner != wl)
+      return false;
+   if (state->drawable)
+      egl_window_surface_free(&wl->egl, (EGLSurface)state->drawable);
+   if (state->win)
+      wl_egl_window_destroy((struct wl_egl_window*)state->win);
+   state->drawable     = NULL;
+   state->win          = NULL;
+   state->interval_set = false;
+   return true;
+}
+
+static void gfx_ctx_wl_window_destroy(void *data,
+      video_window_native_t *window)
+{
+   if (gfx_ctx_wl_window_unbind(data, window))
+      wl_video_window_destroy(data, window);
+}
+
+static void gfx_ctx_wl_window_keep(void *data,
+      video_window_native_t *window)
+{
+   if (gfx_ctx_wl_window_unbind(data, window))
+      wl_video_window_keep(data, window);
+}
+
+/* EGL's surface and native window on the window, at its size */
+static bool gfx_ctx_wl_window_surface(gfx_ctx_wayland_data_t *wl,
+      video_window_native_t *window)
+{
+   EGLSurface surface;
+   wl_video_window_t *state = (wl_video_window_t*)window->state;
+   state->win      = wl_egl_window_create(state->surface,
+         VIDEO_SCALE_W(window->dims), VIDEO_SCALE_H(window->dims));
+   state->win_dims = window->dims;
+   if (     !state->win
+         || (surface = egl_window_surface_new(&wl->egl, state->win))
+            == EGL_NO_SURFACE)
+   {
+      gfx_ctx_wl_window_destroy(wl, window);
+      return false;
+   }
+   state->drawable = surface;
+   return true;
+}
+
+static bool gfx_ctx_wl_window_take(void *data, unsigned screen,
+      video_window_native_t *window, unsigned *display)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   return      wl && wl->egl.surf != EGL_NO_SURFACE
+            && wl_video_window_take(data, screen, window, display)
+            && gfx_ctx_wl_window_surface(wl, window);
+}
+
+static bool gfx_ctx_wl_window_create(void *data,
+      const video_window_request_t *request, video_window_native_t *window)
+{
+   gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
+   return      wl && wl->egl.surf != EGL_NO_SURFACE
+            && wl_video_window_create(data, request, window)
+            && gfx_ctx_wl_window_surface(wl, window);
+}
+
+static const gfx_ctx_window_driver_t gfx_ctx_wl_windows = {
+   gfx_ctx_wl_window_create,
+   wl_video_window_update,
+   wl_video_window_poll,
+   gfx_ctx_wl_window_bind_gl,
+   gfx_ctx_wl_window_present_gl,
+   gfx_ctx_wl_window_destroy,
+   gfx_ctx_wl_window_keep,
+   gfx_ctx_wl_window_take
+};
+#endif
+
 static void gfx_ctx_wl_destroy(void *data)
 {
    gfx_ctx_wayland_data_t *wl = (gfx_ctx_wayland_data_t*)data;
@@ -450,6 +594,10 @@ static void gfx_ctx_wl_destroy(void *data)
    if (!wl)
       return;
 
+#if defined(HAVE_EGL) && defined(HAVE_VIDEO_WINDOWS) && !defined(WEBOS)
+   /* Secondaries go before the context, kept or not */
+   wl_video_windows_free(wl, gfx_ctx_wl_window_destroy);
+#endif
    /* This context's HDR settings go with it */
    video_driver_modify_disp_flags(0,
            VIDEO_FLAG_HDR_SUPPORT
@@ -532,6 +680,17 @@ static bool gfx_ctx_wl_set_video_mode(void *data,
       goto error;
 
    video_driver_set_hdr_output_mode((wl->color.flags & WL_COLOR_FP16) ? 2 : 0);
+   {
+      /* scRGB only; nothing here says whether the output is in HDR */
+      unsigned made  = (wl->color.flags & WL_COLOR_FP16) ? 2 : 0;
+      unsigned asked = video_driver_hdr_main_mode();
+      video_driver_set_hdr_main_outcome(video_hdr_outcome_table(made,
+            asked, 2, 2, video_hdr_outcome_why(asked
+               ? made == 2
+               : (video_driver_get_disp_flags()
+                  & VIDEO_FLAG_HDR_SUPPORT) != 0,
+               VIDEO_HDR_DISPLAY_UNKNOWN)));
+   }
    return true;
 
 error:
@@ -651,8 +810,7 @@ static void gfx_ctx_wl_swap_buffers(void *data)
    egl_swap_buffers(&wl->egl);
 
    if (frame_throttle)
-      wl_frame_wait(&wl->frame, wl->input.dpy,
-            cpu_features_get_time_usec() + 50000);
+      wl_frame_wait(&wl->frame, wl->input.dpy, 50000);
 #endif
 }
 
@@ -691,6 +849,10 @@ static uint32_t gfx_ctx_wl_get_flags(void *data)
    {
 #if defined(HAVE_SLANG) && (defined(HAVE_SPIRV_CROSS) || defined(HAVE_RSLC))
       BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_SLANG);
+#endif
+#ifdef HAVE_GLSL
+      /* GLSL and Slang presets can share the same context. */
+      BIT32_SET(flags, GFX_CTX_FLAGS_SHADERS_GLSL);
 #endif
    }
    else if (string_is_equal(video_ident, "gl"))
@@ -788,10 +950,17 @@ const gfx_ctx_driver_t gfx_ctx_wayland = {
 #ifdef HAVE_EGL
    gfx_ctx_wl_shared_context_new,
    egl_shared_context_bind,
-   egl_shared_context_free
+   egl_shared_context_free,
+#if defined(HAVE_VIDEO_WINDOWS) && !defined(WEBOS)
+   &gfx_ctx_wl_windows,
+#else
+   NULL, /* windows */
+#endif
 #else
    NULL, /* shared_context_new */
    NULL, /* shared_context_bind */
-   NULL  /* shared_context_free */
+   NULL, /* shared_context_free */
+   NULL, /* windows */
 #endif
+   gfx_ctx_wl_present_immediate_common
 };

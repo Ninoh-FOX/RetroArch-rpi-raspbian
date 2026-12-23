@@ -64,7 +64,7 @@ static void fake_font_metrics(void *d, struct font_line_metrics **m)
 }
 static font_renderer_driver_t fake_font = { fake_font_init,
    fake_font_atlas, fake_font_glyph, fake_font_free, NULL, "fake",
-   fake_font_metrics, false };
+   fake_font_metrics };
 int font_renderer_create_default(const font_renderer_driver_t **drv,
       void **handle, const char *path, unsigned size,
       enum font_atlas_format fmt)
@@ -88,36 +88,31 @@ int font_renderer_create_default(const font_renderer_driver_t **drv,
    return 1;
 }
 
-/* /dev/dri: a card with no display, a render node, a card with one */
-static const char *dri_names[3] = { "/dev/dri/card0", "/dev/dri/renderD128",
-   "/dev/dri/card1" };
-struct string_list *dir_list_new(const char *dir, const char *ext,
-      bool a, bool b, bool c, bool d)
+/* Probe past a card with no display, a render node and a directory. */
+struct RDIR { unsigned pos; };
+static const char *dri_names[] = { "card0", "renderD128", "card-dir", "card1", "card2" };
+static unsigned dri_reads, dri_closes;
+struct RDIR *retro_opendir_include_hidden(const char *dir, bool hidden)
 {
-   unsigned i;
-   struct string_list *l = (struct string_list*)calloc(1, sizeof(*l));
-   (void)dir; (void)ext; (void)a; (void)b; (void)c; (void)d;
-   l->elems = (struct string_list_elem*)calloc(3, sizeof(*l->elems));
-   for (i = 0; i < 3; i++)
-      l->elems[i].data = strdup(dri_names[i]);
-   l->size = l->cap = 3;
-   return l;
+   static struct RDIR listing;
+   listing.pos = 0;
+   return hidden && !strcmp(dir, "/dev/dri") ? &listing : NULL;
 }
-void dir_list_free(struct string_list *l)
+int retro_readdir(struct RDIR *dir)
 {
-   unsigned i;
-   if (!l)
-      return;
-   for (i = 0; i < l->size; i++)
-      free(l->elems[i].data);
-   free(l->elems);
-   free(l);
+   dri_reads++;
+   return dir->pos++ < ARRAY_SIZE(dri_names);
 }
-const char *path_basename_nocompression(const char *path)
+const char *retro_dirent_get_name(struct RDIR *dir)
 {
-   const char *s = strrchr(path, '/');
-   return s ? s + 1 : path;
+   return dri_names[dir->pos - 1];
 }
+bool retro_dirent_is_dir(struct RDIR *dir, const char *unused)
+{
+   (void)unused;
+   return dir->pos == 3;
+}
+void retro_closedir(struct RDIR *dir) { (void)dir; dri_closes++; }
 
 /* ---- the fake kernel ------------------------------------------------- */
 
@@ -800,6 +795,7 @@ int main(void)
     * opened, the console's mode kept and a blank frame under the planes */
    info.rgb32 = true;
    v = (struct drm_video*)drm_init(&info);
+   CHECK(dri_reads == 4 && dri_closes == 1, "stop the directory walk at the selected card");
    CHECK(v && drm.fd == FAKE_FD && fds_open == 1,
          "the card with a display is the one kept (%d open)", fds_open);
    CHECK(v && drm.mode.hdisplay == 1920 && crtc_mode.hdisplay == 1920
@@ -862,6 +858,7 @@ int main(void)
       static video_frame_info_t info;
       struct retro_video_view vv[2];
       video_views_layout_params_t lp;
+      static uint32_t cropped[259 * 383 + 256];
       struct drm_page *page;
       uint32_t px;
       unsigned x, y, off;
@@ -882,7 +879,10 @@ int main(void)
       for (i = 0; i < 256 * 384; i++)
          frame_px[i] = 0x10000u * (i / 256) + (i % 256);
 
-      drm_frame(v, frame_px, VIDEO_SCALE_PACK(256, 384), 0, 256 * 4, NULL,
+      /* Padded source rows ending exactly at the last visible pixel. */
+      for (y = 0; y < 384; y++)
+         memcpy(cropped + y * 259, frame_px + y * 256, 256 * sizeof(*cropped));
+      drm_frame(v, cropped, VIDEO_SCALE_PACK(256, 384), 0, 259 * 4, NULL,
             &info);
       CHECK(v->views_surface && plane_fb
             == v->views_surface->pages[!v->views_surface->flip_page].buf.fb_id,
@@ -975,7 +975,7 @@ int main(void)
 
       /* A frame from a buffer with a pitch of its own */
       {
-         static uint32_t wide[360 * 200];
+         static uint32_t wide[360 * 199 + 349];
          same = true;
          for (y = 0; y < h; y++)
             for (x = 0; x < w; x++)
@@ -987,6 +987,10 @@ int main(void)
                if (((const uint32_t*)row)[x] != wide[y * 360 + x])
                   same = false;
          CHECK(same, "each frame is read at the pitch it comes with");
+         row = s->pages[!s->flip_page].buf.map
+            + (h - 1) * s->pages[0].buf.stride;
+         CHECK(((const uint32_t*)row)[w - 1] == wide[(h - 1) * 360 + w - 1],
+               "the last visible pixel reaches the page");
       }
 
       /* Lent: the core renders into the next page, which is flipped as is */
