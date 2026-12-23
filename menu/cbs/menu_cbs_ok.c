@@ -80,6 +80,9 @@
 #include "../../msg_hash_lbl_str.h"
 #ifdef HAVE_POCKET_MENU
 #include "../pocket_menu.h"
+#ifdef HAVE_CHEEVOS
+#include "../../cheevos/cheevos.h"
+#endif
 #endif
 #ifdef HAVE_CHEATS
 #include "../../cheat_manager.h"

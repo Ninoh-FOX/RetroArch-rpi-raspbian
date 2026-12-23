@@ -26,6 +26,7 @@
 #include <file/config_file.h>
 #include <streams/file_stream.h>
 #include <string/stdstring.h>
+#include <formats/image.h>
 #include <rthreads/rthreads.h>
 #include <retro_dirent.h>
 
@@ -42,6 +43,7 @@
 #include "../runloop.h"
 #include "../verbosity.h"
 #include "../gfx/gfx_thumbnail.h"
+#include "../tasks/tasks_internal.h"
 #include "menu_entries.h"
 #include "menu_driver.h"
 #ifdef HAVE_CHEEVOS
@@ -744,6 +746,26 @@ static struct
    bool     visible;
 } pocket_badge;
 
+/* Large badge size and its margin, on a display of @video_dims */
+static unsigned pocket_badge_size(unsigned video_dims, float *margin)
+{
+   unsigned w    = VIDEO_SCALE_W(video_dims);
+   unsigned h    = VIDEO_SCALE_H(video_dims);
+   unsigned size = ((w < h ? w : h) * 3) / 10;
+   *margin       = (float)size / 12.0f;
+   return size;
+}
+
+unsigned pocket_menu_badge_list_space(unsigned video_dims)
+{
+   float margin;
+   unsigned size;
+   if (!pocket_menu_badge_list_open())
+      return 0;
+   size = pocket_badge_size(video_dims, &margin);
+   return size + (unsigned)(margin * 2.0f);
+}
+
 void pocket_menu_badge_preview_reset(void)
 {
    pocket_badge.visible = false;
@@ -814,10 +836,8 @@ void pocket_menu_badge_preview_draw(void *userdata, unsigned video_dims,
       float right, float bottom)
 {
    gfx_thumbnail_shadow_t shadow;
-   unsigned w    = VIDEO_SCALE_W(video_dims);
-   unsigned h    = VIDEO_SCALE_H(video_dims);
-   unsigned size = ((w < h ? w : h) * 3) / 10;
-   float margin  = (float)size / 12.0f;
+   float margin;
+   unsigned size = pocket_badge_size(video_dims, &margin);
 
    if (!pocket_badge.visible || !size)
       return;
@@ -834,3 +854,257 @@ void pocket_menu_badge_preview_draw(void *userdata, unsigned video_dims,
          VIDEO_SCALE_PACK(size, size), GFX_THUMBNAIL_ALIGN_CENTRE,
          1.0f, 1.0f, &shadow);
 }
+
+#ifdef HAVE_CHEEVOS
+/* ---------------------------------------------------------------- */
+/* List badges for the software drivers                              */
+/* ---------------------------------------------------------------- */
+
+#define POCKET_ICON_SLOTS    24
+/* A badge not on disk yet is looked for again this often, for this long
+ * after the list opened: the list fetches the game's set as it opens. */
+#define POCKET_ICON_RETRY_US 500000
+#define POCKET_ICON_WAIT_US  30000000
+
+static struct
+{
+   pocket_badge_icon_t *slots;  /* allocated on use */
+   uint16_t (*conv)(uint32_t argb);
+   retro_time_t opened;         /* when the list was populated */
+   retro_time_t retry_at;       /* next look for a missing one, 0 none */
+   unsigned next;               /* round-robin victim */
+   unsigned serial;             /* last load started */
+   bool arrived;
+} pocket_icons;
+
+/* A load's own record: its slot may be reused or freed before it ends */
+typedef struct
+{
+   unsigned slot;
+   unsigned serial;
+   unsigned size;
+} pocket_icon_load_t;
+
+static void pocket_icons_clear(void)
+{
+   unsigned i;
+   if (!pocket_icons.slots)
+      return;
+   for (i = 0; i < POCKET_ICON_SLOTS; i++)
+   {
+      pocket_icons.slots[i].offset  = -1;
+      pocket_icons.slots[i].size    = 0;
+      pocket_icons.slots[i].pending = false;
+      pocket_icons.slots[i].serial  = 0;
+   }
+}
+
+void pocket_menu_badge_icons_reset(void)
+{
+   pocket_icons.opened   = menu_driver_get_current_time();
+   pocket_icons.retry_at = 0;
+   pocket_icons_clear();
+}
+
+void pocket_menu_badge_icons_free(void)
+{
+   free(pocket_icons.slots);
+   pocket_icons.slots    = NULL;
+   pocket_icons.retry_at = 0;
+   pocket_icons.arrived  = false;
+}
+
+bool pocket_menu_badge_icons_due(void)
+{
+   bool due             = pocket_icons.arrived;
+   pocket_icons.arrived = false;
+   if (     pocket_icons.retry_at
+         && menu_driver_get_current_time() >= pocket_icons.retry_at)
+   {
+      pocket_icons.retry_at = 0;
+      due                   = true;
+   }
+   return due;
+}
+
+bool pocket_menu_row_has_badge(unsigned type)
+{
+   char path[PATH_MAX_LENGTH];
+   return type >= MENU_SETTINGS_CHEEVOS_START
+       && type <  MENU_SETTINGS_NETPLAY_ROOMS_START
+       && rcheevos_menu_get_badge_path(type - MENU_SETTINGS_CHEEVOS_START,
+             path, sizeof(path)) > 0;
+}
+
+static void pocket_icon_scale(pocket_badge_icon_t *b,
+      const struct texture_image *img, unsigned size)
+{
+   unsigned x, y, ox, oy;
+   /* fit, keeping the aspect */
+   unsigned w = size;
+   unsigned h = size;
+
+   if (img->width > img->height)
+      h = (size * img->height) / img->width;
+   else if (img->height > img->width)
+      w = (size * img->width) / img->height;
+   if (!w) w = 1;
+   if (!h) h = 1;
+   ox = (size - w) >> 1;
+   oy = (size - h) >> 1;
+
+   memset(b->opaque, 0, sizeof(b->opaque));
+   for (y = 0; y < h; y++)
+   {
+      unsigned y0 = (y * img->height) / h;
+      unsigned y1 = ((y + 1) * img->height) / h;
+      if (y1 <= y0)
+         y1 = y0 + 1;
+      for (x = 0; x < w; x++)
+      {
+         unsigned i, j, n;
+         uint32_t a  = 0, r = 0, g = 0, bl = 0;
+         unsigned d  = (oy + y) * size + ox + x;
+         unsigned x0 = (x * img->width) / w;
+         unsigned x1 = ((x + 1) * img->width) / w;
+         if (x1 <= x0)
+            x1 = x0 + 1;
+         for (j = y0; j < y1; j++)
+            for (i = x0; i < x1; i++)
+            {
+               uint32_t p = img->pixels[j * img->width + i];
+               a  += p >> 24;
+               r  += (p >> 16) & 0xFF;
+               g  += (p >>  8) & 0xFF;
+               bl +=  p        & 0xFF;
+            }
+         n = (y1 - y0) * (x1 - x0);
+         if (a / n < 0x80)
+            continue;
+         b->px[d]     = pocket_icons.conv(0xFF000000 | ((r / n) << 16)
+               | ((g / n) << 8) | (bl / n));
+         b->opaque[d] = 1;
+      }
+   }
+   b->size = (uint8_t)size;
+}
+
+static void pocket_icon_retry(retro_time_t tried)
+{
+   retro_time_t at = tried + POCKET_ICON_RETRY_US;
+   if (!pocket_icons.retry_at || at < pocket_icons.retry_at)
+      pocket_icons.retry_at = at;
+}
+
+/* Main thread, at the end of the image task */
+static void pocket_icon_loaded(retro_task_t *task, void *task_data,
+      void *user_data, const char *err)
+{
+   struct texture_image *img = (struct texture_image*)task_data;
+   pocket_icon_load_t *load  = (pocket_icon_load_t*)user_data;
+   pocket_badge_icon_t *b    = pocket_icons.slots
+         ? &pocket_icons.slots[load->slot] : NULL;
+
+   if (b && b->pending && b->serial == load->serial)
+   {
+      b->pending = false;
+      if (!err && img && img->pixels && img->width && img->height)
+      {
+         pocket_icon_scale(b, img, load->size);
+         pocket_icons.arrived = true;
+      }
+      else if (b->tried - pocket_icons.opened <= POCKET_ICON_WAIT_US)
+         pocket_icon_retry(b->tried);
+   }
+   if (img)
+   {
+      image_texture_free(img);
+      free(img);
+   }
+   free(load);
+}
+
+const pocket_badge_icon_t *pocket_menu_badge_icon(unsigned type,
+      unsigned size, uint16_t (*conv)(uint32_t argb))
+{
+   char path[PATH_MAX_LENGTH];
+   pocket_badge_icon_t *b = NULL;
+   pocket_icon_load_t *load;
+   int offset             = (int)(type - MENU_SETTINGS_CHEEVOS_START);
+   retro_time_t now;
+   unsigned i;
+
+   if (size > POCKET_BADGE_MAX_PX)
+      size = POCKET_BADGE_MAX_PX;
+   if (!pocket_icons.slots)
+   {
+      if (!(pocket_icons.slots = (pocket_badge_icon_t*)malloc(
+                  POCKET_ICON_SLOTS * sizeof(*pocket_icons.slots))))
+         return NULL;
+      pocket_icons.conv = NULL;
+   }
+   if (pocket_icons.conv != conv)
+   {
+      pocket_icons.conv = conv;
+      pocket_icons_clear();
+   }
+
+   for (i = 0; i < POCKET_ICON_SLOTS; i++)
+      if (pocket_icons.slots[i].offset == offset)
+      {
+         b = &pocket_icons.slots[i];
+         break;
+      }
+
+   if (b)
+   {
+      if (b->pending)
+         return NULL;
+      if (b->size == size)
+         return b;
+   }
+
+   now = menu_driver_get_current_time();
+   if (b && !b->size)
+   {
+      /* not on disk when last looked for */
+      if (now - pocket_icons.opened > POCKET_ICON_WAIT_US)
+         return NULL;
+      if (now - b->tried < POCKET_ICON_RETRY_US)
+      {
+         pocket_icon_retry(b->tried);
+         return NULL;
+      }
+   }
+
+   if (!rcheevos_menu_get_badge_path((unsigned)offset, path, sizeof(path)))
+      return NULL;
+   if (!(load = (pocket_icon_load_t*)malloc(sizeof(*load))))
+      return NULL;
+
+   if (!b)
+   {
+      b                 = &pocket_icons.slots[pocket_icons.next];
+      pocket_icons.next = (pocket_icons.next + 1) % POCKET_ICON_SLOTS;
+      b->offset         = offset;
+   }
+   if (!++pocket_icons.serial)
+      pocket_icons.serial = 1;
+   b->size      = 0;
+   b->tried     = now;
+   b->serial    = pocket_icons.serial;
+   b->pending   = true;
+   load->slot   = (unsigned)(b - pocket_icons.slots);
+   load->serial = b->serial;
+   load->size   = size;
+   if (!task_push_image_load_ex(path, 0, 0, 0, pocket_icon_loaded, load))
+   {
+      b->pending = false;
+      free(load);
+      pocket_icon_retry(now);
+      return NULL;
+   }
+   /* without threads the task may have ended already */
+   return (!b->pending && b->size == size) ? b : NULL;
+}
+#endif

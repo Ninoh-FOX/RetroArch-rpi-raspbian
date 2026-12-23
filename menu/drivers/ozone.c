@@ -7154,6 +7154,9 @@ static void ozone_compute_entries_position(ozone_handle_t *ozone,
       node->position_y       = ozone->entries_height;
       ozone->entries_height += OZONE_NODE_HEIGHT(node);
    }
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   ozone->entries_height += pocket_menu_badge_list_space(ozone->last_dims);
+#endif
 
    /* Update scrolling */
    ozone->selection          = menu_st->selection_ptr;

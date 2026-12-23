@@ -56,6 +56,12 @@
 #include "../menu_media_controls.h"
 #include "../menu_media_browser.h"
 #include "../menu_dirwalk.h"
+#ifdef HAVE_POCKET_MENU
+#include "../pocket_menu.h"
+#ifdef HAVE_CHEEVOS
+#include "../../cheevos/cheevos_menu.h"
+#endif
+#endif
 #include "../../gfx/font_driver.h"
 #include "../../gfx/gfx_animation.h"
 #include "../../gfx/gfx_display.h"
@@ -163,6 +169,13 @@ static int pix16_tile_gap  = 4;
 #define PIX16_TICKER_SPACER   "   "
 #define PIX16_MSG_MAX         1024
 #define PIX16_SLOT_NONE       (-2)  /* no save state */
+/* With the Pocket Menu built in, a game's menu opens on its list: the
+ * pause window is never shown */
+#ifdef HAVE_POCKET_MENU
+#define PIX16_QM_FULL         true
+#else
+#define PIX16_QM_FULL         false
+#endif
 
 /* ------------------------------------------------------------------
  * Palette (ARGB8888, converted to the platform format at init)
@@ -684,6 +697,10 @@ typedef struct
    bool text_shadow;          /* draw 1px drop shadow under text */
    bool text_upper;           /* draw text in capitals (pix16_cp_upper) */
    bool qm_full;              /* Start pressed: RetroArch's full Quick Menu */
+#ifdef HAVE_POCKET_MENU
+   uint64_t slot_key;         /* the save slot slot_path was made for */
+   char slot_path[PATH_MAX_LENGTH];
+#endif
    bool qm_slot_valid;
    bool quit_confirm;         /* "Are you sure you want to quit?" showing */
    bool confirm_exit;         /* ...it is the EXIT (close RetroArch) one */
@@ -7544,6 +7561,18 @@ static void pix16_draw_osk(pix16_t *pix)
 
 #define PIX16_J_BAR_H   24
 #define PIX16_J_HELP_H  40
+#ifdef HAVE_POCKET_MENU
+/* Pocket Menu: help window with the selected badge or save state */
+#define PIX16_J_BADGE_H 62
+#define PIX16_J_STATE_H 82
+
+static bool pix16_pocket_root(void)
+{
+   const char *label = NULL;
+   menu_entries_get_last_stack(NULL, &label, NULL, NULL, NULL);
+   return label && string_is_equal(label, MENU_ENUM_LABEL_POCKET_MENU_STR);
+}
+#endif
 
 /* The gold diamond marks the current page. Only the list or BACK
  * owns the glove, matching the action taken by Confirm. */
@@ -7858,6 +7887,9 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h, bool split)
    bool has_glove             = false;
    bool show_glove;
    bool hearts                = false;
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   bool badges                = pocket_menu_badge_list_open();
+#endif
 
    pix16_window(pix, x, y, w, h);
    pix->sel_cut = false;
@@ -7936,6 +7968,23 @@ static void pix16_j_list(pix16_t *pix, int x, int y, int w, int h, bool split)
       label = pix16_list_row(pix, list, i, split, &value);
       if (list->list[i].label && string_is_equal(list->list[i].label, PIX16_FAV_LABEL))
          value = NULL;   /* the toggle has no "..." */
+
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+      /* the badge says locked or unlocked: no value column */
+      if (badges && pocket_menu_row_has_badge(list->list[i].type))
+      {
+         int size = PIX16_J_ROW_H - 2, bx, by;
+         const pocket_badge_icon_t *b = pocket_menu_badge_icon(
+               list->list[i].type, (unsigned)size, pix->conv);
+         value = NULL;
+         for (by = 0; b && by < size; by++)
+            for (bx = 0; bx < size; bx++)
+               if (b->opaque[by * size + bx])
+                  pix16_fill(pix, lx + bx, row_y + 1 + by, 1, 1,
+                        b->px[by * size + bx]);
+         lx += size + 5;
+      }
+#endif
 
       if (group_limit)
          pix16_group_mark(pix, list, &group, i, group_limit, selection,
@@ -8122,6 +8171,11 @@ static size_t pix16_guide_build(pix16_t *pix, pix16_guide_item_t *g)
    else if (menu_is_running_quick_menu())
    {
       PIX16_G('A', pix16_msg(MSG_PIX16_GUIDE_OK));
+#ifdef HAVE_POCKET_MENU
+      if (pix16_pocket_root())
+         PIX16_G('B', pix16_msg(MSG_PIX16_GUIDE_RESUME));
+      else
+#endif
       PIX16_G('B', pix16_msg(MSG_PIX16_GUIDE_BACK));
    }
    else if (list && sel < list->size
@@ -8913,10 +8967,27 @@ static bool pix16_previewable(const struct menu_row *item, bool archive)
              || task_image_art_path(item->path));
 }
 
+static void pix16_preview_path(pix16_t *pix, const char *path, size_t len)
+{
+   struct pix16_preview *p = pix->preview;
+   if (p && string_is_equal(p->path, path))
+      return;
+   pix16_preview_drop(pix);
+   if (len >= PATH_MAX_LENGTH - 1)
+      return;
+   p = (struct pix16_preview*)calloc(1, sizeof(*p) + len);
+   if (!p)
+      return;
+   memcpy(p->path, path, len + 1);
+   p->owner = pix;
+   /* Let wheel and touch scrolling settle before starting a decode. */
+   p->due = menu_driver_get_current_time() + 120000;
+   pix->preview = p;
+}
+
 static void pix16_preview_select(pix16_t *pix, const char *dir,
       const struct menu_row *item, bool archive)
 {
-   struct pix16_preview *p = pix->preview;
    char path[PATH_MAX_LENGTH];
    size_t len;
    if (!pix16_previewable(item, archive))
@@ -8931,19 +9002,7 @@ static void pix16_preview_select(pix16_t *pix, const char *dir,
       len = strlcpy(path, item->path, sizeof(path));
    else
       len = fill_pathname_join(path, dir, item->path, sizeof(path));
-   if (p && string_is_equal(p->path, path))
-      return;
-   pix16_preview_drop(pix);
-   if (len >= sizeof(path) - 1)
-      return;
-   p = (struct pix16_preview*)calloc(1, sizeof(*p) + len);
-   if (!p)
-      return;
-   memcpy(p->path, path, len + 1);
-   p->owner = pix;
-   /* Let wheel and touch scrolling settle before starting a decode. */
-   p->due = menu_driver_get_current_time() + 120000;
-   pix->preview = p;
+   pix16_preview_path(pix, path, len);
 }
 
 /* Sample directly into the current framebuffer loan, preserving aspect. */
@@ -9048,6 +9107,83 @@ static int pix16_browser_panel(pix16_t *pix, int x, int y,
    return (portrait ? h : w) + (jrpg ? 2 : PIX16_GAP);
 }
 
+#ifdef HAVE_POCKET_MENU
+/* Help window of a Pocket Menu picture list: the selected achievement's
+ * badge or save slot's screenshot, then its name and description */
+static void pix16_pocket_help(pix16_t *pix, menu_rows_t *list, size_t sel,
+      bool slots, int x, int y, int w, int h)
+{
+   int ih                     = h - 14;
+   int iw                     = slots ? ih * 4 / 3 : ih;
+   int tx                     = x + 10;
+   bool picture               = false;
+   struct pix16_preview *p;
+   const char *title;
+
+   if (slots)
+   {
+      /* row and slot number are the same */
+      menu_savestate_thumbnail_path_update(pix->slot_path,
+            sizeof(pix->slot_path), &pix->slot_key, (int)sel, false);
+      picture = *pix->slot_path
+            && !menu_savestate_thumbnail_known_missing(pix->slot_key);
+      if (picture)
+         pix16_preview_path(pix, pix->slot_path, strlen(pix->slot_path));
+   }
+#ifdef HAVE_CHEEVOS
+   else if (pocket_menu_row_has_badge(list->list[sel].type))
+   {
+      unsigned type = list->list[sel].type;
+      picture       = true;
+      /* its row has it: the file is there */
+      if (pocket_menu_badge_icon(type, PIX16_J_ROW_H - 2, pix->conv))
+      {
+         char path[PATH_MAX_LENGTH];
+         path[0] = '\0';
+         rcheevos_menu_get_badge_path(
+               type - MENU_SETTINGS_CHEEVOS_START, path, sizeof(path));
+         pix16_preview_path(pix, path, strlen(path));
+      }
+      else
+         pix16_preview_drop(pix);
+   }
+#endif
+   if (!picture)
+      pix16_preview_drop(pix);
+
+   pix16_window(pix, x, y, w, h);
+   if (picture || slots)
+   {
+      int ix = x + 7, iy = y + 7;
+      pix16_fill(pix, ix, iy, iw, ih, pix->bg_dark);
+      p = pix->preview;
+      if (p && p->ready)
+      {
+         /* the video driver draws the picture through this opening */
+         p->box.x = ix - pix->view_x;
+         p->box.y = iy - pix->view_y;
+         p->box.w = iw;
+         p->box.h = ih;
+         pix16_fill(pix, ix, iy, iw, ih, 0);
+         pix16_media_publish(pix);
+      }
+      else if (p && p->image)
+         pix16_preview_blit(pix, p->image, ix, iy, iw, ih);
+      else if (slots && (!p || !(p->due || p->pending || p->gpu)))
+         pix16_wrap(pix, ix + 4, iy + ih / 2 - 15,
+               pix16_msg(MSG_NO_THUMBNAIL_AVAILABLE),
+               pix->colors[PIX16_C_J_DIM],
+               (size_t)((iw - 8) / PIX16_GLYPH_W), 3, 10);
+      tx = ix + iw + 8;
+   }
+
+   title = pix16_help_label(pix, list, sel);
+   pix16_wrap_scroll(pix, tx, y + 9, title, pix->colors[PIX16_C_J_GOLD],
+         pix->entry.sublabel, pix->colors[PIX16_C_J_TEXT],
+         (size_t)((x + w - 8 - tx) / PIX16_GLYPH_W), (h - 16) / 12, 12);
+}
+#endif
+
 /* Everything except the systems grid, JRPG style */
 static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       int tab, size_t depth)
@@ -9061,8 +9197,25 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
    int guide_y                = PIX16_FB_HEIGHT - PIX16_SAFE - PIX16_FOOTER_H;
    int bottom                 = guide_y - 4;
    int list_y                 = y + PIX16_J_BAR_H + 2;
+   int help_h                 = PIX16_J_HELP_H;
+#ifdef HAVE_POCKET_MENU
+   bool slots                 = pocket_menu_slot_list_open();
+   bool pocket                = quick && pix16_pocket_root();
+   bool pictures              = slots;
 
+#ifdef HAVE_CHEEVOS
+   if (!pictures)
+      pictures                = pocket_menu_badge_list_open();
+#endif
+   if (pictures)
+      help_h                  = slots ? PIX16_J_STATE_H : PIX16_J_BADGE_H;
+   if (pocket)
+      at_root                 = false;
+
+   if (quick && !pocket)
+#else
    if (quick)
+#endif
    {
       /* small windows over the paused game */
       int qw = w;   /* full width: long option names fit */
@@ -9075,6 +9228,12 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       return;
    }
 
+#ifdef HAVE_POCKET_MENU
+   if (pocket)
+      pix16_fill(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT,
+            pix->colors[PIX16_C_SCRIM]);
+   else
+#endif
    pix16_j_background(pix, 0, 0, PIX16_FB_WIDTH, PIX16_FB_HEIGHT);
 
    if (at_root)
@@ -9084,10 +9243,10 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
             x, y, w, PIX16_J_BAR_H);
 
    if (at_root && pix->opt_back)
-      pix16_j_about(pix, x, list_y, w, bottom - PIX16_J_HELP_H - 2 - list_y);
+      pix16_j_about(pix, x, list_y, w, bottom - help_h - 2 - list_y);
    else
    {
-      int h = bottom - PIX16_J_HELP_H - 2 - list_y;
+      int h = bottom - help_h - 2 - list_y;
       int side = at_root ? 0 : pix16_browser_panel(pix, x, list_y, w, h, true);
       if (PIX16_FB_HEIGHT > PIX16_FB_WIDTH)
          pix16_j_list(pix, x, list_y + side, w, h - side, side != 0);
@@ -9097,14 +9256,19 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
 
    if (at_root && pix->opt_back)
       pix16_j_help(pix, pix16_msg(MSG_PIX16_ABOUT_HELP),
-            x, bottom - PIX16_J_HELP_H, w, PIX16_J_HELP_H);
+            x, bottom - help_h, w, help_h);
+#ifdef HAVE_POCKET_MENU
+   else if (pictures && list && sel < list->size)
+      pix16_pocket_help(pix, list, sel, slots,
+            x, bottom - help_h, w, help_h);
+#endif
    else if (list && sel < list->size && pix->sel_cut)
    {
       /* name too long for the list: in full here, then the description */
-      int hx = x, hy = bottom - PIX16_J_HELP_H, cols = (w - 20) / PIX16_GLYPH_W;
+      int hx = x, hy = bottom - help_h, cols = (w - 20) / PIX16_GLYPH_W;
       bool sub;
       const char *title = pix16_help_label(pix, list, sel);
-      pix16_window(pix, hx, hy, w, PIX16_J_HELP_H);
+      pix16_window(pix, hx, hy, w, help_h);
       sub   = *pix->entry.sublabel
             && !string_is_equal(pix->entry.sublabel, title);
       if (sub && !pix->reduced_motion
@@ -9133,10 +9297,10 @@ static void pix16_j_screen(pix16_t *pix, bool quick, bool at_root,
       pix16_j_help(pix,
             *pix->entry.sublabel ? pix->entry.sublabel
                                  : title,
-            x, bottom - PIX16_J_HELP_H, w, PIX16_J_HELP_H);
+            x, bottom - help_h, w, help_h);
    }
    else
-      pix16_j_help(pix, NULL, x, bottom - PIX16_J_HELP_H, w, PIX16_J_HELP_H);
+      pix16_j_help(pix, NULL, x, bottom - help_h, w, help_h);
 
    /* centred; at the top level the clock takes the right end */
    pix16_draw_guide_c(pix, x, x + w - (at_root ? 6 * PIX16_GLYPH_W : 0),
@@ -10838,7 +11002,7 @@ static bool pix16_quit_confirm_input(pix16_t *pix, enum menu_action action)
          {
             pix16_sfx(PIX16_SFX_OK);
             pix->quit_confirm = false;
-            pix->qm_full      = false;
+            pix->qm_full      = PIX16_QM_FULL;
             if (pix->confirm_exit)
             {
                pix->confirm_exit = false;
@@ -13551,6 +13715,10 @@ static void pix16_render(void *data, unsigned dims, bool is_idle)
    }
 
    pix16_preview_update(pix);
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   if (pocket_menu_badge_icons_due())
+      pix->flags |= PIX16_FLAG_FORCE_REDRAW;
+#endif
    if (menu_settings_take_redraw())
       pix->flags |= PIX16_FLAG_FORCE_REDRAW;
    if (!(pix->flags & PIX16_FLAG_FORCE_REDRAW))
@@ -14054,6 +14222,7 @@ static void *pix16_init(void **userdata, bool video_is_threaded)
    }
    pix->pending_slot      = PIX16_SLOT_NONE;
    pix->game_menu_slot    = PIX16_SLOT_NONE;
+   pix->qm_full           = PIX16_QM_FULL;
    p_anim->updatetime_cb  = pix16_animation_update_time;
 
    menu_state_get_ptr()->entries.begin = 0;
@@ -14098,6 +14267,9 @@ static void pix16_free(void *data)
    pix16_order_work = NULL;
    pix16_order_cap = pix16_order_n = 0;
    pix16_order_tried = false;
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_icons_free();
+#endif
    pix16_preview_reset(pix);
    free(pix->grid_map);
    pix->grid_map = NULL;
@@ -14188,6 +14360,9 @@ static void pix16_populate_entries(void *data, const char *path,
    pix16_t *pix = (pix16_t*)data;
    if (!pix)
       return;
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   pocket_menu_badge_icons_reset();
+#endif
    pix16_preview_reset(pix);
    pix16_cancel_press(pix);
    pix16_clear_hits(pix);
@@ -14300,7 +14475,7 @@ static void pix16_toggle(void *userdata, bool menu_on)
    {
       pix->flags        |= PIX16_FLAG_FORCE_REDRAW;
       /* each time the menu opens in a game: the pause window, on RESUME */
-      pix->qm_full       = false;
+      pix->qm_full       = PIX16_QM_FULL;
       pix->qm_sel        = PIX16_QM_RESUME;
       pix->qm_slot_valid = false;
       pix->qm_status[0]  = '\0';
@@ -14900,6 +15075,16 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
    if (pix16_pause_active(pix) && pix16_pause_input(pix, action))
       return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
 
+#ifdef HAVE_POCKET_MENU
+   /* B at the top of the Pocket Menu resumes the game */
+   if (     pix && action == MENU_ACTION_CANCEL
+         && menu_is_running_quick_menu() && pix16_pocket_root())
+   {
+      pix16_sfx(PIX16_SFX_BACK);
+      pix16_pause_do(pix, PIX16_QM_RESUME);
+      return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
+   }
+#else
    /* B at the top of RetroArch's full Quick Menu: back to the pause
     * window instead of out to the main menu */
    if (     pix && pix->qm_full && action == MENU_ACTION_CANCEL
@@ -14910,6 +15095,7 @@ static int pix16_menu_entry_action(void *userdata, menu_entry_t *entry,
       pix16_sfx(PIX16_SFX_BACK);
       return generic_menu_entry_action(userdata, entry, i, MENU_ACTION_NOOP);
    }
+#endif
 
    /* In a game list, A plays the game straight away; Start opens
     * RetroArch's options for it (core, favourites, delete...) */

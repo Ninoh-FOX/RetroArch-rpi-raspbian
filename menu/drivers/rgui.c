@@ -75,6 +75,7 @@
 #else
 #define POCKET_SAVESTATE_THUMBNAILS(enabled) (enabled)
 #endif
+#define RGUI_BADGE_PREVIEW   64
 #include "../../configuration.h"
 #include "../../file_path_special.h"
 #include "../../input/input_osk.h"
@@ -434,12 +435,6 @@ typedef struct
    unsigned camera_row_len;
    /* Pocket Menu slot lists: savestate thumbnail half again as large */
    unsigned pocket_thumbnail_max_dims;
-#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-   struct rgui_badge *badges;   /* RGUI_BADGE_SLOTS, allocated on use */
-   unsigned badge_next;         /* round-robin victim */
-   retro_time_t badges_opened;  /* when the list was populated */
-   retro_time_t badges_retry_at; /* next look for a missing one, 0 none */
-#endif
    unsigned mini_thumbnail_delay;
    /* The video size this was last laid out for, one word,
     * VIDEO_SCALE_PACK's layout. */
@@ -6622,6 +6617,18 @@ static bool gfx_thumbnail_get_label(
  * Returns true whenever the list is what the wheel drives, even
  * where it has nowhere to go, so that a notch never steps the
  * selection. False falls back to that step. */
+/* Rows the list scrolls through: a Pocket achievement list ends in
+ * blank ones, so its last entries clear the large badge */
+static size_t rgui_scroll_rows(const rgui_t *rgui, size_t rows)
+{
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   if (rows && (rgui->flags & RGUI_FLAG_IS_POCKET_BADGES))
+      return rows + MIN(rgui->term_layout.height / 2,
+            RGUI_BADGE_PREVIEW / rgui->font_height_stride + 1);
+#endif
+   return rows;
+}
+
 static bool rgui_wheel_scroll(void *data, int notches)
 {
    int start;
@@ -6640,7 +6647,8 @@ static bool rgui_wheel_scroll(void *data, int notches)
       return false;
 
    entries_end = MENU_LIST_GET_SELECTION(menu_list, 0)->size;
-   bottom = (int)entries_end - (int)rgui->term_layout.height;
+   bottom = (int)rgui_scroll_rows(rgui, entries_end)
+         - (int)rgui->term_layout.height;
    start = (int)menu_st->entries.begin + (notches * RGUI_WHEEL_SCROLL_ROWS);
    if (start > bottom)
       start = bottom;
@@ -7296,170 +7304,15 @@ static void rgui_grid_rect(void *ctx, unsigned dims, int x, int y,
 #if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
 /* Achievement badges in the list, as the Miyoo Menu drew them: grey
  * while locked, in colour once unlocked, two text rows tall from the
- * top of their row, so each overlaps the next like a dealt deck. Each
- * is decoded and scaled once, then drawn from here; the Miyoo Menu
- * decoded the PNG of every visible badge every frame. */
-#define RGUI_BADGE_SLOTS     24
-#define RGUI_BADGE_MAX_PX    48
-#define RGUI_BADGE_PER_FRAME 2
-#define RGUI_BADGE_PREVIEW   64
-
-struct rgui_badge
-{
-   int      offset;                 /* menu offset, -1 = free */
-   uint8_t  size;                   /* 0 = not on disk yet */
-   retro_time_t tried;              /* when a missing badge was looked for */
-   uint8_t  opaque[RGUI_BADGE_MAX_PX * RGUI_BADGE_MAX_PX];
-   uint16_t px[RGUI_BADGE_MAX_PX * RGUI_BADGE_MAX_PX];
-};
-
-/* A badge not on disk yet is looked for again this often, for this long
- * after the list opened: the list fetches the game's set as it opens. */
-#define RGUI_BADGE_RETRY_US   500000
-#define RGUI_BADGE_WAIT_US  30000000
-
-static void rgui_badges_reset(rgui_t *rgui)
-{
-   unsigned i;
-   rgui->badges_opened   = menu_driver_get_current_time();
-   rgui->badges_retry_at = 0;
-   if (!rgui->badges)
-      return;
-   for (i = 0; i < RGUI_BADGE_SLOTS; i++)
-      rgui->badges[i].offset = -1;
-}
-
-static void rgui_badge_decode(struct rgui_badge *b, const char *path,
-      unsigned size)
-{
-   struct texture_image img;
-   unsigned x, y, w, h, ox, oy;
-
-   memset(&img, 0, sizeof(img));
-   b->size = 0;
-   memset(b->opaque, 0, sizeof(b->opaque));
-   if (     !*path
-         || !path_is_valid(path)
-         || !image_texture_load(&img, path)
-         || !img.pixels || !img.width || !img.height)
-   {
-      image_texture_free(&img);
-      return;
-   }
-
-   /* fit, keeping the aspect; badges are square, so this is a scale */
-   w = size;
-   h = size;
-   if (img.width > img.height)
-      h = (size * img.height) / img.width;
-   else if (img.height > img.width)
-      w = (size * img.width) / img.height;
-   if (!w) w = 1;
-   if (!h) h = 1;
-   ox = (size - w) >> 1;
-   oy = (size - h) >> 1;
-
-   for (y = 0; y < h; y++)
-   {
-      const uint32_t *row = img.pixels + ((y * img.height) / h) * img.width;
-      for (x = 0; x < w; x++)
-      {
-         uint32_t p = row[(x * img.width) / w];
-         unsigned d = (oy + y) * size + ox + x;
-         if (img.supports_rgba)
-            p = (p & 0xFF00FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16);
-         if ((p >> 24) < 0x80)
-            continue;
-         b->px[d]     = argb32_to_pixel_platform_format(p | 0xFF000000);
-         b->opaque[d] = 1;
-      }
-   }
-   b->size = (uint8_t)size;
-   image_texture_free(&img);
-}
-
-static void rgui_badge_retry(rgui_t *rgui, retro_time_t tried)
-{
-   retro_time_t at = tried + RGUI_BADGE_RETRY_US;
-   if (!rgui->badges_retry_at || at < rgui->badges_retry_at)
-      rgui->badges_retry_at = at;
-}
-
-/* The badge of menu entry @offset at @size pixels, or NULL. *@pending
- * is raised when it is over this frame's decode budget; one not
- * downloaded yet is looked for again later, while the list is new. */
-static const struct rgui_badge *rgui_badge_get(rgui_t *rgui,
-      unsigned offset, unsigned size, unsigned *budget, bool *pending)
-{
-   static char path[PATH_MAX_LENGTH];
-   struct rgui_badge *b = NULL;
-   retro_time_t now;
-   unsigned i;
-
-   if (size > RGUI_BADGE_MAX_PX)
-      size = RGUI_BADGE_MAX_PX;
-   if (!rgui->badges)
-   {
-      if (!(rgui->badges = (struct rgui_badge*)malloc(
-                  RGUI_BADGE_SLOTS * sizeof(*rgui->badges))))
-         return NULL;
-      for (i = 0; i < RGUI_BADGE_SLOTS; i++)
-         rgui->badges[i].offset = -1;
-   }
-
-   for (i = 0; i < RGUI_BADGE_SLOTS; i++)
-      if (rgui->badges[i].offset == (int)offset)
-      {
-         b = &rgui->badges[i];
-         break;
-      }
-
-   if (b && b->size)
-      return b;
-
-   now = menu_driver_get_current_time();
-   if (b)
-   {
-      /* not on disk when last looked for */
-      if (now - rgui->badges_opened > RGUI_BADGE_WAIT_US)
-         return NULL;
-      if (now - b->tried < RGUI_BADGE_RETRY_US)
-      {
-         rgui_badge_retry(rgui, b->tried);
-         return NULL;
-      }
-   }
-
-   if (!*budget)
-   {
-      *pending = true;
-      return NULL;
-   }
-   (*budget)--;
-
-   if (!b)
-   {
-      b = &rgui->badges[rgui->badge_next];
-      rgui->badge_next = (rgui->badge_next + 1) % RGUI_BADGE_SLOTS;
-      b->offset = (int)offset;
-   }
-   b->tried = now;
-   rcheevos_menu_get_badge_path(offset, path, sizeof(path));
-   rgui_badge_decode(b, path, size);
-
-   if (!b->size && now - rgui->badges_opened <= RGUI_BADGE_WAIT_US)
-      rgui_badge_retry(rgui, now);
-   return b->size ? b : NULL;
-}
-
-static void rgui_badge_blit(rgui_t *rgui, const struct rgui_badge *b,
-      unsigned x, unsigned y, unsigned fb_width, unsigned fb_height)
+ * top of their row, so each overlaps the next like a dealt deck. */
+static void rgui_badge_blit(rgui_t *rgui, const pocket_badge_icon_t *b,
+      unsigned x, unsigned y, unsigned fb_width, unsigned y_end)
 {
    unsigned i, j;
    for (j = 0; j < b->size; j++)
    {
       unsigned dy = y + j;
-      if (dy >= fb_height)
+      if (dy >= y_end)
          break;
       for (i = 0; i < b->size; i++)
       {
@@ -7468,6 +7321,30 @@ static void rgui_badge_blit(rgui_t *rgui, const struct rgui_badge *b,
             rgui->frame_buf.data[dy * rgui->frame_buf.stride + x + i] = b->px[s];
       }
    }
+}
+#endif
+
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+static void rgui_update_savestate_thumbnail_image(void *data);
+
+/* The selected badge may have been missing when the entry was selected:
+ * now that its row has it, load the large one */
+static void rgui_pocket_badge_arrived(rgui_t *rgui)
+{
+   struct menu_state *menu_st = menu_state_get_ptr();
+   menu_rows_t *list          = menu_st->entries.list
+         ? MENU_LIST_GET_SELECTION(menu_st->entries.list, 0) : NULL;
+   size_t selection           = menu_st->selection_ptr;
+
+   if (     list && selection < list->size
+         && (rgui->flags & RGUI_FLAG_IS_POCKET_BADGES)
+         && !(rgui->flags & RGUI_FLAG_ENTRY_HAS_LEFT_THUMBNAIL)
+         && !rgui->left_thumbnail_queue_size
+         && pocket_menu_row_has_badge(list->list[selection].type)
+         && pocket_menu_badge_icon(list->list[selection].type,
+               rgui->font_height_stride * 2,
+               argb32_to_pixel_platform_format))
+      rgui_update_savestate_thumbnail_image(rgui);
 }
 #endif
 
@@ -7528,11 +7405,10 @@ static void rgui_render(void *data, unsigned dims,
       return;
 
 #if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-   if (     rgui->badges_retry_at
-         && menu_driver_get_current_time() >= rgui->badges_retry_at)
+   if (pocket_menu_badge_icons_due())
    {
-      rgui->badges_retry_at = 0;
-      rgui->flags          |= RGUI_FLAG_FORCE_REDRAW;
+      rgui->flags |= RGUI_FLAG_FORCE_REDRAW;
+      rgui_pocket_badge_arrived(rgui);
    }
 #endif
 
@@ -7676,7 +7552,8 @@ static void rgui_render(void *data, unsigned dims,
    entries_end               = rows ? rows->size : 0;
 
    /* Get offset of bottommost entry */
-   bottom                    = (int)(entries_end - rgui->term_layout.height);
+   bottom                    = (int)(rgui_scroll_rows(rgui, entries_end)
+         - rgui->term_layout.height);
    old_start                 = menu_st->entries.begin;
 
    if (old_start > (unsigned)bottom)
@@ -7720,7 +7597,7 @@ static void rgui_render(void *data, unsigned dims,
          : entries_end;
 
    /* Do not scroll if all items are visible. */
-   if (entries_end <= rgui->term_layout.height)
+   if (rgui_scroll_rows(rgui, entries_end) <= rgui->term_layout.height)
       menu_st->entries.begin = 0;
 
    /* Compose straight into the driver's menu texture when it lends one */
@@ -7872,8 +7749,6 @@ static void rgui_render(void *data, unsigned dims,
       unsigned sublabel_y            = (rgui->term_layout.height * rgui->font_height_stride) + rgui->term_layout.start_y + 4;
       unsigned term_end_x            = rgui->term_layout.start_x + (rgui->term_layout.width * rgui->font_width_stride);
 #if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-      unsigned badge_budget          = RGUI_BADGE_PER_FRAME;
-      bool badge_pending             = false;
 #endif
       bool show_entries              = (rgui->flags & RGUI_FLAG_DRAW_ENTRY_SKIP) ? false : true;
       bool browser_image = rgui_inline_thumbnails
@@ -8111,7 +7986,7 @@ static void rgui_render(void *data, unsigned dims,
          enum rgui_entry_value_type entry_value_type = RGUI_ENTRY_VALUE_NONE;
          bool entry_selected                         = (i == selection);
 #if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-         int badge_offset                            = -1;
+         bool has_badge                              = false;
 #endif
          uint16_t entry_color                        = entry_selected
                ? rgui->colors.hover_color
@@ -8230,11 +8105,10 @@ static void rgui_render(void *data, unsigned dims,
          /* Pocket achievement list: the badge says locked or unlocked,
           * so it takes the value column, as on the Miyoo Menu */
          if (     (rgui->flags & RGUI_FLAG_IS_POCKET_BADGES)
-               && entry->type >= MENU_SETTINGS_CHEEVOS_START
-               && entry->type <  MENU_SETTINGS_NETPLAY_ROOMS_START)
+               && pocket_menu_row_has_badge(entry->type))
          {
             unsigned cols = ((rgui->font_height_stride * 2) / rgui->font_width_stride) + 2;
-            badge_offset  = (int)(entry->type - MENU_SETTINGS_CHEEVOS_START);
+            has_badge     = true;
             entry_value   = "";
             if (entry_title_max_len > cols)
                entry_title_max_len -= cols;
@@ -8591,27 +8465,21 @@ static void rgui_render(void *data, unsigned dims,
                   entry_color, rgui->colors.shadow_color);
 
 #if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-         if (badge_offset >= 0)
+         if (has_badge)
          {
             /* two rows: the next entry's badge covers the lower half,
              * the Miyoo Menu's "deck" */
             unsigned size = rgui->font_height_stride * 2;
-            const struct rgui_badge *b = rgui_badge_get(rgui,
-                  (unsigned)badge_offset, size, &badge_budget, &badge_pending);
+            const pocket_badge_icon_t *b = pocket_menu_badge_icon(
+                  entry->type, size, argb32_to_pixel_platform_format);
             if (b)
                rgui_badge_blit(rgui, b,
                      term_end_x - b->size - (rgui->font_width_stride >> 1),
-                     y, fb_width, VIDEO_SCALE_H(p_disp->framebuf_dims));
+                     y, fb_width, rgui->term_layout.start_y
+                     + rgui->term_layout.height * rgui->font_height_stride);
          }
 #endif
       }
-
-#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-      /* RGUI draws only when something changed: come back next frame
-       * for the badges still to decode */
-      if (badge_pending)
-         rgui->flags |= RGUI_FLAG_FORCE_REDRAW;
-#endif
 
       /* Draw mini thumbnails, if required: the camera preview at the
        * foot, clear of the camera page's few entries */
@@ -9626,8 +9494,7 @@ static void rgui_free(void *data)
    rgui_cancel_thumbnail(0, &rgui->thumbnail_queue_size);
    rgui_cancel_thumbnail(1, &rgui->left_thumbnail_queue_size);
 #if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
-   free(rgui->badges);
-   rgui->badges = NULL;
+   pocket_menu_badge_icons_free();
 #endif
    rgui_media_close(rgui, false);
    rgui_camera_close(rgui);
@@ -9980,6 +9847,8 @@ static void rgui_update_savestate_thumbnail_path(void *data, unsigned i)
             menu_state_get_ptr()->entries.list, 0);
       unsigned type     = (list && i < list->size) ? list->list[i].type : 0;
 
+      /* a load still under way is another entry's badge */
+      rgui_cancel_thumbnail(1, &rgui->left_thumbnail_queue_size);
       rgui_reset_savestate_thumbnail(rgui);
       rgui->savestate_thumbnail_file_path[0] = '\0';
       rgui->savestate_thumbnail_key          = 0;
@@ -10507,6 +10376,8 @@ static void rgui_navigation_set(void *data, bool scroll)
    if (!rgui)
       return;
 
+   end = rgui_scroll_rows(rgui, end);
+
    if (rgui->flags & RGUI_FLAG_IS_PLAYLIST)
    {
       if (string_is_equal(rgui->menu_title, msg_hash_to_str(MENU_ENUM_LABEL_VALUE_HISTORY_TAB)))
@@ -10559,7 +10430,8 @@ static void rgui_navigation_set(void *data, bool scroll)
    if (!scroll)
       return;
 
-   if      (selection < rgui->term_layout.height / 2) { }
+   if      (   selection < rgui->term_layout.height / 2
+            || end <= rgui->term_layout.height) { }
    else if (selection >= (rgui->term_layout.height / 2)
          && selection < (end - rgui->term_layout.height / 2))
       start               = selection - rgui->term_layout.height / 2;
@@ -10681,7 +10553,7 @@ static void rgui_populate_entries(
    }
 #ifdef HAVE_CHEEVOS
    /* offsets name another list's entries now */
-   rgui_badges_reset(rgui);
+   pocket_menu_badge_icons_reset();
 #endif
    if (pocket_menu_is_slot_list(label))
       rgui->flags |=  RGUI_FLAG_IS_POCKET_SLOTS;

@@ -6478,6 +6478,9 @@ static void materialui_compute_entries_box_default(
       sum                     += node->entry_height;
    }
 
+#if defined(HAVE_POCKET_MENU) && defined(HAVE_CHEEVOS)
+   sum += (float)pocket_menu_badge_list_space(mui->last_dims);
+#endif
    mui->content_height = sum;
 
    /* Total height is now known - can initialise scrollbar */
