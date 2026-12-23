@@ -459,18 +459,10 @@ static void rcheevos_award_achievement(const rc_client_achievement_t* cheevo)
                }
                else
                {
-                  char badge_file[24];
-
                   info->achievement_id = cheevo->id;
                   info->rarity = rarity;
-                  rcheevos_get_local_badge_filename(badge_file,
-                        sizeof(badge_file), cheevo->badge_name, false);
-                  fill_pathname_application_special(info->badge_fullpath,
-                        sizeof(info->badge_fullpath),
-                        APPLICATION_SPECIAL_DIRECTORY_THUMBNAILS_CHEEVOS_BADGES);
-                  fill_pathname_join(info->badge_fullpath,
-                        info->badge_fullpath, badge_file,
-                        sizeof(info->badge_fullpath));
+                  rcheevos_get_local_badge_path(info->badge_fullpath,
+                        sizeof(info->badge_fullpath), cheevo->badge_name, false);
 
                   task->handler = rcheevos_retry_achievement_popup;
                   task->callback = rcheevos_retry_achievement_popup_cb;
@@ -907,6 +899,7 @@ bool rcheevos_unload(void)
 #endif
 
    rc_client_unload_game(rcheevos_locals.client);
+   rcheevos_badge_set_game(NULL);
 #ifdef HAVE_THREADS
    /* the load callback unloads from a worker: main thread frees */
    if (task_is_on_main_thread())
@@ -1896,6 +1889,7 @@ static void rcheevos_finalize_game_load(rc_client_t* client)
 
       badge[0] = 'i';
       strlcpy(&badge[1], game->badge_name, sizeof(badge) - 1);
+      rcheevos_badge_set_game(&badge[1]);
       rcheevos_client_download_badge_from_url(game->badge_url, badge);
 
       /* predownload the first badge the player hasn't earned, assuming it will be the next to unlock */
@@ -1926,6 +1920,9 @@ static void rcheevos_finalize_game_load(rc_client_t* client)
 
 static void rcheevos_finalize_game_load_on_ui_thread(void)
 {
+   const rc_client_game_t* game = rc_client_get_game_info(rcheevos_locals.client);
+   rcheevos_badge_set_game(game ? game->badge_name : NULL);
+
    rcheevos_show_game_placard();
 
 #if HAVE_REWIND
@@ -2155,6 +2152,7 @@ bool rcheevos_load(const void *data)
    if (rcheevos_locals.client)
    {
       rc_client_unload_game(rcheevos_locals.client);
+      rcheevos_badge_set_game(NULL);
       rcheevos_hash_data_release();
    }
    else

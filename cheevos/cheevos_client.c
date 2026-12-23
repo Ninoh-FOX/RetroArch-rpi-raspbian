@@ -501,20 +501,6 @@ static bool rcheevos_client_build_local_badge_path(char badge_fullpath[], size_t
    char* badge_fullname;
    size_t badge_fullname_size;
 
-   /* make sure the directory exists */
-   fill_pathname_application_special(badge_fullpath, badge_fullpath_size,
-      APPLICATION_SPECIAL_DIRECTORY_THUMBNAILS_CHEEVOS_BADGES);
-
-   if (!path_is_directory(badge_fullpath))
-   {
-      CHEEVOS_LOG(RCHEEVOS_TAG "Creating %s\n", badge_fullpath);
-      path_mkdir(badge_fullpath);
-   }
-
-   fill_pathname_slash(badge_fullpath, badge_fullpath_size);
-   badge_fullname = badge_fullpath + strlen(badge_fullpath);
-   badge_fullname_size = badge_fullpath_size - (badge_fullname - badge_fullpath);
-
    /* badge_name is supplied by the achievement server (or, on a
     * compromised TLS path, an attacker-controlled MITM).
     * fill_pathname_slash ensures we are anchored under the
@@ -547,6 +533,13 @@ static bool rcheevos_client_build_local_badge_path(char badge_fullpath[], size_t
       }
    }
 
+   /* make sure the directory exists */
+   rcheevos_get_local_badge_dir(badge_fullpath, badge_fullpath_size,
+      badge_name, true);
+   fill_pathname_slash(badge_fullpath, badge_fullpath_size);
+   badge_fullname = badge_fullpath + strlen(badge_fullpath);
+   badge_fullname_size = badge_fullpath_size - (badge_fullname - badge_fullpath);
+
    snprintf(badge_fullname, badge_fullname_size, "%s" FILE_PATH_PNG_EXTENSION, badge_name);
    return true;
 }
@@ -556,19 +549,6 @@ bool rcheevos_client_download_badge(rc_client_download_queue_t* queue,
 {
    rc_client_download_task_data_t* taskdata;
    rcheevos_locals_t* rcheevos_locals = get_rcheevos_locals();
-   char badge_fullpath[512] = "";
-
-   if (!rcheevos_client_build_local_badge_path(badge_fullpath, sizeof(badge_fullpath), badge_name))
-      return false;
-
-   if (path_is_valid(badge_fullpath))
-      return false;
-
-#ifdef CHEEVOS_LOG_BADGES
-   CHEEVOS_LOG(RCHEEVOS_TAG "Downloading %s from %s\n", badge_name, url);
-#else
-   rcheevos_log_url(url);
-#endif
 
    taskdata = (rc_client_download_task_data_t*)malloc(sizeof(*taskdata));
    /* NULL-check: the field writes below NULL-deref on OOM, and
@@ -578,12 +558,26 @@ bool rcheevos_client_download_badge(rc_client_download_queue_t* queue,
     * callback_data->queue / badge_fullpath.  On OOM return
     * false - the caller treats this as a download failure and
     * the queue (if present) continues with the next badge when
-    * prompted, matching the path_is_valid() early-return at
-    * line 473 above. */
+    * prompted, matching the path_is_valid() early-return
+    * below. */
    if (!taskdata)
       return false;
+
+   if (     !rcheevos_client_build_local_badge_path(taskdata->badge_fullpath,
+               sizeof(taskdata->badge_fullpath), badge_name)
+         || path_is_valid(taskdata->badge_fullpath))
+   {
+      free(taskdata);
+      return false;
+   }
+
+#ifdef CHEEVOS_LOG_BADGES
+   CHEEVOS_LOG(RCHEEVOS_TAG "Downloading %s from %s\n", badge_name, url);
+#else
+   rcheevos_log_url(url);
+#endif
+
    taskdata->queue = queue;
-   strlcpy(taskdata->badge_fullpath, badge_fullpath, sizeof(taskdata->badge_fullpath));
    strlcpy(taskdata->badge_name, badge_name, sizeof(taskdata->badge_name));
    strlcpy(taskdata->url, url, sizeof(taskdata->url));
    taskdata->retry_count = 0;

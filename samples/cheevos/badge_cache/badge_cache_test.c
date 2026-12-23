@@ -196,9 +196,58 @@ static void concurrent_upload_reset(void)
 }
 #endif
 
+/* An achievement's badge is in its game's folder; the game's own, the
+ * user's and the placeholder are not, nor is any without a game or with
+ * one whose badge is not a plain id. */
+static void badge_paths(void)
+{
+   static const struct
+   {
+      const char *game, *badge, *path;
+      bool locked;
+   } want[] = {
+      { "00777",    "12345",  "/tmp/i00777/12345.png",      false },
+      { "00777",    "12345",  "/tmp/i00777/12345_lock.png", true  },
+      { "1234567",  "1",      "/tmp/i1234567/1.png",        false },
+      { "00777",    "i00777", "/tmp/i00777.png",            false },
+      { "00777",    "u9a",    "/tmp/u9a.png",               false },
+      { "00777",    "123_4",  "/tmp/i00777/123_4.png",      false },
+      { "00777",    "1_lock", "/tmp/i00777/1_lock_lock.png", true },
+      { "00777",    "1x",     "/tmp/1x_lock.png",           true  },
+      { "00777",    "00000",  "/tmp/00000.png",             false },
+      { "00777",    "00000",  "/tmp/00000_lock.png",        true  },
+      { "0/../../x", "12345", "/tmp/12345.png",             false },
+      { "12345678", "12345",  "/tmp/12345.png",             false },
+      { "",         "12345",  "/tmp/12345.png",             false },
+      { NULL,       "12345",  "/tmp/12345.png",             false }
+   };
+   unsigned i;
+
+   for (i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+   {
+      char path[256];
+      char dir[256];
+      char name[32];
+      rcheevos_badge_set_game(want[i].game);
+      rcheevos_get_local_badge_path(path, sizeof(path), want[i].badge,
+            want[i].locked);
+      CHECK(!strcmp(path, want[i].path), "badge path %s, want %s", path,
+            want[i].path);
+      /* the downloader has the suffix in the name */
+      snprintf(name, sizeof(name), "%s%s", want[i].badge,
+            want[i].locked ? "_lock" : "");
+      rcheevos_get_local_badge_dir(dir, sizeof(dir), name, true);
+      CHECK(!strncmp(dir, path, strlen(dir))
+            && strrchr(path, '/') == path + strlen(dir),
+            "written to %s, read from %s", dir, path);
+   }
+}
+
 int main(void)
 {
    uintptr_t h, h2;
+
+   badge_paths();
 
    exists("12345.png");
    exists("12345_lock.png");

@@ -31,12 +31,82 @@
 #include "../tasks/tasks_internal.h"
 #include "../file_path_special.h"
 
+/* The running game's badge id, as digits * BADGE_GAME_DIGIT + value; 0
+ * when there is none. Paths are asked for from the video thread too. */
+#define BADGE_GAME_DIGIT 10000000
+static retro_atomic_int_t badge_game;
+
 void rcheevos_get_local_badge_filename(char badge_file[], size_t badge_file_size, const char* badge, bool locked)
 {
    size_t _len = strlcpy(badge_file, badge, badge_file_size);
    if (locked)
       _len += strlcpy_lit(badge_file + _len, "_lock", badge_file_size - _len);
    strlcpy(badge_file + _len, FILE_PATH_PNG_EXTENSION, badge_file_size - _len);
+}
+
+/* Achievement badges are server ids, "12345"; "00000" is the
+ * placeholder, and 'i'/'u' prefix game, subset and user badges. Only
+ * what comes before a '_' counts: a name and its "_lock" file agree. */
+static bool rcheevos_badge_is_achievement(const char* badge)
+{
+   const char *p = badge;
+   if (!badge)
+      return false;
+   while (*p >= '0' && *p <= '9')
+      p++;
+   if (p == badge || (*p && *p != '_'))
+      return false;
+   return p - badge != 5 || strncmp(badge, "00000", 5) != 0;
+}
+
+void rcheevos_badge_set_game(const char *badge)
+{
+   const char *p = badge;
+   int digits    = 0;
+   int value     = 0;
+
+   for (; p && *p >= '0' && *p <= '9' && digits < 8; p++, digits++)
+      value = value * 10 + (*p - '0');
+   /* it names a folder: nothing but an id will do */
+   if (!digits || digits > 7 || *p)
+      value = 0;
+   else
+      value += digits * BADGE_GAME_DIGIT;
+   retro_atomic_store_release_int(&badge_game, value);
+}
+
+void rcheevos_get_local_badge_dir(char *s, size_t len, const char* badge,
+      bool create)
+{
+   int game = rcheevos_badge_is_achievement(badge)
+         ? retro_atomic_load_acquire_int(&badge_game) : 0;
+
+   fill_pathname_application_special(s, len,
+      APPLICATION_SPECIAL_DIRECTORY_THUMBNAILS_CHEEVOS_BADGES);
+
+   if (game)
+   {
+      char sub[16];
+      int i      = game / BADGE_GAME_DIGIT;
+      sub[0]     = 'i';
+      sub[i + 1] = '\0';
+      for (game %= BADGE_GAME_DIGIT; i > 0; i--, game /= 10)
+         sub[i] = (char)('0' + game % 10);
+      fill_pathname_join(s, s, sub, len);
+   }
+
+   if (create && !path_is_directory(s))
+      path_mkdir(s);
+}
+
+void rcheevos_get_local_badge_path(char *s, size_t len, const char* badge,
+      bool locked)
+{
+   char file[48];
+
+   rcheevos_get_local_badge_filename(file, sizeof(file), badge, locked);
+   rcheevos_get_local_badge_dir(s, len, badge, false);
+   fill_pathname_join(s, s, file, len);
 }
 
 /* Like mpsc_stack, targets without pointer atomics are single-context. */
@@ -285,17 +355,12 @@ static void rcheevos_badge_decode_done(retro_task_t *task, void *task_data,
 static void badge_start_load(rcheevos_badge_entry_t *e)
 {
    gfx_surface_requirements_t req;
-   char badge_file[RCHEEVOS_BADGE_KEY_LEN + 16];
    char fullpath[PATH_MAX_LENGTH];
    rcheevos_badge_load_tag_t *tag;
    e->inflight++;
    retro_atomic_store_release_int(&e->state, BADGE_LOADING);
-   fill_pathname_application_special(
-       fullpath, sizeof(fullpath),
-       APPLICATION_SPECIAL_DIRECTORY_THUMBNAILS_CHEEVOS_BADGES);
-   rcheevos_get_local_badge_filename(badge_file, sizeof(badge_file), e->key,
-                                     e->locked);
-   fill_pathname_join(fullpath, fullpath, badge_file, sizeof(fullpath));
+   rcheevos_get_local_badge_path(fullpath, sizeof(fullpath), e->key,
+                                 e->locked);
    if (!path_is_valid(fullpath))
    {
       bool download = retro_atomic_load_acquire_int(&e->download) != 0;
@@ -543,14 +608,9 @@ void rcheevos_update_badge_references(const char *badge)
 
 bool rcheevos_is_badge_available(const char* badge, bool locked)
 {
-   char badge_file[24];
    char fullpath[PATH_MAX_LENGTH];
 
-   rcheevos_get_local_badge_filename(badge_file, sizeof(badge_file), badge, locked);
-
-   fill_pathname_application_special(fullpath, sizeof(fullpath),
-      APPLICATION_SPECIAL_DIRECTORY_THUMBNAILS_CHEEVOS_BADGES);
-   fill_pathname_join(fullpath, fullpath, badge_file, sizeof(fullpath));
+   rcheevos_get_local_badge_path(fullpath, sizeof(fullpath), badge, locked);
 
    return path_is_valid(fullpath);
 }

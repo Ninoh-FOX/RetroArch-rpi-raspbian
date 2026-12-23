@@ -55,6 +55,9 @@ int      st_async_available = 1;      /* 1: uploads park; 0: they land at once *
 int      st_upload_refused;           /* 1: the still refuses the image */
 
 /* ---- stubs ---- */
+bool path_is_directory(const char *path) { (void)path; return true; }
+bool path_mkdir(const char *dir) { (void)dir; return true; }
+
 bool task_is_on_main_thread(void)
 {
    return st_thread_mode

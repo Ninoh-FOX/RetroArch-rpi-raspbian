@@ -515,8 +515,7 @@ size_t rcheevos_menu_get_badge_path(unsigned menu_offset, char *s, size_t len)
       return 0;
    rcheevos_get_local_badge_filename(badge_file, sizeof(badge_file),
          badge_name, grayscale);
-   fill_pathname_application_special(s, len,
-         APPLICATION_SPECIAL_DIRECTORY_THUMBNAILS_CHEEVOS_BADGES);
+   rcheevos_get_local_badge_dir(s, len, badge_name, false);
    return fill_pathname_join(s, s, badge_file, len);
 }
 

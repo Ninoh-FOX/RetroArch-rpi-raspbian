@@ -69,6 +69,21 @@ int rcheevos_get_game_badge_url(char *s, size_t len);
 
 void rcheevos_get_local_badge_filename(char badge_file[], size_t badge_file_size, const char* badge, bool locked);
 
+/* The game whose folder achievement badges go to, by its badge name;
+ * NULL when it is unloaded. */
+void rcheevos_badge_set_game(const char *badge);
+
+/* Directory a badge lives in: an achievement's badge (numeric name) in
+ * the running game's own folder, badges/i<game badge>/, so each game's
+ * set can be browsed or removed on its own; game, subset, user and
+ * placeholder badges in badges/ itself. @badge may end in "_lock".
+ * @create makes the folder. */
+void rcheevos_get_local_badge_dir(char *s, size_t len, const char* badge,
+      bool create);
+/* Full path of a badge file (see above). */
+void rcheevos_get_local_badge_path(char *s, size_t len, const char* badge,
+      bool locked);
+
 struct gfx_surface;
 
 /* The badge's surface (gfx_surface.h; draw GFX_SURFACE_HANDLE of it),
